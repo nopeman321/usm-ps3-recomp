@@ -30,6 +30,7 @@
 #include <sys/thread.h>
 #include <sys/mutex.h>
 #include <sys/cond.h>
+#include <sys/process.h>
 #include <sys/systime.h>
 #include <sysutil/video.h>
 
@@ -4991,6 +4992,15 @@ static void submit_draw_command(ComDevice* dev, uint32_t prim_type, uint32_t pri
                    st->ps ? st->ps->color_src : -1, dd->u_fog[2], st->rs[34], dd->z_en, dd->z_write,
                    dd->blend_en, dd->z_func, dd->vp_x, dd->vp_y, dd->vp_w, dd->vp_h,
                    dd->u_mvp[0], dd->u_mvp[1], dd->u_mvp[2], dd->u_mvp[3]);
+            rc_log("  ALPHA: blendEn=%d src=%u dst=%u op=%u sep=%u srcA=%u dstA=%u opA=%u atest=%u afunc=%u aref=%u cmask=0x%x\n",
+                   dd->blend_en, dd->src_blend, dd->dst_blend, dd->blend_op,
+                   dd->sep_alpha, dd->src_blend_a, dd->dst_blend_a, dd->blend_op_a,
+                   dd->alpha_test_en, dd->alpha_func, dd->alpha_ref, dd->color_mask);
+            rc_log("  TSS0: color_op=%u carg1=%u carg2=%u alpha_op=%u aarg1=%u aarg2=%u | has_ps=%d ps_alpha_mode=%d ps_color_src=%d ps_tex_mask=0x%x\n",
+                   st->tss[0].color_op, st->tss[0].color_arg1, st->tss[0].color_arg2,
+                   st->tss[0].alpha_op, st->tss[0].alpha_arg1, st->tss[0].alpha_arg2,
+                   st->ps ? 1 : 0, st->ps ? st->ps->alpha_mode : -1,
+                   st->ps ? st->ps->color_src : -1, st->ps ? st->ps->tex_mask : 0u);
             for (uint32_t s = 0u; s < MAX_SAMPLERS; s++) {
                 if (st->tex[s]) {
                     ComTexture* ct = st->tex[s];
@@ -5532,10 +5542,37 @@ static void shim_Dev_Reset(Ctx* c) {
 
 extern volatile int g_usm_xmb_open;
 
+/* HOME -> Quit hand-off. This shim runs on the recompiled guest logic thread.
+ * USM000012/013/014 tried to exit from the PPU main thread and froze VSH even
+ * with all other teardown removed. The game's own CRT exit (which returns to
+ * the XMB reliably on this console) runs on the guest thread and does exactly
+ * telemetry_shutdown(); sysProcessExit(0);. Keep that contract here. */
+extern int usm_home_exit_pending(void);
+extern void dsound_spu_shutdown(void);
+extern void dinput_ds3_shutdown(void);
+static void usm_home_exit_now(void) {
+    /* USM000016 proved that sysProcessExit(0) from the guest logic thread also
+     * freezes the console when the mixer, pad and RSX render thread are still
+     * live. Shut every host subsystem down first, leaving telemetry open so
+     * each step is logged (unbuffered) even if a later step blocks. */
+    rc_log("home[1/5]: stopping SPU mixer and closing audio port\n");
+    dsound_spu_shutdown();
+    rc_log("home[2/5]: audio stopped; releasing pad\n");
+    dinput_ds3_shutdown();
+    rc_log("home[3/5]: input stopped; stopping RSX render thread\n");
+    d3d9_rsx_shutdown();
+    rc_log("home[4/5]: render thread joined; calling raw sysProcessExit(0) (telemetry left open on purpose)\n");
+    sysProcessExit(0);
+}
+
 static void shim_Dev_Present(Ctx* c) {
-    while (__atomic_load_n(&g_usm_xmb_open, __ATOMIC_ACQUIRE) &&
-           !__atomic_load_n(&g_render_exit, __ATOMIC_ACQUIRE)) {
-        usleep(16000);
+    /* PS/Home must keep showing the console's own overlay menu. GameOS holds
+     * SYSUTIL_MENU_OPEN while it is visible; the game must keep presenting
+     * frames during that time (dinput_ds3.c already ignores pad input and the
+     * watchdog in main.c pauses), so do NOT block here. Only selecting
+     * "Quit Game" raises SYSUTIL_EXIT_GAME and sets usm_home_exit_pending. */
+    if (usm_home_exit_pending()) {
+        usm_home_exit_now();
     }
     static uint32_t s_frame_num = 0u;
     CmdPresentData* pd = (CmdPresentData*)q_alloc_cmd(CMD_PRESENT, sizeof(*pd));

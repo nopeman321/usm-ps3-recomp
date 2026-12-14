@@ -74,6 +74,10 @@ static sys_mem_id_t   g_arena_mem_id = 0;
 #define boot_log_vprintf telemetry_log_vprintf
 #define boot_log         telemetry_log
 
+#ifndef USM_BUILD_TIMESTAMP
+#define USM_BUILD_TIMESTAMP "unknown"
+#endif
+
 /* Recompiled function/TLS table declarations (strong defs in recomp_table.c/recomp_tls.c;
  * weak fallbacks in recomp_weak.c so -O2 does not constant-fold rc_count == 0). */
 extern const unsigned rc_count;
@@ -715,11 +719,33 @@ static void logic_thread_entry(void* arg) {
 
 static volatile int g_exit_requested = 0;
 volatile int        g_usm_xmb_open   = 0;
+static volatile uint32_t g_exit_events_blocked = 0u;
+
+/* Polled by the d3d9 RSX shim on the guest thread that calls Device::Present.
+ * This is deliberately the only place that performs the final process exit:
+ * sysProcessExit(0) from the PPU main thread freezes VSH on this PS3HEN
+ * console, while the same call from the recompiled logic thread (the path the
+ * game's own CRT exit already uses) returns to the XMB cleanly. */
+int usm_home_exit_pending(void) {
+    return __atomic_load_n(&g_exit_requested, __ATOMIC_ACQUIRE);
+}
 
 static void sysutil_event_cb(u64 status, u64 param, void* usrdata) {
     (void)param;
     (void)usrdata;
     if (status == SYSUTIL_EXIT_GAME) {
+        /* PS/Home -> "Quit" raises SYSUTIL_EXIT_GAME. By default we always
+         * honour it and return cleanly to the XMB. home_guard=1 is an explicit
+         * opt-in for a diagnostic run that must survive accidental PS presses;
+         * it is never enabled by default. The firmware-owned PS overlay itself
+         * cannot be suppressed from an app. */
+        if (telemetry_is_home_guard_enabled()) {
+            uint32_t n = __atomic_add_fetch(&g_exit_events_blocked, 1u, __ATOMIC_ACQ_REL);
+            if (n == 1u || (n & 7u) == 0u) {
+                boot_log("home_guard: ignored SYSUTIL_EXIT_GAME #%u (set home_guard=0 in telemetry.cfg to allow XMB exit)\n", n);
+            }
+            return;
+        }
         __atomic_store_n(&g_exit_requested, 1, __ATOMIC_RELEASE);
     } else if (status == SYSUTIL_DRAW_BEGIN || status == SYSUTIL_MENU_OPEN) {
         __atomic_store_n(&g_usm_xmb_open, 1, __ATOMIC_RELEASE);
@@ -737,6 +763,10 @@ int main(int argc, char* argv[]) {
     telemetry_set_phase(USM_PHASE_BOOT_INIT, "main() entered");
     boot_log("boot: main() entered (sizeof(void*)=%u, sizeof(f80)=%u, GUEST_BASE=0x%08x)\n",
              (unsigned)sizeof(void*), (unsigned)sizeof(f80), GUEST_BASE);
+    boot_log("build: timestamp=%s\n", USM_BUILD_TIMESTAMP);
+    boot_log("home: clean XMB exit by PS/Home %s\n", telemetry_is_home_guard_enabled()
+             ? "SUPPRESSED by opt-in home_guard=1 (diagnostic only)"
+             : "ENABLED (SYSUTIL_EXIT_GAME -> Device::Present guest thread -> telemetry_shutdown + sysProcessExit(0))");
 
     sys_ppu_thread_t main_tid = 0;
     sysThreadGetId(&main_tid);
@@ -893,7 +923,16 @@ int main(int argc, char* argv[]) {
                 u64 retval = 0;
                 sysThreadJoin(logic_tid, &retval);
             } else {
-                boot_log("boot: XMB exit requested; shutting down host subsystems\n");
+                /* PS/Home -> Quit. Do NOT call sysProcessExit(0) here: main is
+                 * PPU thread 0 and exiting from it while RSX/audio threads are
+                 * live froze VSH in USM000012/013/014. The recompiled "usm_logic"
+                 * thread polls usm_home_exit_pending() inside Device::Present
+                 * (including while the PS overlay is open) and performs the
+                 * CRT-style exit: telemetry_shutdown(); sysProcessExit(0). */
+                boot_log("home: SYSUTIL_EXIT_GAME received; main yields, guest Present thread will exit cleanly to XMB\n");
+                for (;;) {
+                    usleep(10000);
+                }
             }
         } else {
             boot_log("FATAL: sysThreadCreate(usm_logic) failed: 0x%08x\n", (unsigned)rc);
@@ -903,6 +942,8 @@ int main(int argc, char* argv[]) {
                  vinfo.width, vinfo.height);
     }
 
+    /* Normal path only: usm_logic returned by itself, so the render thread is
+     * quiescent and its queue can be joined safely. */
     dsound_spu_shutdown();
     d3d9_rsx_shutdown();
     dinput_ds3_shutdown();

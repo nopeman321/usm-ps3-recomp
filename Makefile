@@ -76,7 +76,10 @@ INCLUDES     := -I$(CURDIR)/$(SRC_ROOT) \
 
 COMMON_MACH  := -mcpu=cell -mhard-float -ffunction-sections -fdata-sections \
                 -mminimal-toc
-COMMON_DEFS  := -D__PSL1GHT__ -D__PS3__ -DRC_PORTABLE -DRC_RELEASE
+# Every non-release build carries its UTC build timestamp (also logged at boot).
+BUILD_TIMESTAMP ?= $(shell date -u '+%Y-%m-%d %H:%M:%S UTC')
+COMMON_DEFS  := -D__PSL1GHT__ -D__PS3__ -DRC_PORTABLE -DRC_RELEASE \
+                -DUSM_BUILD_TIMESTAMP='"$(BUILD_TIMESTAMP)"'
 
 CORE_CFLAGS  := -std=gnu99 -O2 -Wall -Wextra -mlongcall -DUSM_ENABLE_UDP_TELEMETRY $(COMMON_MACH) $(COMMON_DEFS) $(INCLUDES) -MMD -MP
 # -Os triggers GCC 7.2 rs6000 ICE (rs6000_savres_routine_name) on lifted code; use -O1.
@@ -107,9 +110,11 @@ $(SHADER_DIR)/%.vpo: $(SRC_ROOT)/shaders/%.vcg
 
 $(SHADER_DIR)/%.fpo: $(SRC_ROOT)/shaders/%.fcg
 	@mkdir -p $(dir $@)
-	# Compile the .fcg directly. The previous cgc -> text ARB -> `cgcomp -f -a`
-	# path emitted different FP microcode (7 vs 6 short/temp register count).
-	$(CGCOMP) -f $< $@
+	# Keep the inspectable cgc -> ARB -> cgcomp -a path for the fragment
+	# program: the generated .asm is audited to contain zero H-register
+	# arithmetic in Mode 0 before every hardware build.
+	cgc -profile fp40 $< -o $@.asm
+	$(CGCOMP) -f -a $@.asm $@
 
 $(SHADER_DIR)/usm_vshader_vpo.h: $(SHADER_VPO)
 	@mkdir -p $(dir $@)

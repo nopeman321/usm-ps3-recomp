@@ -12,3 +12,11 @@ udp_port=9999
 
 # Log every successful CreateFile open (0 = key files/mods + first-hit misses only, 1 = all)
 verbose_fs=0
+
+# Optional Home/exit guard for diagnostic runs only.
+# 0 (default) = PS/Home -> Quit returns cleanly to XMB (SYSUTIL_EXIT_GAME is
+#               honoured; audio/input stop and sysProcessExit(0) releases RSX).
+# 1           = ignore SYSUTIL_EXIT_GAME so accidental PS/Home presses do not
+#               interrupt the test (you must then close via the game/console).
+# The firmware-drawn PS overlay itself is always outside app control.
+home_guard=0

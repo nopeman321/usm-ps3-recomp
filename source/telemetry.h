@@ -148,6 +148,7 @@ typedef struct UsmTelemConfig {
     uint16_t udp_port;
     int      verbose_fs;
     int      verbose_stubs;
+    int      home_guard;     /* 1 = ignore SYSUTIL_EXIT_GAME (Home/Quit con choque accidental) */
 } UsmTelemConfig;
 
 /* Lifecycle & config */
@@ -158,6 +159,7 @@ const UsmTelemConfig* telemetry_get_config(void);
 int  telemetry_is_hud_enabled(void);
 void telemetry_set_hud_enabled(int enabled);
 void telemetry_toggle_hud(void);
+int  telemetry_is_home_guard_enabled(void);
 
 /* Logging (thread-safe, unbuffered LV2 write + ring buffer + optional UDP) */
 uint64_t telemetry_elapsed_ms(void);
