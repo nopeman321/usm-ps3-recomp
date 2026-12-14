@@ -1,0 +1,202 @@
+/* Ultimate Spider-Man PS3 - RSX Vertex Shader (compiled offline via cgcomp -v to vp40)
+ *
+ * Strictly branchless (zero BRA) and address-register-free (zero ARL/A0/A1/SLTC/MOVC).
+ * Passes all per-draw fragment shader parameters via TEXCOORD2..7 so usm_fshader.fcg
+ * has ZERO uniform float4s and never requires per-draw VRAM microcode patching.
+ *
+ * Modes (u_mode.x):
+ *   0 : Fixed-Function 3D (World * View * Projection via u_mvp[0..3])
+ *   1 : Fixed-Function 2D Pre-transformed (XYZRHW / POSITIONT via u_fix.zw)
+ *   2 : Programmable vs_1_1 Rigid (u_mvp[0..3] holds vc[wvp_base..+3] uploaded on PPU)
+ *   3 : Programmable vs_1_1 Skinned (4-bone skinned on PPU; projection in u_mvp[0..3])
+ *   4 : Fullscreen Post-Process / Composite / 2D NDC Quad
+ */
+
+struct VsIn {
+    float4 pos         : ATTR0;
+    float4 blendweight : ATTR1;
+    float4 normal      : ATTR2;
+    float4 col0        : ATTR3;
+    float4 col1        : ATTR4;
+    float4 blendidx    : ATTR5;
+    float4 tc0         : ATTR6;
+    float4 tc1         : ATTR7;
+    float4 tc2         : ATTR8;
+    float4 tc3         : ATTR9;
+};
+
+struct VsOut {
+    float4 pos     : POSITION;
+    float4 col0    : COLOR0;
+    float4 col1    : COLOR1;
+    float4 tc01    : TEXCOORD0; /* xy=tc0, zw=tc1 */
+    float4 tc23    : TEXCOORD1; /* xy=tc2, zw=tc3 */
+    float4 f_ctrl  : TEXCOORD2; /* x=pass(0..4), y=cel_en, z=white_webs, w=0 */
+    float4 f_tmask : TEXCOORD3; /* s0..s3 enable */
+    float4 f_stg0  : TEXCOORD4; /* tex_only, mul_scale, add_weight, alpha_mode */
+    float4 f_stg1  : TEXCOORD5; /* stage1_mode, unused, s2_add, s3_mul */
+    float4 f_pc0   : TEXCOORD6; /* Mode 0: u_pc0; Mode 1..3: u_post */
+    float4 f_fog   : TEXCOORD7; /* Mode 0: (fog_f, fogc.rgb); Mode 3: u_gamma */
+};
+
+VsOut main(
+    VsIn i,
+    uniform float4 u_mvp[4],
+    uniform float4 u_fix,       /* (1/vp_w, -1/vp_h, 2/rt_w, 2/rt_h) */
+    uniform float4 u_mat,       /* FFP material diffuse color */
+    uniform float4 u_mode,      /* x: path(0..4), y: mat_color(0/1), z: wvp_base, w: bone_base */
+    uniform float4 u_skin,      /* x: proj_base, y: uv_gen, z: inv_fov_scale, w: pos_has_w */
+    uniform float4 u_light_dir, /* xyz: light dir, w: unused */
+    uniform float4 u_ps_ctrl,   /* x: pass(0..4), y: specular_en, z: use_tf_tint, w: cel_en */
+    uniform float4 u_tex_mask,  /* s0..s3 enable */
+    uniform float4 u_stage0,    /* tex_only, mul_scale, add_weight, alpha_mode */
+    uniform float4 u_stage1,    /* stage1_mode, white_webs, s2_add, s3_mul */
+    uniform float4 u_tf,        /* D3DRS_TEXTUREFACTOR */
+    uniform float4 u_pc0,       /* Mode 0: ps c0/DEF; Mode 1..3: u_post */
+    uniform float4 u_fog,       /* x: start, y: inv_range, z: enable, w: unused */
+    uniform float4 u_fogc,      /* Mode 0: fog rgb; Mode 3: u_gamma */
+    uniform float4 u_amb,       /* additive ambient color (VS #16/#18 c8) */
+    uniform float4 u_pos_scale, /* xyz: pos scale (c21), w: normal extrusion (c9.w/c8.w) */
+    uniform float4 u_uv0_xform, /* xy: tc0 scale, zw: tc0 add */
+    uniform float4 u_tc1_u,     /* row 0 for generated oT1.x */
+    uniform float4 u_tc1_v,     /* row 1 for generated oT1.y */
+    uniform float4 u_tc2_u,     /* tc2_gen=1: world Y row c1; tc2_gen=2: shadow2 U row c8 */
+    uniform float4 u_tc2_v,     /* tc2_gen=1: (c9.x, c9.y, c10.x, c10.y); tc2_gen=2: shadow2 V row c9 */
+    uniform float4 u_l0,        /* 4-light dir 0 (model space) */
+    uniform float4 u_l1,        /* 4-light dir 1 */
+    uniform float4 u_l2,        /* 4-light dir 2 */
+    uniform float4 u_l3,        /* 4-light dir 3 */
+    uniform float4 u_lc0,       /* 4-light R weights */
+    uniform float4 u_lc1,       /* 4-light G weights */
+    uniform float4 u_lc2        /* 4-light B weights */
+)
+{
+    VsOut o;
+
+    float3 p_scaled = i.pos.xyz * u_pos_scale.xyz + i.normal.xyz * u_pos_scale.w;
+    float4 vpos0 = float4(p_scaled, lerp(1.0, i.pos.w, step(0.5, u_skin.w)));
+
+    /* Mode 0: FFP 3D */
+    float4 p0 = vpos0.x * u_mvp[0] + vpos0.y * u_mvp[1] + vpos0.z * u_mvp[2] + vpos0.w * u_mvp[3];
+
+    /* Mode 1: FFP 2D Pre-transformed (XYZRHW) */
+    float  has_w  = step(1e-6, abs(i.pos.w));
+    float  safe_w = lerp(1.0, i.pos.w, has_w);
+    float  rhw    = 1.0 / safe_w;
+    float4 p1 = float4((i.pos.x * u_fix.z - 1.0) * rhw,
+                       (1.0 - i.pos.y * u_fix.w) * rhw,
+                       i.pos.z * rhw,
+                       rhw);
+
+    /* Mode 2 & Mode 3: Programmable vs_1_1 (Mode 3 vertices are already 4-bone skinned on PPU) */
+    float4 p2 = float4(dot(vpos0, u_mvp[0]),
+                       dot(vpos0, u_mvp[1]),
+                       dot(vpos0, u_mvp[2]),
+                       dot(vpos0, u_mvp[3]));
+
+    /* Mode 4: Fullscreen post/composite/overlay quad already in NDC */
+    float4 p4 = float4(i.pos.xy, 0.0, 1.0);
+
+    float m1    = step(0.5, u_mode.x) * (1.0 - step(1.5, u_mode.x));
+    float m23   = step(1.5, u_mode.x);
+    float m4    = step(3.5, u_mode.x);
+
+    float4 p    = lerp(lerp(p0, p1, m1), p2, m23);
+    float is_3d = (1.0 - m1) * (1.0 - m4);
+
+    /* Programmable VS with wvp_base == -1 (VS #6/#55..#58, e.g. mov oPos, v0)
+     * already outputs D3D clip-space coordinates. Only remap Z below; do not
+     * apply the world FOV scale or the D3D9 pixel-center offset to them. */
+    float m2_only = step(0.5, u_mode.x) * (1.0 - step(1.5, u_mode.x));
+    float is_clip = m2_only * step(0.0, -u_mode.z);
+    float use_3d  = is_3d * (1.0 - is_clip);
+
+    /* Apply optional FOV scale only to projected 3D draws (never RHW/clip-space). */
+    float4 pos_main = p;
+    pos_main.xy *= lerp(1.0, u_skin.z, use_3d);
+
+    /* Map D3D clip Z [0..w] to RSX clip Z [-w..+w] and apply D3D9 pixel-center offset */
+    pos_main.z   = pos_main.z * 2.0 - pos_main.w;
+    pos_main.xy += u_fix.xy * pos_main.w * (1.0 - is_clip);
+
+    o.pos = lerp(pos_main, p4, m4);
+
+    /* Diffuse color selection (u_mode.y: 0=v0*u_mat, 1=u_mat, 2=v0.xxxw*u_mat, 3=v0.xxx*u_mat.rgb+a, 4=u_mat*ndl+u_amb, 5=4-light) */
+    float nlen2 = max(dot(i.normal.xyz, i.normal.xyz), 1e-6);
+    float3 N = i.normal.xyz * rsqrt(nlen2);
+    float  ndl = saturate(dot(N, u_light_dir.xyz));
+
+    float cm1 = step(0.5, u_mode.y) * (1.0 - step(1.5, u_mode.y));
+    float cm2 = step(1.5, u_mode.y) * (1.0 - step(2.5, u_mode.y));
+    float cm3 = step(2.5, u_mode.y) * (1.0 - step(3.5, u_mode.y));
+    float cm4 = step(3.5, u_mode.y) * (1.0 - step(4.5, u_mode.y));
+    float cm5 = step(4.5, u_mode.y);
+    float cm0 = 1.0 - cm1 - cm2 - cm3 - cm4 - cm5;
+
+    float4 col_m0 = i.col0 * u_mat;
+    float4 col_m1 = u_mat;
+    float4 col_m2 = i.col0.xxxw * u_mat;
+    float4 col_m3 = float4(i.col0.xxx * u_mat.rgb, u_mat.a);
+    float4 col_m4 = u_mat * ndl + u_amb;
+    float4 L4 = max(float4(dot(N, u_l0.xyz), dot(N, u_l1.xyz), dot(N, u_l2.xyz), dot(N, u_l3.xyz)),
+                    float4(0.0, 0.0, 0.0, 0.0));
+    float4 col_m5 = float4(dot(L4, u_lc0) + u_amb.x,
+                           dot(L4, u_lc1) + u_amb.y,
+                           dot(L4, u_lc2) + u_amb.z,
+                           u_amb.w);
+
+    float4 base_col = saturate(col_m0 * cm0 + col_m1 * cm1 + col_m2 * cm2 + col_m3 * cm3 + col_m4 * cm4 + col_m5 * cm5);
+    base_col = lerp(base_col, saturate(base_col * u_tf), step(0.5, u_ps_ctrl.z));
+
+    o.col0 = lerp(base_col, i.col0, m4);
+    o.col1 = i.col1 * step(0.5, u_ps_ctrl.y) * (1.0 - m4);
+
+    float uv0_m1 = step(0.5, u_fog.w) * (1.0 - step(1.5, u_fog.w)) * is_3d;
+    float uv0_m2 = step(1.5, u_fog.w) * is_3d;
+    float uv0_m0 = 1.0 - uv0_m1 - uv0_m2;
+    float2 tc0_aff = i.tc0.xy * u_uv0_xform.xy + u_uv0_xform.zw;
+    float bld_s = abs(i.normal.x * u_uv0_xform.x + i.normal.z * u_uv0_xform.z);
+    float bld_o = abs(i.normal.x * u_uv0_xform.w + i.normal.z * u_tc1_u.w);
+    float2 tc0_bld = float2(i.tc0.x * bld_s + bld_o, i.tc0.y * u_uv0_xform.y);
+    float2 tc0_proj = float2(dot(vpos0, u_tc1_u), dot(vpos0, u_tc1_v));
+    float2 tc0_out = lerp(tc0_aff * uv0_m0 + tc0_bld * uv0_m1 + tc0_proj * uv0_m2, i.tc0.xy, m4);
+
+    /* oT1 generation (u_skin.y: 0=i.tc1, 1=N4*u_tc1_u/v, 2=vpos0*u_tc1_u/v, 3=tc0*u_tc1_u, 4=tc2+u_tc1_u) */
+    float tg1 = step(0.5, u_skin.y) * (1.0 - step(1.5, u_skin.y)) * is_3d;
+    float tg2 = step(1.5, u_skin.y) * (1.0 - step(2.5, u_skin.y)) * is_3d;
+    float tg3 = step(2.5, u_skin.y) * (1.0 - step(3.5, u_skin.y)) * is_3d;
+    float tg4 = step(3.5, u_skin.y) * is_3d;
+    float tg0 = 1.0 - tg1 - tg2 - tg3 - tg4;
+
+    float4 N4 = float4(N, 1.0);
+    float2 tc1_g1 = float2(dot(N4, u_tc1_u), dot(N4, u_tc1_v));
+    float2 tc1_g2 = float2(dot(vpos0, u_tc1_u), dot(vpos0, u_tc1_v));
+    float2 tc1_g3 = tc0_out * u_tc1_u.xy;
+    float2 tc1_g4 = i.tc2.xy + u_tc1_u.xy;
+    float2 tc1_out = i.tc1.xy * tg0 + tc1_g1 * tg1 + tc1_g2 * tg2 + tc1_g3 * tg3 + tc1_g4 * tg4;
+
+    /* oT2/oT3 generation (u_light_dir.w: 0=pass, 1=height LUT, 2=dp4 oT2) */
+    float t2g1 = step(0.5, u_light_dir.w) * (1.0 - step(1.5, u_light_dir.w)) * is_3d;
+    float t2g2 = step(1.5, u_light_dir.w) * is_3d;
+    float t2g0 = 1.0 - t2g1 - t2g2;
+    float wy = dot(vpos0, u_tc2_u);
+    float h2 = (wy + u_tc2_v.y) * u_tc2_v.x;
+    float h3 = (wy + u_tc2_v.w) * u_tc2_v.z;
+    float2 tc2_g2 = float2(dot(vpos0, u_tc2_u), dot(vpos0, u_tc2_v));
+    float2 tc2_out = i.tc2.xy * t2g0 + float2(h2, h2) * t2g1 + tc2_g2 * t2g2;
+    float2 tc3_out = i.tc3.xy * (1.0 - t2g1) + float2(h3, h3) * t2g1;
+
+    o.tc01 = float4(tc0_out, tc1_out);
+    o.tc23 = float4(tc2_out, tc3_out);
+
+    float fog_f   = saturate((p.w - u_fog.x) * u_fog.y) * u_fog.z * (1.0 - m4);
+    float is_post = step(0.5, u_ps_ctrl.x);
+    o.f_ctrl  = float4(u_ps_ctrl.x, u_ps_ctrl.w, u_stage1.y, 0.0);
+    o.f_tmask = u_tex_mask;
+    o.f_stg0  = u_stage0;
+    o.f_stg1  = u_stage1;
+    o.f_pc0   = u_pc0;
+    o.f_fog   = lerp(float4(fog_f, u_fogc.rgb), u_fogc, is_post);
+
+    return o;
+}

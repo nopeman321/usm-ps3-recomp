@@ -1,0 +1,250 @@
+40406e	xchg8
+40406f	xchg8
+420041	xchg8
+444441	aaa
+454d45	xchg8
+454d49	xchg8
+455355	chunk runs into the middle of an instruction at 455359
+460040	register cs
+460046	register cs
+460048	register cs
+460063	register es
+460110	register es
+460182	in
+462f9c	das
+46f000	int1
+46f054	insb
+46f3a4	register es
+46f538	les
+4a0055	out
+4d00f1	aaa
+4f0008	fisttp
+518e37	lock add
+519330	jump to L_51933a, which is not part of this body
+5193ba	jump to L_5193e7, which is not part of this body
+5193fa	les
+51944c	les
+5194d4	insb
+5197ca	loope
+519828	aam
+51988c	insb
+5198e2	register ds
+5198ee	jump to L_5198fa, which is not part of this body
+51994e	iretd
+519ba0	register es
+519d82	xchg8
+519e4e	les
+519e74	6-byte memory operand
+519e7e	6-byte memory operand
+519e98	lock dec
+519f64	enter
+519f96	jump to L_519fb9, which is not part of this body
+519f9e	jump to L_519fb9, which is not part of this body
+519ffc	register ds
+51a024	register es
+51a084	register ds
+51a08e	iretd
+51a0ec	register es
+51a10e	aam
+51a122	loopne
+51a15e	int1
+51a188	loopne
+51a296	loope
+51a340	les
+51a350	loopne
+51a374	xlatb
+51a41e	loope
+51a430	xlatb
+51a44e	xlatb
+51a5dc	jump to L_51a60b, which is not part of this body
+51a646	aas
+51a942	loopne
+51a994	pushfd
+51d8e0	salc
+524542	register es
+524f4f	xlatb
+534d41	insb
+53555f	jump to L_535574, which is not part of this body
+540e9f	out
+54524f	jump to L_545277, which is not part of this body
+550000	int1
+555538	register cs
+555555	aas
+57001d	into
+5757a8	into
+587760	loopne
+59524f	les
+597830	register es
+5a2115	enter
+5b0114	register ds
+5c001e	fstpnce
+5c3a43	register es
+5c4241	xchg8
+5c5245	int1
+5c534e	register cs
+5d0073	les
+5d00dd	loopne
+5d19eb	loopne
+5f004f	in
+5f012c	loope
+5f932f	register ds
+6189a0	insd
+620690	aad
+627573	insb
+630062	in
+634d14	arpl
+634d50	register cs
+65ffff	loopne
+6600f9	les
+666165	register es
+690106	register ds
+694d64	register ds
+6a0002	les
+6a0087	xchg8
+6a008a	les
+6a0096	div8
+6a024b	jump to L_6a0274, which is not part of this body
+6a026a	outsb
+6a0e72	jump to L_6a0e9a, which is not part of this body
+6a5756	jump to L_6a56e6, which is not part of this body
+6a6260	register ds
+6c0000	les
+6c6f56	les
+6d696e	insd
+6e696d	out
+6e6c64	sti
+706d6a	sti
+70726c	insb
+70e91c	register cs
+720000	jump to L_71fff5, which is not part of this body
+726f74	int1
+73250a	enter
+732520	les
+7365cc	in
+736c6f	jump to L_736c75, which is not part of this body
+73726f	hlt
+747069	iretd
+747364	cli
+747865	int1
+76675f	jump to L_766767, which is not part of this body
+77735f	register fs
+779c10	bound
+780077	les
+78616d	jump to L_786161, which is not part of this body
+786574	jump to L_78659b, which is not part of this body
+787364	les
+790078	retf
+79007d	jump to L_790086, which is not part of this body
+795ac4	chunk runs into the middle of an instruction at 795aca
+79616c	jump to L_79616e, which is not part of this body
+796c46	jump to L_796c49, which is not part of this body
+796e61	repz ret
+79f1b0	int1
+79f200	loope
+7aac22	register es
+7b0131	xchg8
+7bffff	register ds
+7c002f	register ds
+7c003b	register ds
+7c012a	pushfd
+7cd1a2	register ss
+7cf887	lock add
+7d0000	aam
+7d0041	out
+7d007d	retf
+7d0131	in
+7d01c1	in
+7e49d7	register cs
+7e49e7	register ds
+7e4a25	jump to L_7e4a35, which is not part of this body
+7e4a2d	jump to L_7e4a35, which is not part of this body
+7e4a90	in
+7e4a9d	jump to L_7e4a8c, which is not part of this body
+7e7573	chunk runs into the middle of an instruction at 7e7574
+7ed0e8	jump to L_7ed0f4, which is not part of this body
+7f005f	les
+7f2124	retf
+7f2c17	simd movlps
+7f2c92	simd movss
+7f2db2	simd movss
+7f2f9d	simd movups
+7f2fdd	simd movups
+7f3036	simd movss
+7f306f	simd movss
+7f3103	simd movss
+7f3266	simd movss
+7f3302	simd movss
+7f33b6	simd movss
+7f343d	simd movss
+7f34e4	simd movss
+7f3599	simd movss
+7f3635	simd movss
+7f36bd	simd movss
+7f3719	simd movss
+7f3761	simd xorps
+7f37b2	simd movups
+7f4096	simd movaps
+7f4162	simd movaps
+7f4229	simd movss
+7f494f	simd movaps
+7f4f07	mmx pmaxsw
+7f5031	simd movlps
+7f56c7	simd movaps
+7f5c7f	simd pxor
+7f5d72	simd movlps
+7f5e46	simd movups
+7f5f06	simd movlps
+7f603c	simd movss
+7f60d0	simd movss
+7f69bb	simd movaps
+7f6aaf	simd movss
+7f7000	simd movups
+7f8000	simd movups
+7f9000	simd movss
+7f9260	simd movss
+7fa000	simd movups
+7fa732	femms
+7faba7	femms
+7fac6c	femms
+7facd8	femms
+7fae0f	femms
+7fae9c	femms
+7faf92	femms
+7fb0de	femms
+7fc38e	femms
+7fd58a	femms
+7fdc63	femms
+7fdd7e	femms
+7fef36	femms
+7ff610	mmx pfmul
+7ff946	femms
+7ff964	femms
+7ff9d7	femms
+7ffa40	femms
+7ffcce	femms
+7ffd5b	femms
+7fff2f	femms
+7ffff1	femms
+80007e	femms
+800080	femms
+8002d8	femms
+801000	femms
+8012bb	femms
+801312	femms
+80134d	femms
+801582	femms
+801b95	femms
+8089bb	simd movaps
+808ba7	simd movaps
+809000	mmx pfrcp
+8090c0	mmx pfmax
+8091c0	mmx pfmul
+8093c0	mmx pfadd
+8097a0	mmx pfmul
+8098a0	mmx pfmul
+81007f	in
+810082	in
+81742b	jump to L_81742e, which is not part of this body
+8233c0	register es
+840d36	aaa
+860000	aas

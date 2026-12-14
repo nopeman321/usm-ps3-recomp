@@ -1,0 +1,18 @@
+# Build output and generated binaries (never commit the game or builds)
+/build/
+/repomix_out/
+/_refs/
+/all_code.md
+/*.pkg
+/*.elf
+/*.self
+*.fake.self
+*.o
+*.d
+*.log
+
+# Local tools/caches
+__pycache__/
+*.pyc
+/tools/__pycache__/
+/tools/lifter/__pycache__/

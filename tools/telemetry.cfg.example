@@ -1,0 +1,14 @@
+# USM-PS3 Hardware Telemetry Configuration
+# Copy to /dev_hdd0/game/USM000001/USRDIR/telemetry.cfg
+# or      /dev_hdd0/tmp/usm_telemetry.cfg
+
+# On-screen debug HUD (1 = enabled at boot, 0 = hidden; toggle anytime with SELECT + L3)
+hud=1
+
+# Live LAN UDP log & heartbeat streaming (0 = off to save ~2-3 MB XDR, 1 = enabled)
+udp=0
+udp_ip=255.255.255.255
+udp_port=9999
+
+# Log every successful CreateFile open (0 = key files/mods + first-hit misses only, 1 = all)
+verbose_fs=0

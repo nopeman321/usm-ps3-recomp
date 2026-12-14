@@ -1,0 +1,172 @@
+/* Ultimate Spider-Man PS3 - RSX Fragment Shader (compiled via cgc -profile fp40 + cgcomp -f -a)
+ *
+ * ZERO uniform float4 parameters! All per-draw constants arrive via TEXCOORD2..7
+ * from VP40, so FP40 microcode is static in VRAM and loaded ONCE at boot.
+ * Single trailing `return out_col;` prevents cgcomp -f -a crashes.
+ */
+
+struct FsIn {
+    float4 col0    : COLOR0;
+    float4 col1    : COLOR1;
+    float4 tc01    : TEXCOORD0;
+    float4 tc23    : TEXCOORD1;
+    float4 f_ctrl  : TEXCOORD2; /* x=pass(0..4), y=cel_en, z=white_webs, w=0 */
+    float4 f_tmask : TEXCOORD3;
+    float4 f_stg0  : TEXCOORD4;
+    float4 f_stg1  : TEXCOORD5;
+    float4 f_pc0   : TEXCOORD6; /* Mode 0: u_pc0; Mode 1..3: u_post */
+    float4 f_fog   : TEXCOORD7; /* Mode 0: (fog_f, fogc.rgb); Mode 3: u_gamma */
+};
+
+float4 main(
+    FsIn i,
+    uniform sampler2D s0 : TEXUNIT0,
+    uniform sampler2D s1 : TEXUNIT1,
+    uniform sampler2D s2 : TEXUNIT2,
+    uniform sampler2D s3 : TEXUNIT3
+) : COLOR
+{
+    float4 out_col = float4(0.0, 0.0, 0.0, 1.0);
+
+    if (i.f_ctrl.x > 0.5) {
+        if (i.f_ctrl.x < 1.5) {
+            /* Mode 1: Bloom bright-pass + 4-tap downsample */
+            float2 d = i.f_pc0.xy;
+            float3 c = (tex2D(s0, i.tc01.xy + float2(-d.x, -d.y)).rgb
+                      + tex2D(s0, i.tc01.xy + float2( d.x, -d.y)).rgb
+                      + tex2D(s0, i.tc01.xy + float2(-d.x,  d.y)).rgb
+                      + tex2D(s0, i.tc01.xy + float2( d.x,  d.y)).rgb) * 0.25;
+            float lum = dot(c, float3(0.299, 0.587, 0.114));
+            float w = saturate((lum - i.f_pc0.w) * 2.5);
+            out_col = float4(c * w, 1.0);
+        } else if (i.f_ctrl.x < 2.5) {
+            /* Mode 2: 4-tap tent blur */
+            float2 d = i.f_pc0.xy;
+            float3 c = (tex2D(s0, i.tc01.xy + float2(-d.x, -d.y)).rgb
+                      + tex2D(s0, i.tc01.xy + float2( d.x, -d.y)).rgb
+                      + tex2D(s0, i.tc01.xy + float2(-d.x,  d.y)).rgb
+                      + tex2D(s0, i.tc01.xy + float2( d.x,  d.y)).rgb) * 0.25;
+            out_col = float4(c, 1.0);
+        } else if (i.f_ctrl.x < 3.5) {
+            /* Mode 3: Composite scene + bloom + console palette + gamma */
+            float4 base = tex2D(s0, i.tc01.xy);
+            if (i.f_pc0.z > 0.001) {
+                base.rgb = saturate(base.rgb + tex2D(s1, i.tc01.xy).rgb * i.f_pc0.z);
+            }
+            if (i.f_fog.w > 0.5) {
+                float l = dot(base.rgb, float3(0.299, 0.587, 0.114));
+                float3 sat = lerp(float3(l, l, l), base.rgb, 1.12);
+                base.rgb = saturate((sat - 0.5) * 1.06 + 0.5);
+            }
+            base.rgb = pow(max(base.rgb, float3(0.0001, 0.0001, 0.0001)), i.f_fog.xyz);
+            out_col = float4(base.rgb, 1.0);
+        } else {
+            /* Mode 4: 2D UI / Overlay */
+            float4 ui = i.col0;
+            if (i.f_tmask.x > 0.5) {
+                ui *= tex2D(s0, i.tc01.xy);
+            }
+            out_col = ui;
+        }
+    } else {
+        /* Mode 0: 3D/2D Game Scene
+         *
+         * HARDWARE FIX: keep this whole path straight-line. Nested if/else and
+         * ?: made cgc emit half-precision predicate chains (SHORT TEMP H0,
+         * MOVXC/MULXC/SEQX) in the fp40 microcode; on a real PS3 that path
+         * returned black RGB even though vertex colors, textures and uniforms
+         * were valid. Every decision below is a full-precision numeric mask
+         * built with step(), and all arithmetic stays in R registers.
+         *
+         * The PPU binds a white 1x1 fallback to every disabled sampler, so the
+         * four unconditional fetches are safe for draws that use fewer stages.
+         */
+        float4 t0 = tex2D(s0, i.tc01.xy);
+        float4 t1 = tex2D(s1, i.tc01.zw);
+        float4 t2 = tex2D(s2, i.tc23.xy);
+        float4 t3 = tex2D(s3, i.tc23.zw);
+        float4 cur = saturate(i.col0);
+
+        /* Stage 0: modulate / add / alpha mode (numeric masks, no predicates) */
+        float3 s0_mul = cur.rgb * t0.rgb * i.f_stg0.y;
+        float3 s0_mix = lerp(s0_mul, t0.rgb, i.f_stg0.x);
+        cur.rgb = saturate(s0_mix + t0.rgb * i.f_stg0.z);
+        float a_tex  = step(0.5, i.f_stg0.w) * (1.0 - step(1.5, i.f_stg0.w));
+        float a_prod = step(1.5, i.f_stg0.w);
+        cur.a = lerp(lerp(cur.a, t0.a, a_tex), cur.a * t0.a, a_prod);
+
+        /* Stage 1: twelve fixed-function color/alpha ops, selected one-hot. */
+        float s1 = i.f_stg1.x * step(0.5, i.f_tmask.y);
+        float m1  = step(0.5, s1)  * (1.0 - step(1.5, s1));
+        float m2  = step(1.5, s1)  * (1.0 - step(2.5, s1));
+        float m3  = step(2.5, s1)  * (1.0 - step(3.5, s1));
+        float m4  = step(3.5, s1)  * (1.0 - step(4.5, s1));
+        float m5  = step(4.5, s1)  * (1.0 - step(5.5, s1));
+        float m6  = step(5.5, s1)  * (1.0 - step(6.5, s1));
+        float m7  = step(6.5, s1)  * (1.0 - step(7.5, s1));
+        float m8  = step(7.5, s1)  * (1.0 - step(8.5, s1));
+        float m9  = step(8.5, s1)  * (1.0 - step(9.5, s1));
+        float m10 = step(9.5, s1)  * (1.0 - step(10.5, s1));
+        float m11 = step(10.5, s1) * (1.0 - step(11.5, s1));
+        float m12 = step(11.5, s1) * (1.0 - step(12.5, s1));
+
+        float3 c1  = cur.rgb * t1.rgb;
+        float3 c2  = saturate(cur.rgb + t1.rgb);
+        float3 c3  = lerp(t0.rgb, t1.rgb, t1.a) * saturate(i.col0.rgb);
+        float3 c4  = saturate(cur.rgb * t1.rgb * 2.0);
+        float3 c5  = lerp(cur.rgb, t1.rgb, i.f_pc0.a);
+        float3 c6  = saturate(cur.rgb * t1.a + i.f_pc0.rgb);
+        float3 c7  = saturate(cur.rgb * i.f_pc0.a + t1.rgb);
+        float3 c8  = saturate(cur.rgb * t1.a + t1.rgb);
+        float3 c9  = cur.rgb * (1.0 - t1.a);
+        float3 c10 = saturate(cur.rgb + t1.rgb * t0.a * i.col1.a);
+        float3 c11 = lerp(t1.rgb * t3.rgb, cur.rgb * t2.rgb, t0.a);
+        float  a11 = saturate(i.col0.a) * t2.a;
+        float4 t2m = t2 * step(0.5, i.f_tmask.z);
+        float4 t3m = t3 * step(0.5, i.f_tmask.w);
+        float4 c12 = (t0 + t1 + t2m + t3m) * 0.25;
+
+        float msum = m1 + m2 + m3 + m4 + m5 + m6 + m7 + m8 + m9 + m10 + m11 + m12;
+        cur.rgb = cur.rgb * (1.0 - msum)
+                + c1 * m1 + c2 * m2 + c3 * m3 + c4 * m4 + c5 * m5 + c6 * m6
+                + c7 * m7 + c8 * m8 + c9 * m9 + c10 * m10 + c11 * m11 + c12.rgb * m12;
+        cur.a = lerp(cur.a, a11, m11);
+        cur.a = lerp(cur.a, c12.a, m12);
+
+        /* Stage 2: additive / multiplicative / alpha-mask / alpha-select. */
+        float s2 = i.f_stg1.z * step(0.5, i.f_tmask.z);
+        float n1 = step(0.5, s2) * (1.0 - step(1.5, s2));
+        float n2 = step(1.5, s2) * (1.0 - step(2.5, s2));
+        float n3 = step(2.5, s2) * (1.0 - step(3.5, s2));
+        float n4 = step(3.5, s2) * (1.0 - step(4.5, s2));
+        float3 d1 = saturate(cur.rgb + t2.rgb * i.f_pc0.rgb);
+        float3 d2 = cur.rgb * t2.rgb;
+        float3 d3 = cur.rgb * (1.0 - t2.a);
+        float  a4 = saturate((saturate(i.col0.a) + t0.a) * t2.a);
+        cur.rgb = cur.rgb * (1.0 - (n1 + n2 + n3)) + d1 * n1 + d2 * n2 + d3 * n3;
+        cur.a = lerp(cur.a * (1.0 - n2) + (cur.a * t2.a) * n2, a4, n4);
+
+        /* Stage 3: final RGB multiply. */
+        float s3 = step(0.5, i.f_stg1.w) * step(0.5, i.f_tmask.w);
+        cur.rgb *= lerp(float3(1.0, 1.0, 1.0), t3.rgb, s3);
+
+        /* Specular highlight (already gated in VP40). */
+        cur.rgb = saturate(cur.rgb + i.col1.rgb);
+
+        /* Optional Cel-shading band boost (numeric mask instead of branches). */
+        float lum = dot(cur.rgb, float3(0.299, 0.587, 0.114));
+        float q = lerp(0.68, 0.85, step(0.28, lum));
+        q = lerp(q, 1.0, step(0.65, lum));
+        float cel_w = 0.18 * step(0.5, i.f_ctrl.y);
+        cur.rgb = lerp(cur.rgb, cur.rgb * (q / max(lum, 0.05)), cel_w);
+
+        /* Optional White Webs tint. */
+        cur.rgb = lerp(cur.rgb, float3(0.95, 0.96, 1.0), 0.35 * step(0.5, i.f_ctrl.z));
+
+        /* Manhattan Distance Fog (precomputed in VP40). */
+        cur.rgb = lerp(cur.rgb, i.f_fog.gba, i.f_fog.r);
+        out_col = saturate(cur);
+    }
+
+    return out_col;
+}
