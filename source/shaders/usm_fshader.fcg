@@ -35,42 +35,10 @@ float usm_gt(float x, float edge)
     return saturate((x - edge) * 4096.0);
 }
 
-/* USM000011 hardware uniform-presence probe (already answered on real PS3:
- * textured world draws came out white => u_stage0.y, u_tex_mask.x and
- * u_stage0.w all reach the fragment shader with values > 0.5). */
+/* USM000011 hardware uniform-presence probe.
+ * R = (u_stage0.y > 0.5), G = (u_tex_mask.x > 0.5), B = (u_stage0.w > 0.5).
+ * Expected on textured stage-0 draws: white (1,1,1). */
 #define USM_DIAG_UNIFORM_FLAGS 0
-
-/* USM000012 incremental probe: execute ONLY the real Stage-0 RGB arithmetic
- * (modulate / texture-only mix / additive) and output it with alpha forced to
- * 1.0 so blending/alpha cannot hide the result. This uses runtime u_stage0
- * values but no usm_gt masks and no Stage 1/2/3 or fog. */
-#define USM_DIAG_STAGE0_RGB 0
-
-/* USM000013 incremental probe: run the complete Stage 0/1/2/3 RGB arithmetic
- * (all textured-stage masks via usm_gt) but output alpha forced to 1.0 and
- * skip specular/cel/tint/fog. Isolates the RGB stage chain from alpha and
- * from the optional post-stage effects. */
-#define USM_DIAG_STAGES_RGB 0
-
-/* USM000014 incremental probe: identical to the full production Mode 0
- * pipeline (Stage 0/1/2/3 + specular + cel + white webs + fog) but the final
- * alpha is forced opaque. If this renders while the normal build is black,
- * the RGB/extras code is healthy and only the computed alpha is hiding it. */
-#define USM_DIAG_FORCE_ALPHA1 0
-
-/* USM000015 hardware alpha-channel probe (Mode 0 only, opaque output):
- *   R = t0.a sampled from the bound texture (DXT alpha / A8R8G8B8 alpha)
- *   G = cur.a = saturate(vertex COLOR0 alpha) arriving from the vertex shader
- *   B = alpha actually computed by Stage 0 for ST0.w=(v0.a*t0.a for 2):
- *       lerp(lerp(cur.a, t0.a, a_tex), cur.a*t0.a, a_prod)
- * Output A is forced to 1.0 so the result is visible regardless of blending.
- * Expected for opaque textured world draws with healthy inputs: white.
- *   cyan   (0,1,1) => t0.a == 0 (texture alpha suspect)
- *   magenta(1,0,1) => vertex alpha == 0 (VS colour path suspect)
- *   yellow (1,1,0) => inputs healthy but Stage-0 alpha arithmetic suspect
- *   black  => all three zero
- * Modes 1..4 (bloom/composite/UI) stay untouched. */
-#define USM_DIAG_ALPHA_CHANNELS 1
 
 float4 main(
     FsIn i,
@@ -141,21 +109,7 @@ float4 main(
         float4 t3 = tex2D(s3, i.tc23.zw);
         float4 cur = saturate(i.col0);
 
-#if USM_DIAG_ALPHA_CHANNELS
-        float a_tex  = usm_gt(i.f_stg0.w, 0.5) * (1.0 - usm_gt(i.f_stg0.w, 1.5));
-        float a_prod = usm_gt(i.f_stg0.w, 1.5);
-        float a_s0   = lerp(lerp(cur.a, t0.a, a_tex), cur.a * t0.a, a_prod);
-        out_col = float4(t0.a, cur.a, a_s0, 1.0);
-#elif USM_DIAG_STAGE0_RGB
-        /* Stage 0 RGB only: cur = saturate(col0), then the real D3D8 stage
-         * modulator. Typical world draws have ST0=(0,1,0,2):
-         * s0_mul = cur.rgb * t0.rgb * 1.0; s0_mix = lerp(s0_mul,t0.rgb,0);
-         * result = saturate(s0_mix + t0.rgb*0). */
-        float3 s0_mul = cur.rgb * t0.rgb * i.f_stg0.y;
-        float3 s0_mix = lerp(s0_mul, t0.rgb, i.f_stg0.x);
-        float3 s0_rgb = saturate(s0_mix + t0.rgb * i.f_stg0.z);
-        out_col = float4(s0_rgb, 1.0);
-#elif USM_DIAG_UNIFORM_FLAGS
+#if USM_DIAG_UNIFORM_FLAGS
         out_col = float4(usm_gt(i.f_stg0.y, 0.5),
                          usm_gt(i.f_tmask.x, 0.5),
                          usm_gt(i.f_stg0.w, 0.5), 1.0);
@@ -166,11 +120,9 @@ float4 main(
         float3 s0_mul = cur.rgb * t0.rgb * i.f_stg0.y;
         float3 s0_mix = lerp(s0_mul, t0.rgb, i.f_stg0.x);
         cur.rgb = saturate(s0_mix + t0.rgb * i.f_stg0.z);
-#if !USM_DIAG_STAGES_RGB
         float a_tex  = usm_gt(i.f_stg0.w, 0.5) * (1.0 - usm_gt(i.f_stg0.w, 1.5));
         float a_prod = usm_gt(i.f_stg0.w, 1.5);
         cur.a = lerp(lerp(cur.a, t0.a, a_tex), cur.a * t0.a, a_prod);
-#endif
 
         /* Stage 1: twelve fixed-function color/alpha ops, selected one-hot. */
         float s1 = i.f_stg1.x * usm_gt(i.f_tmask.y, 0.5);
@@ -207,10 +159,8 @@ float4 main(
         cur.rgb = cur.rgb * (1.0 - msum)
                 + c1 * m1 + c2 * m2 + c3 * m3 + c4 * m4 + c5 * m5 + c6 * m6
                 + c7 * m7 + c8 * m8 + c9 * m9 + c10 * m10 + c11 * m11 + c12.rgb * m12;
-#if !USM_DIAG_STAGES_RGB
         cur.a = lerp(cur.a, a11, m11);
         cur.a = lerp(cur.a, c12.a, m12);
-#endif
 
         /* Stage 2: additive / multiplicative / alpha-mask / alpha-select. */
         float s2 = i.f_stg1.z * usm_gt(i.f_tmask.z, 0.5);
@@ -223,17 +173,12 @@ float4 main(
         float3 d3 = cur.rgb * (1.0 - t2.a);
         float  a4 = saturate((saturate(i.col0.a) + t0.a) * t2.a);
         cur.rgb = cur.rgb * (1.0 - (n1 + n2 + n3)) + d1 * n1 + d2 * n2 + d3 * n3;
-#if !USM_DIAG_STAGES_RGB
         cur.a = lerp(cur.a * (1.0 - n2) + (cur.a * t2.a) * n2, a4, n4);
-#endif
 
         /* Stage 3: final RGB multiply. */
         float s3 = usm_gt(i.f_stg1.w, 0.5) * usm_gt(i.f_tmask.w, 0.5);
         cur.rgb *= lerp(float3(1.0, 1.0, 1.0), t3.rgb, s3);
 
-#if USM_DIAG_STAGES_RGB
-        out_col = float4(saturate(cur.rgb), 1.0);
-#else
         /* Specular highlight (already gated in VP40). */
         cur.rgb = saturate(cur.rgb + i.col1.rgb);
 
@@ -250,10 +195,6 @@ float4 main(
         /* Manhattan Distance Fog (precomputed in VP40). */
         cur.rgb = lerp(cur.rgb, i.f_fog.gba, i.f_fog.r);
         out_col = saturate(cur);
-#if USM_DIAG_FORCE_ALPHA1
-        out_col.a = 1.0;
-#endif
-#endif
 #endif
     }
 

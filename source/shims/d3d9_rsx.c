@@ -2892,6 +2892,33 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
 
     /* Fixed-function + programmable RSX render states (cached across draws) */
     int cvalid = g_rsx_cache.valid;
+
+    /* Diagnostic RSX ROP overrides (E4). OFF by default: telemetry.cfg keys
+     * rsx_diag_alpha_test_off / rsx_diag_blend_off default to 0 and are read
+     * once at boot by telemetry_init(). Scope is limited to Mode 0 draws
+     * (game scene pass: u_ps_ctrl[0] is the fragment-shader pass, 0 = Mode 0).
+     * Only the effective RSX alpha-test enable and blend enable presented to
+     * libGCM are derived here; depth test/write/func, stencil, color mask,
+     * culling and every shader constant stay untouched. With both keys at 0
+     * the effective values equal the original D3D state and the call sequence
+     * is byte-for-byte the pre-existing one. */
+    const uint32_t diag_mode0 = (dd->u_ps_ctrl[0] == 0.0f) ? 1u : 0u;
+    const uint32_t diag_atest_off = (diag_mode0 && telemetry_rsx_diag_alpha_test_off()) ? 1u : 0u;
+    const uint32_t diag_blend_off = (diag_mode0 && telemetry_rsx_diag_blend_off()) ? 1u : 0u;
+    const uint32_t eff_alpha_test_en = diag_atest_off ? 0u : dd->alpha_test_en;
+    const uint32_t eff_blend_en      = diag_blend_off ? 0u : dd->blend_en;
+    if (diag_atest_off || diag_blend_off) {
+        /* Evidencia E4: primeras 24 llamadas con override activo; muestra el
+         * estado D3D original y el estado RSX efectivo. Con flags a 0 no se
+         * emite ninguna linea (log identico a la baseline). */
+        static uint32_t diag_ovr_logged = 0u;
+        if (diag_ovr_logged < 24u) {
+            diag_ovr_logged++;
+            rc_log("[RSXOVR] mode0=%u atestOff=%u blendOff=%u effAlphaTestEn=%u effBlendEn=%u (orig atest=%u blendEn=%u src=%u dst=%u cmask=0x%x)\n",
+                   diag_mode0, diag_atest_off, diag_blend_off, eff_alpha_test_en, eff_blend_en,
+                   dd->alpha_test_en, dd->blend_en, dd->src_blend, dd->dst_blend, dd->color_mask);
+        }
+    }
     if (!cvalid || g_rsx_cache.vp_x != dd->vp_x || g_rsx_cache.vp_y != dd->vp_y ||
         g_rsx_cache.vp_w != dd->vp_w || g_rsx_cache.vp_h != dd->vp_h ||
         g_rsx_cache.vp_minz != dd->vp_minz || g_rsx_cache.vp_maxz != dd->vp_maxz) {
@@ -2931,20 +2958,20 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         g_rsx_cache.z_func = dd->z_func;
     }
 
-    if (!cvalid || g_rsx_cache.alpha_test_en != dd->alpha_test_en) {
-        rsxSetAlphaTestEnable(g_ctx, dd->alpha_test_en ? GCM_TRUE : GCM_FALSE);
-        g_rsx_cache.alpha_test_en = dd->alpha_test_en;
+    if (!cvalid || g_rsx_cache.alpha_test_en != eff_alpha_test_en) {
+        rsxSetAlphaTestEnable(g_ctx, eff_alpha_test_en ? GCM_TRUE : GCM_FALSE);
+        g_rsx_cache.alpha_test_en = eff_alpha_test_en;
     }
     if (!cvalid || g_rsx_cache.alpha_func != dd->alpha_func || g_rsx_cache.alpha_ref != dd->alpha_ref) {
         rsxSetAlphaFunc(g_ctx, d3d_cmp_to_gcm(dd->alpha_func), dd->alpha_ref & 0xFFu);
         g_rsx_cache.alpha_func = dd->alpha_func; g_rsx_cache.alpha_ref = dd->alpha_ref;
     }
 
-    if (!cvalid || g_rsx_cache.blend_en != dd->blend_en) {
-        rsxSetBlendEnable(g_ctx, dd->blend_en ? GCM_TRUE : GCM_FALSE);
-        g_rsx_cache.blend_en = dd->blend_en;
+    if (!cvalid || g_rsx_cache.blend_en != eff_blend_en) {
+        rsxSetBlendEnable(g_ctx, eff_blend_en ? GCM_TRUE : GCM_FALSE);
+        g_rsx_cache.blend_en = eff_blend_en;
     }
-    if (dd->blend_en) {
+    if (eff_blend_en) {
         if (!cvalid || g_rsx_cache.src_blend != dd->src_blend || g_rsx_cache.dst_blend != dd->dst_blend ||
             g_rsx_cache.sep_alpha != dd->sep_alpha || g_rsx_cache.src_blend_a != dd->src_blend_a ||
             g_rsx_cache.dst_blend_a != dd->dst_blend_a) {

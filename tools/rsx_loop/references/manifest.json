@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "created_utc": "2026-12-15T02:19:06+00:00",
+  "status": "awaiting_authoritative_visual_references",
+  "goldens": [],
+  "excluded_local_evidence": [
+    "docs/evidence/probe_channels_menu.png",
+    "docs/evidence/probe_channels_gameplay.png",
+    "docs/evidence/candidate_c_hud.png"
+  ],
+  "note": "Las imágenes locales de docs/evidence son sondas de hardware, no referencias visuales del juego original."
+}

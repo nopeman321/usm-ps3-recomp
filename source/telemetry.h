@@ -149,6 +149,8 @@ typedef struct UsmTelemConfig {
     int      verbose_fs;
     int      verbose_stubs;
     int      home_guard;     /* 1 = ignore SYSUTIL_EXIT_GAME (Home/Quit con choque accidental) */
+    int      rsx_diag_alpha_test_off; /* DIAGNOSTICO (E4), default 0: fuerza alpha test OFF en draws Mode 0 */
+    int      rsx_diag_blend_off;      /* DIAGNOSTICO (E4), default 0: fuerza blend OFF (neutro ONE/ZERO) en draws Mode 0 */
 } UsmTelemConfig;
 
 /* Lifecycle & config */
@@ -160,6 +162,8 @@ int  telemetry_is_hud_enabled(void);
 void telemetry_set_hud_enabled(int enabled);
 void telemetry_toggle_hud(void);
 int  telemetry_is_home_guard_enabled(void);
+int  telemetry_rsx_diag_alpha_test_off(void);
+int  telemetry_rsx_diag_blend_off(void);
 
 /* Logging (thread-safe, unbuffered LV2 write + ring buffer + optional UDP) */
 uint64_t telemetry_elapsed_ms(void);

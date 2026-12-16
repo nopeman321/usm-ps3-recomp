@@ -92,7 +92,7 @@ static char                  g_phase_detail[64] = "boot";
 /* home_guard defaults OFF: PS/Home -> Quit (SYSUTIL_EXIT_GAME) must always be
  * able to return to the XMB. The opt-in guard only exists for diagnostic runs
  * that explicitly request it in telemetry.cfg (home_guard=1). */
-static UsmTelemConfig        g_cfg = { 1, 0, "255.255.255.255", 9999u, 0, 0, 0 };
+static UsmTelemConfig        g_cfg = { 1, 0, "255.255.255.255", 9999u, 0, 0, 0, 0, 0 };
 
 static TelemThreadSlot g_tthreads[MAX_TELEM_THREADS];
 static __thread TelemThreadSlot* g_tls_telem_slot = NULL;
@@ -274,6 +274,12 @@ static void load_cfg_file(const char* path) {
                     g_cfg.verbose_stubs = (atoi(val) != 0) ? 1 : 0;
                 } else if (strcasecmp(key, "home_guard") == 0) {
                     g_cfg.home_guard = (atoi(val) != 0) ? 1 : 0;
+                } else if (strcasecmp(key, "rsx_diag_alpha_test_off") == 0) {
+                    /* Diagnostico E4 (solo shim con overrides RSX): default 0. */
+                    g_cfg.rsx_diag_alpha_test_off = (atoi(val) != 0) ? 1 : 0;
+                } else if (strcasecmp(key, "rsx_diag_blend_off") == 0) {
+                    /* Diagnostico E4 (solo shim con overrides RSX): default 0. */
+                    g_cfg.rsx_diag_blend_off = (atoi(val) != 0) ? 1 : 0;
                 }
             }
             if (!nl) break;
@@ -345,6 +351,12 @@ void telemetry_init(void) {
     telemetry_log("telem: initialized (hud=%d udp=%d target=%s:%u verbose_fs=%d)\n",
                   g_cfg.hud_enabled, g_cfg.udp_enabled, g_cfg.udp_ip,
                   (unsigned)g_cfg.udp_port, g_cfg.verbose_fs);
+    if (g_cfg.rsx_diag_alpha_test_off || g_cfg.rsx_diag_blend_off) {
+        /* Solo aparece cuando el shim diagnostico tiene overrides activos:
+         * con flags a 0 el log de arranque es identico al de la baseline. */
+        telemetry_log("rsx_diag: alpha_test_off=%d blend_off=%d (solo draws Mode 0; depth/cmask intactos)\n",
+                      g_cfg.rsx_diag_alpha_test_off, g_cfg.rsx_diag_blend_off);
+    }
 }
 
 void telemetry_init_network_if_configured(void) {
@@ -446,6 +458,8 @@ int  telemetry_is_hud_enabled(void) { return __atomic_load_n(&g_cfg.hud_enabled,
 void telemetry_set_hud_enabled(int enabled) { __atomic_store_n(&g_cfg.hud_enabled, enabled ? 1 : 0, __ATOMIC_RELAXED); }
 void telemetry_toggle_hud(void) { __atomic_xor_fetch(&g_cfg.hud_enabled, 1, __ATOMIC_RELAXED); }
 int  telemetry_is_home_guard_enabled(void) { return __atomic_load_n(&g_cfg.home_guard, __ATOMIC_ACQUIRE); }
+int  telemetry_rsx_diag_alpha_test_off(void) { return __atomic_load_n(&g_cfg.rsx_diag_alpha_test_off, __ATOMIC_ACQUIRE); }
+int  telemetry_rsx_diag_blend_off(void) { return __atomic_load_n(&g_cfg.rsx_diag_blend_off, __ATOMIC_ACQUIRE); }
 
 void telemetry_log_vprintf(const char* fmt, va_list ap) {
     if (!fmt) return;

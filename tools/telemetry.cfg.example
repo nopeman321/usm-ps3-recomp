@@ -20,3 +20,14 @@ verbose_fs=0
 #               interrupt the test (you must then close via the game/console).
 # The firmware-drawn PS overlay itself is always outside app control.
 home_guard=0
+
+# --- Diagnostic RSX ROP overrides (E4; diagnostic shim only, default OFF) ---
+# Scope: only Mode 0 draws (game scene pass, u_ps_ctrl.x == 0). Depth test/write,
+# depth func, stencil and color mask are never altered. With both set to 0 the
+# shim executes the exact original state path and logs identically.
+# rsx_diag_alpha_test_off=1 : force RSX alpha test OFF (keeps blend as-is).   [E4 variant B]
+# rsx_diag_blend_off=1      : force RSX blend OFF (source written unchanged,   [E4 variant C]
+#                             equivalent to ONE/ZERO). Use together with alpha_test_off.
+# Never enable in a non-diagnostic build; leave both at 0 for normal runs.
+rsx_diag_alpha_test_off=0
+rsx_diag_blend_off=0
