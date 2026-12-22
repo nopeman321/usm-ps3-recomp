@@ -659,7 +659,11 @@ static volatile float          g_cfg_ink_thick    = 0.0f;
 static volatile int            g_cfg_white_webs   = 0;
 static volatile int            g_cfg_bloom        = 0;
 static volatile int            g_cfg_palette_mode = USM_PALETTE_PC;
-static volatile float          g_cfg_gamma        = 1.0f;
+/* Display transfer for linear scene values on an sRGB TV (~1/2.2).  A gamma
+ * of 1.0 leaves low/mid Mode 0 RGB values (notably after Stage 0 modulation)
+ * nearly black on real hardware; P4 localized the drop there.  This only
+ * affects the final display composite; diagnostics/shader math stay intact. */
+static volatile float          g_cfg_gamma        = 0.4545f;
 static volatile int            g_cfg_fog_enabled  = 1;
 static volatile float          g_cfg_draw_dist    = 1.0f;
 static volatile int            g_cfg_wireframe    = 0;

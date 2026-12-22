@@ -40,6 +40,31 @@ float usm_gt(float x, float edge)
  * Expected on textured stage-0 draws: white (1,1,1). */
 #define USM_DIAG_UNIFORM_FLAGS 0
 
+/* --- Diagnostic input probes over the historical Mode 0 pipeline (default 0) ---
+ * Each probe changes ONLY the Mode 0 final output (pass f_ctrl.x == 0), keeps
+ * Modes 1..4 untouched, and emits alpha 1.0 so the colour is visible whatever
+ * the draw's alpha test / blend state. With all probes at 0 the preprocessed
+ * Mode 0 code is unchanged.
+ *   USM_DIAG_T0_RGB       : R/G/B = raw texture unit 0 sample (t0.rgb), A=1.
+ *                           Answers "does sampled texture RGB arrive dark?".
+ *   USM_DIAG_SRC_RGB      : R/G/B = final computed Mode 0 source colour after
+ *                           the full chain (cur.rgb), before ROP, A=1. Answers
+ *                           "is the computed source colour dark even though
+ *                           Stage-0 RGB may be bright?".
+ *   USM_DIAG_ALPHA_CHANNELS: R=t0.a, G=COLOR0 alpha (i.col0.a), B=final cur.a
+ *                           (after Stage 0..2 alpha chain), A=1. Answers
+ *                           "which input alpha is low: texture, vertex, final?".
+ *   USM_DIAG_RGB_CHAIN     : R/G/B = peak-channel threshold bits for COL0 input,
+ *                           RGB after Stage 0 and final cur.rgb (>0.25), A=1.
+ *                           tex_only draws (f_stg0.x>0.5), including the final
+ *                           fullscreen RT copy (also Mode 0), keep their original
+ *                           output so the bits are not transformed twice.
+ */
+#define USM_DIAG_T0_RGB 0
+#define USM_DIAG_SRC_RGB 0
+#define USM_DIAG_ALPHA_CHANNELS 0
+#define USM_DIAG_RGB_CHAIN 0
+
 float4 main(
     FsIn i,
     uniform sampler2D s0 : TEXUNIT0,
@@ -123,6 +148,9 @@ float4 main(
         float a_tex  = usm_gt(i.f_stg0.w, 0.5) * (1.0 - usm_gt(i.f_stg0.w, 1.5));
         float a_prod = usm_gt(i.f_stg0.w, 1.5);
         cur.a = lerp(lerp(cur.a, t0.a, a_tex), cur.a * t0.a, a_prod);
+#if USM_DIAG_RGB_CHAIN
+        float dbg_stage0_bit = usm_gt(max(max(cur.rgb.r, cur.rgb.g), cur.rgb.b), 0.25);
+#endif
 
         /* Stage 1: twelve fixed-function color/alpha ops, selected one-hot. */
         float s1 = i.f_stg1.x * usm_gt(i.f_tmask.y, 0.5);
@@ -195,6 +223,23 @@ float4 main(
         /* Manhattan Distance Fog (precomputed in VP40). */
         cur.rgb = lerp(cur.rgb, i.f_fog.gba, i.f_fog.r);
         out_col = saturate(cur);
+
+#if USM_DIAG_T0_RGB
+        out_col = float4(saturate(t0.rgb), 1.0);
+#elif USM_DIAG_SRC_RGB
+        out_col = float4(saturate(cur.rgb), 1.0);
+#elif USM_DIAG_ALPHA_CHANNELS
+        out_col = float4(saturate(t0.a), saturate(i.col0.a), saturate(cur.a), 1.0);
+#elif USM_DIAG_RGB_CHAIN
+        float3 dbg_c0  = saturate(i.col0.rgb);
+        float3 dbg_fin = saturate(cur.rgb);
+        float3 dbg_bits = float3(
+            usm_gt(max(max(dbg_c0.r, dbg_c0.g), dbg_c0.b), 0.25),
+            dbg_stage0_bit,
+            usm_gt(max(max(dbg_fin.r, dbg_fin.g), dbg_fin.b), 0.25));
+        float dbg_copy = usm_gt(i.f_stg0.x, 0.5);
+        out_col = lerp(float4(dbg_bits, 1.0), saturate(cur), dbg_copy);
+#endif
 #endif
     }
 

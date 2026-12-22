@@ -1,0 +1,37 @@
+# EGM Goldfish — RGB-PROBE — Ronda 1 — design_critic
+
+- **Target:** `E:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` (131 líneas, archivo completo).
+- **SHA-256 verificado:** `8011B47B2E1A1877BC462839A80A2543B8FB59211390C0B6342E18CCF9D3AA42`.
+- **Veredicto:** **NO CLEAN**
+- **Recuento:** Blocker 0 / Major 5 / Nit 2
+- **Timeline:** tree=tree-2a7fb9219982abe7; task=egm-review
+
+## Hallazgos
+
+### M-01 — Severidad: Major
+- **Affected Scope:** §1.3 (l.22), §4.2 (l.91–93), §5 fila R1 (l.113); README del run, l.11.
+- **Finding & Recommendation:** «No atribuible al alpha test/blend» y «ROP en defaults» no se siguen de estas sondas. Las sondas solo fuerzan `A=1` a la salida; el shim no toca el estado ROP del juego salvo que se activen sus overrides (`telemetry.cfg`), y ausencia de cfg significa flags 0, no «ROP en defaults». Con `A=1` pasan los casos usuales (`GREATER/128`, `SRC_ALPHA/INV_SRC_ALPHA`), pero siguen activos depth/stencil/color mask, pruebas con `func/ref` que rechacen 255 y factores de blend no estándar o aditivos; nada de eso se registró por draw en estas ejecuciones. Lo máximo que muestran P1–P3 es que `saturate(cur.rgb)` es oscuro en los draws que sobreviven al ROP. La evidencia previa D-E4-C (verbal, sin fotos) apunta en la misma dirección, pero no vuelve autónoma esta inferencia. Recomendación: repetir con cfg embebida `rsx_diag_alpha_test_off=1` y `rsx_diag_blend_off=1` o registrar el estado ROP efectivo por draw; citar D-E4-C como evidencia separada y rebajar l.22/93 a «fuente RGB final oscura; ROP no controlado en estas sondas».
+
+### M-02 — Severidad: Major
+- **Affected Scope:** §1.4 (l.23), §3.2/§4.3 (l.72, 79, 97–99), §5 filas H2/H3 (l.111–112).
+- **Finding & Recommendation:** Se infiere por canal que el blanco/lavanda implica `t0.a`, `COL0.a` y `cur.a` altos y que eso retira apoyo a H2/H3, tratando una foto de cámara sin calibrar como lectura cromática. La imagen de P3 está autoexpuesta y con balance de blancos automático, con bandas de moiré verde/magenta; la exposición puede saturar y el AWB puede neutralizar un tinte moderado de un canal. No hay framebuffer, readback, histograma ni referencia de color en escena. El propio «fondo verde» verbal de la intro frente al blanco del gameplay confirma que la lectura depende del estado/exposición. «Los tres alfas están altos o saturados» no es una observación válida más allá de «no se distingue tinte a simple vista». Recomendación: incluir en el encuadre un parche de referencia de luminancia/color o pasar a readback numérico/umbral por canal; mientras tanto, no cambiar el estado de H2/H3 y retirar la atribución de canales.
+
+### M-03 — Severidad: Major
+- **Affected Scope:** §1.2 (l.21), §3.2 tabla P1 (l.70), §4.1 (l.85–87).
+- **Finding & Recommendation:** Parte de la evidencia «positiva» de P1 son artefactos que no acreditan T0 sano. «Venom magenta» se enumera como color logrado, pero con `out_col=saturate(t0.rgb)` el magenta es precisamente el patrón de verde bajo/ausente; el informe sellado ya advierte (AP-USM-RSX-4, l.196) que magenta = `t0.g=0`. Igualmente, las superficies blancas/lavanda dominantes pueden ser el fallback blanco 1×1 ligado a samplers deshabilitados (comentario del shader, l.122–123), no texeles de la textura. El informe admite el fallback pero sigue contando «superficies claras y coloridas» y «amplias superficies muestreadas» como prueba principal. P1 solo sostiene que hay draws cuyos samples de T0 no son negros (personajes/suelo coloreados), no que las amplias superficies claras provengan de texturas sanas. Recomendación: reclasificar magenta y blancos como anomalías; contar/etiquetar draws con fallback y añadir comprobación por canal (R, G, B por separado o textura sintética) antes de descartar defectos de textura/binding.
+
+### M-04 — Severidad: Major
+- **Affected Scope:** §1.3/§4.2 (l.22, 91–93), §4.4 (l.103), §1.5/§4.4 (l.24, 105).
+- **Finding & Recommendation:** La «pérdida de brillo entre `t0.rgb` y `cur.rgb`» se concluye comparando ejecuciones y fotos no pareadas (P1: seis imágenes de 1280×576; P2: cuatro de 1280×720; escena, cámara y momento distintos), sin correspondencia de superficie. Que el albedo crudo sea claro y el color final con iluminación sea más oscuro es también lo que produce un sombreado/fog/material legítimos. Nunca se muestra que las superficies claras de P1 sean los mismos draws que oscurecen en P2. «Se pierde o se atenúa» presenta como hecho una hipótesis compatible. Recomendación: emparejar misma escena/cámara/contadores o instrumentar por draw/píxel; reformular como «P2 muestra `cur.rgb` oscuro en amplias zonas y P1 muestra `t0.rgb` con color en otros frames; compatible con atenuación no cuantificada», y contrastar con la salida iluminada esperada o un golden para separar anomalía de sombreado normal.
+
+### M-05 — Severidad: Major
+- **Affected Scope:** §1.5/§4.4 (l.24, 105).
+- **Finding & Recommendation:** La siguiente prueba no es todavía discriminante tal como está redactada. (i) Repite la lectura cualitativa por foto con `A=1`, sin referencia ni control de ROP, con los mismos confounds de exposición, tinte, fallback y ROP. (ii) «Si `i.col0.rgb` ya es oscuro, la atenuación está en el VS/constantes de material» no distingue un defecto de VS/material de un material, sombra o iluminación legítimamente oscuros: falta un valor esperado o comparación con atributos crudos/constantes. (iii) «`i.col0.rgb` o `cur.rgb` tras Stage 0» son dos variantes diferentes sin tabla de predicciones separada. Recomendación: antes o junto con el nuevo PKG, añadir readback numérico o codificación por umbral/referencia en pantalla; ejecutar una variante por cambio —A: `col0.rgb`; B: RGB tras Stage 0— y muestrear también atributo de vértice crudo/constantes para separar entrada esperada de anómala; fijar las predicciones pass/fail antes de construir y registrar/neutralizar el ROP.
+
+### N-01 — Severidad: Nit
+- **Affected Scope:** §4.1/§4.3 (l.85, 97), §2.1 (l.15); `source/shims/d3d9_rsx.c:3466–3491`, `:660–662`.
+- **Finding & Recommendation:** «Lo que se ve en P1 es el RGB crudo… sin etapas de color» y «P3 entrega al framebuffer…» omiten que el `present` del shim siempre ejecuta el composite Mode 3 sobre el buffer de escena (`pow(max(base.rgb,…), gamma)`, paleta y bloom opcionales). Con los defaults de este build (`gamma=1.0`, paleta PC, `bloom=0`, sin claves de cfg que los cambien) es identidad, pero el informe no lo declara y «Modos 1–4 intactos» no equivale a «invisibles». Recomendación: afirmar explícitamente que el composite era neutro por defecto en estos runs y condicionar a ello la lectura directa de canales.
+
+### N-02 — Severidad: Nit
+- **Affected Scope:** §3.2 (l.71), §2.1 (l.36), §7 (l.128).
+- **Finding & Recommendation:** Trazabilidad de evidencia: la foto archivada `foto_P2_02.png` está recortada por arriba, de modo que su línea de telemetría con FPS/DRW/TRI no es legible; solo P2_01 y P2_03 pueden cruzarse con heartbeats del log. Además, P1 está a 1280×576 frente a 1280×720 de P2/P3 sin explicación del recorte/escala, y la auditoría post-hoc de los ELF descifrados vive solo en `%TEMP%` (los hashes quedan en `g0.json`, pero no el artefacto). Impacto bajo porque los SHA-256 de PKG/EBOOT/FPO/logs/fotos sí se verifican y el HUD de P3_02 coincide con el log. Recomendación: documentar recorte/escala de las fotos, no usar P2_02 como corroboración de telemetría y archivar los artefactos de auditoría o citar `g0.json` como única fuente de esa comprobación.
