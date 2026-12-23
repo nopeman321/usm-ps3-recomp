@@ -695,7 +695,7 @@ static uint32_t g_np_m8_x100[10] = { 0u };
 static uint32_t g_np_m8_cnt[3]   = { 0u };
 
 /* M10 flamegraph buckets: b=f_743380 (kind 0), d=f_743440 (kind 1), o=f_77e190 (kind 2), t=f_77e220 (kind 3) */
-#define M10_SLOTS 32u
+#define M10_SLOTS 128u
 typedef struct M10Slot { uint32_t fn; uint32_t cnt; uint64_t tb; } M10Slot;
 static M10Slot g_m10_live[2][M10_SLOTS]; /* [0]=bd (743380/743440), [1]=ex (77e190/77e220) */
 static M10Slot g_m10_snap[2][M10_SLOTS];
@@ -703,7 +703,7 @@ static M10Slot g_m10_snap[2][M10_SLOTS];
 void m10_prof_add(uint32_t grp, uint32_t fn, uint64_t dt) {
     if (grp > 1u || !fn) return;
     M10Slot* tbl = g_m10_live[grp];
-    uint32_t h = ((fn * 2654435761u) >> 27) & (M10_SLOTS - 1u);
+    uint32_t h = ((fn * 2654435761u) >> 25) & (M10_SLOTS - 1u);
     for (uint32_t i = 0u; i < M10_SLOTS; i++) {
         uint32_t idx = (h + i) & (M10_SLOTS - 1u);
         if (tbl[idx].fn == fn || tbl[idx].fn == 0u) {
@@ -719,10 +719,11 @@ void m10_prof_fmt(uint32_t grp, char* out, size_t cap) {
     if (!out || cap == 0u || grp > 1u) return;
     M10Slot arr[M10_SLOTS];
     memcpy(arr, g_m10_snap[grp], sizeof(arr));
-    /* top 6 by tb */
+    /* top 12 for grp 0, top 6 for grp 1 */
+    int topn = (grp == 0u) ? 12 : 6;
     size_t pos = 0u;
     out[0] = '\0';
-    for (int k = 0; k < 6; k++) {
+    for (int k = 0; k < topn; k++) {
         int best = -1;
         uint64_t btb = 0ull;
         for (uint32_t i = 0u; i < M10_SLOTS; i++) {

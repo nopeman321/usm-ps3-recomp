@@ -928,7 +928,7 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
     {
         extern void m10_prof_fmt(uint32_t grp, char* out, size_t cap) __attribute__((weak));
         extern volatile uint32_t g_m10_sk_dup_last, g_m10_sk_vtx_last, g_m10_sk_dvtx_last;
-        char mb[180], me[180];
+        char mb[260], me[180];
         mb[0] = '\0'; me[0] = '\0';
         if (m10_prof_fmt) { m10_prof_fmt(0u, mb, sizeof(mb)); m10_prof_fmt(1u, me, sizeof(me)); }
         telemetry_log("m10b[%u] %s\n", hb_idx, mb);
