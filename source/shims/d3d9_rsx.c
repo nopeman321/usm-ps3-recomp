@@ -3717,8 +3717,16 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
                              ad_p->src_type == D3DDECLTYPE_FLOAT3 && ad_p->dst_elems >= 3u &&
                              (!ad_n || (ad_n->src_type == D3DDECLTYPE_FLOAT3 && ad_n->dst_elems >= 3u)));
             if (can_cache && !g_m11_sk_buf) {
-                g_m11_sk_buf = (float*)malloc((size_t)M11_SKCACHE_MAX_V * 6u * sizeof(float));
-                g_m11_sk_regs = (uint32_t*)malloc((size_t)M11_SKCACHE_ENTRIES * MAX_VS_CONSTS * 4u * sizeof(uint32_t));
+                static int s_m11_sk_init = 0;
+                if (!s_m11_sk_init) {
+                    s_m11_sk_init = 1;
+                    uint32_t gb = win32_perm_alloc((uint32_t)((size_t)M11_SKCACHE_MAX_V * 6u * sizeof(float)));
+                    uint32_t gr = win32_perm_alloc((uint32_t)((size_t)M11_SKCACHE_ENTRIES * MAX_VS_CONSTS * 4u * sizeof(uint32_t)));
+                    if (gb && gr) {
+                        g_m11_sk_buf  = (float*)RC_H(gb);
+                        g_m11_sk_regs = (uint32_t*)RC_H(gr);
+                    }
+                }
             }
             int cache_hit = 0;
             uint32_t do_norm_f = ad_n ? 1u : 0u;
