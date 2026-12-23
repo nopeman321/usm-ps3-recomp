@@ -56,6 +56,12 @@ typedef struct UsmStats {
  * targeting the native XMB display buffer (up to 1080p) before flip. */
 typedef void (*usm_overlay_render_cb)(gcmContextData* ctx, uint32_t out_w, uint32_t out_h, void* user);
 
+/* Fast state setters for native.c overrides */
+void       d3d9_rsx_set_ps_fast(uint32_t ps_g);
+void       d3d9_rsx_set_vs_decl_fast(uint32_t decl_g, uint32_t vs_g);
+int        d3d9_rsx_copy_mesh_buffers(uint32_t dst_vb_g, uint32_t src_vb_g, uint32_t vb_bytes,
+                                      uint32_t dst_ib_g, uint32_t src_ib_g, uint32_t ib_bytes);
+
 /* Shim registration & lifecycle */
 void d3d9_rsx_register_shims(void);
 void d3d9_rsx_shutdown(void);

@@ -20,6 +20,9 @@
 #include "shims/handle_table.h"
 #include "usm_vshader_vpo.h"
 #include "usm_fshader_fpo.h"
+#include "usm_fp_s0_fpo.h"
+#include "usm_fp_s1_fpo.h"
+#include "usm_fp_post_fpo.h"
 
 #include <ppu-lv2.h>
 #include <ppu-types.h>
@@ -48,6 +51,14 @@ typedef void (*usm_shim_fn)(Ctx* c);
 extern uint32_t win32_perm_alloc(uint32_t size);
 extern uint32_t win32_shim_register(const char* dll, const char* name, usm_shim_fn fn, int pops);
 extern uint32_t win32_shim_new(const char* name, usm_shim_fn fn, int pops);
+extern uint32_t win32_shim_new_d3d(const char* name, usm_shim_fn fn, int pops, uint8_t fence_mode);
+
+/* Parallel EXEC pipeline hooks implemented in source/recomp/native.c */
+extern volatile int  g_pipe_wbusy;
+extern Ctx* volatile g_pipe_wc;
+extern void pipe_fence_d3d(Ctx* c, const char* name);
+extern int  pipe_defer_release(Ctx* c, uint32_t obj_g);
+extern int  pipe_skip_unbind(Ctx* c);
 extern void     win32_get_staging_arena(uint32_t* out_guest_addr, uint32_t* out_size);
 extern uint32_t win32_arena_alloc(uint32_t size);
 extern void     win32_arena_free(uint32_t guest_ptr);
@@ -348,6 +359,8 @@ typedef struct ComVB {
     uint32_t  shadow_size;
     int       locked;
     uint32_t  lock_staging_addr;
+    uint32_t  persistent_stg_addr;
+    uint32_t  write_gen;
     uint32_t  lock_offset;
     uint32_t  lock_size;
     uint32_t  lock_flags;
@@ -355,6 +368,8 @@ typedef struct ComVB {
     uint32_t  last_unlock_frame;
     uint64_t  last_layout_sig;
     uint32_t  last_stride;
+    uint8_t   uploaded_raw;
+    uint32_t  uploaded_bytes;
 } ComVB;
 
 typedef struct ComIB {
@@ -368,6 +383,8 @@ typedef struct ComIB {
     uint32_t  shadow_size;
     int       locked;
     uint32_t  lock_staging_addr;
+    uint32_t  persistent_stg_addr;
+    uint32_t  write_gen;
     uint32_t  lock_offset;
     uint32_t  lock_size;
     uint32_t  lock_flags;
@@ -667,7 +684,7 @@ static volatile float          g_cfg_gamma        = 0.4545f;
 static volatile int            g_cfg_fog_enabled  = 1;
 static volatile float          g_cfg_draw_dist    = 1.0f;
 static volatile int            g_cfg_wireframe    = 0;
-static volatile int            g_cfg_vsync        = USM_VSYNC_ON;
+static volatile int            g_cfg_vsync        = USM_VSYNC_OFF;
 static volatile int            g_cfg_fps_cap      = 60;
 static volatile float          g_cfg_density_cap  = 1.0f;
 
@@ -683,7 +700,9 @@ static uint32_t                g_stg_ooms       = 0u;
 static int                     g_first_present_logged = 0;
 
 /* USM_SHADER_DBG_BEGIN: temporary hardware diagnostics for the 3D darkness bug. */
-#define USM_SHADER_DBG 1
+#ifndef USM_SHADER_DBG
+#define USM_SHADER_DBG 0
+#endif
 #if USM_SHADER_DBG
 #define USM_DBG_MAX_KEYS 256u
 static uint32_t g_dbg_draw_seq = 0u;
@@ -791,8 +810,8 @@ static void staging_free(uint32_t addr, uint32_t bytes) {
         return;
     }
     uint32_t need = ALIGN_UP(bytes == 0u ? 16u : bytes, 16u);
-    uint32_t cur = __atomic_load_n(&g_stg_used_bytes, __ATOMIC_RELAXED);
-    if (cur >= need) {
+    uint32_t used_now = __atomic_load_n(&g_stg_used_bytes, __ATOMIC_RELAXED);
+    if (used_now >= need) {
         __atomic_sub_fetch(&g_stg_used_bytes, need, __ATOMIC_RELAXED);
     }
     sysMutexLock(g_stg_mtx, 0);
@@ -1068,6 +1087,14 @@ typedef struct CmdDrawData {
     float    u_lc1[4];
     float    u_lc2[4];
     uint32_t vc_count; /* number of vc[0..vc_count-1] float4s appended before verts */
+    uint8_t  rt_skin_en;
+    uint8_t  rt_skin_bone_base;
+    uint16_t rt_skin_pad;
+    uint32_t rt_skin_vbase;
+    float    rt_skin_outline_extr;
+    uint32_t rt_skin_vb_id[MAX_STREAMS];
+    uint32_t rt_skin_vb_off[MAX_STREAMS];
+    uint32_t rt_skin_vb_stride[MAX_STREAMS];
     RsxAttrDesc     attrs[10];
     CmdDrawSamplers samp;
 } CmdDrawData;
@@ -1191,6 +1218,14 @@ typedef struct RsxDrawCache {
     int      samp_valid[MAX_SAMPLERS];
     uint32_t samp_tex_id[MAX_SAMPLERS];
     uint8_t  samp_au[MAX_SAMPLERS], samp_av[MAX_SAMPLERS], samp_min[MAX_SAMPLERS], samp_mag[MAX_SAMPLERS], samp_aniso[MAX_SAMPLERS];
+    int      active_fp_id_plus1;
+    int      vcache_valid;
+    uint32_t vp_const_mask;
+    float    vp_mvp[16];
+    float    vp_c[19][4];
+    uint32_t last_vb_off;
+    uint32_t last_vb_stride;
+    uint64_t last_vb_sig;
 } RsxDrawCache;
 
 static RsxDrawCache g_rsx_cache;
@@ -1236,16 +1271,55 @@ static uint32_t           g_geo_fence_seq   = 0u;
 
 static uint8_t*           g_fp_static_ptr   = NULL;
 static uint32_t           g_fp_static_off   = 0u;
+static int                g_geo_ring_wrapped_since_inval = 1;
 static uint32_t        g_vram_geo_total  = 0u;
 static uint32_t        g_vram_tex_total  = 0u;
 
 /* Shaders & Resolved Uniform / Attribute Handles */
+enum {
+    FP_VARIANT_S0   = 0,
+    FP_VARIANT_S1   = 1,
+    FP_VARIANT_FULL = 2,
+    FP_VARIANT_POST = 3,
+    FP_VARIANT_COUNT = 4
+};
 static const rsxVertexProgram*   g_vp        = NULL;
 static const rsxFragmentProgram* g_fp        = NULL;
+static const rsxFragmentProgram* g_fp_prog[FP_VARIANT_COUNT];
+static uint8_t*                  g_fp_vram_ptr[FP_VARIANT_COUNT];
+static uint32_t                  g_fp_vram_off[FP_VARIANT_COUNT];
+static uint32_t                  g_fp_sizes[FP_VARIANT_COUNT];
 static void*                     g_vp_ucode  = NULL;
 static uint32_t                  g_vp_size   = 0u;
 static void*                     g_fp_ucode  = NULL;
 static uint32_t                  g_fp_size   = 0u;
+
+/* Lightweight mftb per-stage profiler (79.8 MHz Cell timebase -> 79800 ticks/ms) */
+static inline uint64_t rsx_read_tb(void) {
+    uint64_t tb;
+    __asm__ volatile("mftb %0" : "=r"(tb));
+    return tb;
+}
+static uint64_t g_perf_logic_tb_prev = 0ull;
+static uint64_t g_perf_sub_tb_acc    = 0ull;
+static uint64_t g_perf_vc_tb_acc     = 0ull;
+static uint64_t g_perf_sk_tb_acc     = 0ull;
+static uint64_t g_perf_qw_tb_acc     = 0ull;
+static uint64_t g_perf_rt_draw_tb_acc = 0ull;
+static uint32_t g_perf_fp_s0_cnt     = 0u;
+static uint32_t g_perf_fp_s1_cnt     = 0u;
+static uint32_t g_perf_fp_full_cnt   = 0u;
+static volatile uint32_t g_perf_logic_ms_x100   = 0u;
+static volatile uint32_t g_perf_sub_ms_x100     = 0u;
+static volatile uint32_t g_perf_vc_ms_x100      = 0u;
+static volatile uint32_t g_perf_sk_ms_x100      = 0u;
+static volatile uint32_t g_perf_qw_ms_x100      = 0u;
+static volatile uint32_t g_perf_rt_draw_ms_x100 = 0u;
+static volatile uint32_t g_perf_pres_ms_x100    = 0u;
+static volatile uint32_t g_perf_fw_ms_x100      = 0u;
+static volatile uint32_t g_perf_fp_s0_last      = 0u;
+static volatile uint32_t g_perf_fp_s1_last      = 0u;
+static volatile uint32_t g_perf_fp_full_last    = 0u;
 
 static s32 g_vp_attr_idx[10];
 static s32 g_vc_base_reg = -1;
@@ -1290,6 +1364,8 @@ static uint32_t g_white_tex_off = 0u;
 
 /* Render-thread resource tables */
 static RsxVB*   g_rsx_vbs[MAX_VB_SLOT];
+static uint8_t* g_rt_skin_scratch     = NULL;
+static uint32_t g_rt_skin_scratch_cap = 0u;
 static RsxIB*   g_rsx_ibs[MAX_IB_SLOT];
 static RsxTex*  g_rsx_texs[MAX_TEX_SLOT];
 static RetireEntry g_retire[MAX_RETIRE_SLOTS];
@@ -1341,9 +1417,11 @@ static void flush_queue_async(void) {
     if (g_back_busy) {
         __atomic_fetch_add(&g_rsx_diag.queue_stalls, 1u, __ATOMIC_RELAXED);
         telemetry_thread_enter_wait(USM_WAIT_RSX_QUEUE, 0u, 0u, "rsx_q_async");
+        uint64_t qw0 = rsx_read_tb();
         while (g_back_busy) {
             sysCondWait(g_q_idle_cond, 0);
         }
+        g_perf_qw_tb_acc += (rsx_read_tb() - qw0);
         telemetry_thread_leave_wait();
     }
     if (g_queues[g_front_idx].used > 0u) {
@@ -1864,18 +1942,35 @@ static void rsx_bind_shaders_and_init_constants(void) {
         g_fp_sampler_idx[i] = sc ? (uint8_t)sc->index : (uint8_t)i;
     }
 
-    uint32_t fp_bytes = ALIGN_UP(g_fp_size, 64u);
-    g_fp_static_ptr = (uint8_t*)rsxMemalign(64u, fp_bytes);
-    if (!g_fp_static_ptr) {
-        rc_log("[D3D9-RSX] FATAL: rsxMemalign(%u) for static FP failed\n", fp_bytes);
-        return;
+    const rsxFragmentProgram* const k_fp_bins[FP_VARIANT_COUNT] = {
+        (const rsxFragmentProgram*)usm_fp_s0_fpo,
+        (const rsxFragmentProgram*)usm_fp_s1_fpo,
+        (const rsxFragmentProgram*)usm_fshader_fpo,
+        (const rsxFragmentProgram*)usm_fp_post_fpo
+    };
+    for (int v = 0; v < FP_VARIANT_COUNT; v++) {
+        g_fp_prog[v] = k_fp_bins[v];
+        void* ucode = NULL;
+        uint32_t usz = 0u;
+        rsxFragmentProgramGetUCode(g_fp_prog[v], &ucode, &usz);
+        g_fp_sizes[v] = usz;
+        uint32_t fp_bytes = ALIGN_UP(usz, 64u);
+        uint8_t* ptr = (uint8_t*)rsxMemalign(64u, fp_bytes);
+        if (!ptr) {
+            rc_log("[D3D9-RSX] FATAL: rsxMemalign(%u) for static FP[%d] failed\n", fp_bytes, v);
+            return;
+        }
+        memcpy(ptr, ucode, usz);
+        g_fp_vram_ptr[v] = ptr;
+        rsxAddressToOffset(ptr, &g_fp_vram_off[v]);
+        g_vram_geo_total += fp_bytes;
     }
-    memcpy(g_fp_static_ptr, g_fp_ucode, g_fp_size);
-    rsxAddressToOffset(g_fp_static_ptr, &g_fp_static_off);
-    g_vram_geo_total += fp_bytes;
+    g_fp_static_ptr = g_fp_vram_ptr[FP_VARIANT_FULL];
+    g_fp_static_off = g_fp_vram_off[FP_VARIANT_FULL];
 
     rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
-    rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_static_off, GCM_LOCATION_RSX);
+    rsxLoadFragmentProgramLocation(g_ctx, g_fp_prog[FP_VARIANT_FULL], g_fp_vram_off[FP_VARIANT_FULL], GCM_LOCATION_RSX);
+    g_rsx_cache.active_fp_id_plus1 = FP_VARIANT_FULL + 1;
 
     const rsxProgramConst* const k_vp_fp_consts[8] = {
         g_vp_c_ps_ctrl, g_vp_c_tex_mask, g_vp_c_stage0, g_vp_c_stage1,
@@ -1885,8 +1980,18 @@ static void rsx_bind_shaders_and_init_constants(void) {
     for (int i = 0; i < 8; i++) {
         if (k_vp_fp_consts[i]) vp_fp_ok++;
     }
-    rc_log("[D3D9-RSX] Shaders loaded: VP=%u B (%u regs, vc=%d mvp=%d, vp_fp_ok=%d/8), FP=%u B (static 1 slot)\n",
-           g_vp_size, g_vp->num_regs, g_vc_base_reg, g_mvp_base_reg, vp_fp_ok, g_fp_size);
+    rc_log("[D3D9-RSX] Shaders loaded: VP=%u B (%u regs, vc=%d mvp=%d, vp_fp_ok=%d/8), FP s0=%u B s1=%u B full=%u B post=%u B\n",
+           g_vp_size, g_vp->num_regs, g_vc_base_reg, g_mvp_base_reg, vp_fp_ok,
+           g_fp_sizes[FP_VARIANT_S0], g_fp_sizes[FP_VARIANT_S1],
+           g_fp_sizes[FP_VARIANT_FULL], g_fp_sizes[FP_VARIANT_POST]);
+}
+
+static inline void rsx_select_and_bind_fp(int variant_id) {
+    if (variant_id < 0 || variant_id >= FP_VARIANT_COUNT) variant_id = FP_VARIANT_FULL;
+    if (g_rsx_cache.active_fp_id_plus1 != variant_id + 1) {
+        rsxLoadFragmentProgramLocation(g_ctx, g_fp_prog[variant_id], g_fp_vram_off[variant_id], GCM_LOCATION_RSX);
+        g_rsx_cache.active_fp_id_plus1 = variant_id + 1;
+    }
 }
 
 static void rsx_set_viewport_helper(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -2148,6 +2253,7 @@ static uint32_t geo_ring_alloc(uint32_t bytes, uint8_t** out_ptr) {
             }
         }
         g_geo_ring_pos = 0u;
+        g_geo_ring_wrapped_since_inval = 1;
         __atomic_fetch_add(&g_rsx_diag.geo_ring_wraps, 1u, __ATOMIC_RELAXED);
     }
     uint32_t off = g_geo_ring_off + g_geo_ring_pos;
@@ -2196,6 +2302,28 @@ static void rsx_upload_fp_constants(const float vals[11][4]) {
                 rsxSetVertexProgramParameter(g_ctx, g_vp, k_vp_fp_consts[i], packed[i]);
             }
             memcpy(g_last_fp_consts[i], packed[i], 16u);
+        }
+    }
+    g_last_fp_valid = 1;
+}
+
+static inline void rsx_upload_fp_constants_mode0(const CmdDrawData* dd) {
+    float p0[4] = { dd->u_ps_ctrl[0], dd->u_ps_ctrl[1], dd->u_ps_ctrl[2], g_cfg_cel_shading ? 1.0f : 0.0f };
+    float p3[4] = { dd->u_stage1[0], g_cfg_white_webs ? 1.0f : 0.0f, dd->u_stage1[2], dd->u_stage1[3] };
+    const float* const ptrs[8] = {
+        p0, dd->u_tex_mask, dd->u_stage0, p3,
+        dd->u_tf, dd->u_pc0, dd->u_fog, dd->u_fogc
+    };
+    const rsxProgramConst* const k_vp_fp_consts[8] = {
+        g_vp_c_ps_ctrl, g_vp_c_tex_mask, g_vp_c_stage0, g_vp_c_stage1,
+        g_vp_c_tf, g_vp_c_pc0, g_vp_c_fog, g_vp_c_fogc
+    };
+    for (int i = 0; i < 8; i++) {
+        if (!g_last_fp_valid || memcmp(g_last_fp_consts[i], ptrs[i], 16u) != 0) {
+            if (k_vp_fp_consts[i]) {
+                rsxSetVertexProgramParameter(g_ctx, g_vp, k_vp_fp_consts[i], ptrs[i]);
+            }
+            memcpy(g_last_fp_consts[i], ptrs[i], 16u);
         }
     }
     g_last_fp_valid = 1;
@@ -2660,16 +2788,84 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
     free(ut->xdr_copy);
 }
 
-static void convert_vertices_le_to_be(const uint8_t* const stream_ptrs[MAX_STREAMS],
-                                      const uint32_t stream_strides[MAX_STREAMS],
-                                      const RsxAttrDesc* attrs, uint32_t attr_count,
-                                      uint32_t rsx_stride,
-                                      uint32_t start_vert, uint32_t count,
-                                      uint8_t* dst) {
+static void convert_vertices_le_to_be_masked(const uint8_t* const stream_ptrs[MAX_STREAMS],
+                                             const uint32_t stream_strides[MAX_STREAMS],
+                                             const RsxAttrDesc* attrs, uint32_t attr_count,
+                                             uint32_t rsx_stride,
+                                             uint32_t start_vert, uint32_t count,
+                                             uint8_t* dst, uint16_t skip_slot_mask) {
+    /* Fast path for 4-byte-aligned FLOAT1..4 / U8 attributes (covers >95% of draws) */
+    if ((rsx_stride & 3u) == 0u && (((uintptr_t)dst) & 3u) == 0u && attr_count > 0u && attr_count <= 10u) {
+        int all_fast = 1;
+        uint32_t nact = 0u;
+        const RsxAttrDesc* act[10];
+        for (uint32_t a = 0u; a < attr_count; a++) {
+            const RsxAttrDesc* ad = &attrs[a];
+            if (skip_slot_mask & (uint16_t)(1u << ad->slot)) continue;
+            const uint8_t* sp = stream_ptrs[ad->src_stream];
+            if (!sp) { all_fast = 0; break; }
+            uint32_t st = stream_strides[ad->src_stream];
+            if ((ad->src_offset & 3u) != 0u || (st & 3u) != 0u || (ad->dst_offset & 3u) != 0u ||
+                (((uintptr_t)sp) & 3u) != 0u) {
+                all_fast = 0;
+                break;
+            }
+            if (ad->dst_type != GCM_VERTEX_DATA_TYPE_U8) {
+                if (ad->src_type > D3DDECLTYPE_FLOAT4) {
+                    all_fast = 0;
+                    break;
+                }
+            }
+            act[nact++] = ad;
+        }
+        if (all_fast) {
+            if (nact == 0u) return;
+            const uint32_t* sbase[10];
+            uint32_t sstep[10];
+            uint32_t doff[10];
+            uint8_t  tag[10]; /* 0x80=U8 swap_bgra, 0x40=U8 copy, else float word count */
+            for (uint32_t a = 0u; a < nact; a++) {
+                const RsxAttrDesc* ad = act[a];
+                uint32_t st = stream_strides[ad->src_stream];
+                sbase[a] = (const uint32_t*)(stream_ptrs[ad->src_stream] + start_vert * st + ad->src_offset);
+                sstep[a] = st >> 2;
+                doff[a]  = ad->dst_offset >> 2;
+                if (ad->dst_type == GCM_VERTEX_DATA_TYPE_U8) {
+                    tag[a] = ad->swap_bgra ? 0x80u : 0x40u;
+                } else {
+                    tag[a] = ad->dst_elems;
+                }
+            }
+            uint32_t dstep = rsx_stride >> 2;
+            uint32_t* dptr = (uint32_t*)dst;
+            for (uint32_t v = 0u; v < count; v++) {
+                for (uint32_t a = 0u; a < nact; a++) {
+                    const uint32_t* s = sbase[a];
+                    uint32_t* d = dptr + doff[a];
+                    uint8_t tg = tag[a];
+                    if (tg == 0x80u) {
+                        uint32_t w = *s;
+                        *d = ((w & 0x0000FF00u) << 16) | (w & 0x00FF00FFu) | ((w & 0xFF000000u) >> 16);
+                    } else if (tg == 0x40u) {
+                        *d = *s;
+                    } else {
+                        for (uint8_t k = 0u; k < tg; k++) {
+                            d[k] = __builtin_bswap32(s[k]);
+                        }
+                    }
+                    sbase[a] = s + sstep[a];
+                }
+                dptr += dstep;
+            }
+            return;
+        }
+    }
+
     for (uint32_t v = 0u; v < count; v++) {
         uint8_t* vout = dst + v * rsx_stride;
         for (uint32_t a = 0u; a < attr_count; a++) {
             const RsxAttrDesc* ad = &attrs[a];
+            if (skip_slot_mask & (uint16_t)(1u << ad->slot)) continue;
             uint8_t* out = vout + ad->dst_offset;
             if (!stream_ptrs[ad->src_stream]) {
                 memset(out, 0, (ad->dst_type == GCM_VERTEX_DATA_TYPE_U8) ? 4u : ((uint32_t)ad->dst_elems * 4u));
@@ -2736,6 +2932,16 @@ static void convert_vertices_le_to_be(const uint8_t* const stream_ptrs[MAX_STREA
     }
 }
 
+static void convert_vertices_le_to_be(const uint8_t* const stream_ptrs[MAX_STREAMS],
+                                      const uint32_t stream_strides[MAX_STREAMS],
+                                      const RsxAttrDesc* attrs, uint32_t attr_count,
+                                      uint32_t rsx_stride,
+                                      uint32_t start_vert, uint32_t count,
+                                      uint8_t* dst) {
+    convert_vertices_le_to_be_masked(stream_ptrs, stream_strides, attrs, attr_count,
+                                     rsx_stride, start_vert, count, dst, 0u);
+}
+
 static void read_le_attr_floats(const RsxAttrDesc* ad, const uint8_t* src, float out[4]) {
     out[0] = out[1] = out[2] = 0.0f;
     out[3] = 1.0f;
@@ -2790,12 +2996,23 @@ static void read_le_attr_floats(const RsxAttrDesc* ad, const uint8_t* src, float
     }
 }
 
+static inline float rsx_fast_rsqrtf(float x) {
+#if defined(__PPC__) || defined(__powerpc__) || defined(__PPU__)
+    double y;
+    __asm__("frsqrte %0, %1" : "=f"(y) : "f"((double)x));
+    float fy = (float)y;
+    return fy * (1.5f - 0.5f * x * fy * fy);
+#else
+    return 1.0f / sqrtf(x);
+#endif
+}
+
 /* 4-bone linear blend skinning on PPU into RSX BE output vertices (avoids cgcomp ARL bug) */
 static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MAX_VS_CONSTS][4],
                                  uint32_t bone_base, uint32_t start_vert, uint32_t vert_count,
                                  const uint8_t* const sptrs[MAX_STREAMS],
                                  const uint32_t sstrides[MAX_STREAMS],
-                                 uint8_t* dst_be) {
+                                 uint8_t* dst_be, float outline_extr) {
     const RsxAttrDesc* ad_pos  = NULL;
     const RsxAttrDesc* ad_bw   = NULL;
     const RsxAttrDesc* ad_norm = NULL;
@@ -2809,16 +3026,162 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
     }
     if (!ad_pos || !ad_bi) return;
 
+    const float c90_scale = (fabsf(vs_c[90][0]) >= 1e-6f)
+        ? vs_c[90][0]
+        : ((ad_bi->src_type == D3DDECLTYPE_D3DCOLOR) ? 765.0f : 3.0f);
+    const float eff_bias = (bone_base == 0u) ? vs_c[90][1] : 0.0f;
+    const int do_norm = (ad_norm && ad_norm->dst_type == GCM_VERTEX_DATA_TYPE_F32 && sptrs[ad_norm->src_stream]);
+    const int do_extr = (do_norm && fabsf(outline_extr) > 1e-7f);
+    const uint8_t* const pos_base  = sptrs[ad_pos->src_stream] + ad_pos->src_offset;
+    const uint32_t pos_stride      = sstrides[ad_pos->src_stream];
+    const uint8_t* const bi_base   = sptrs[ad_bi->src_stream] + ad_bi->src_offset;
+    const uint32_t bi_stride       = sstrides[ad_bi->src_stream];
+    const uint8_t* const bw_base   = (ad_bw && sptrs[ad_bw->src_stream]) ? (sptrs[ad_bw->src_stream] + ad_bw->src_offset) : NULL;
+    const uint32_t bw_stride       = bw_base ? sstrides[ad_bw->src_stream] : 0u;
+    const uint8_t* const nrm_base  = do_norm ? (sptrs[ad_norm->src_stream] + ad_norm->src_offset) : NULL;
+    const uint32_t nrm_stride      = do_norm ? sstrides[ad_norm->src_stream] : 0u;
+
+    /* Fast path: FLOAT3 pos, optional FLOAT3 norm, UBYTE4/D3DCOLOR bi, optional FLOAT1..4 bw */
+    int pos_f3 = (ad_pos->src_type == D3DDECLTYPE_FLOAT3 && ad_pos->dst_elems >= 3u);
+    int nrm_f3 = (!do_norm || (ad_norm->src_type == D3DDECLTYPE_FLOAT3 && ad_norm->dst_elems >= 3u));
+    int bi_u8  = (ad_bi->src_type == D3DDECLTYPE_D3DCOLOR || ad_bi->src_type == D3DDECLTYPE_UBYTE4 || ad_bi->src_type == D3DDECLTYPE_UBYTE4N);
+    int bw_f   = (!bw_base || (ad_bw->src_type <= D3DDECLTYPE_FLOAT4 && ad_bw->dst_elems >= 1u && ad_bw->dst_elems <= 4u));
+    if (pos_f3 && nrm_f3 && bi_u8 && bw_f) {
+        const int bi_is_d3dcolor = (ad_bi->src_type == D3DDECLTYPE_D3DCOLOR);
+        const int bi_is_norm     = (bi_is_d3dcolor || ad_bi->src_type == D3DDECLTYPE_UBYTE4N);
+        const float bi_scale     = bi_is_norm ? (c90_scale * (1.0f / 255.0f)) : c90_scale;
+        const int int_bone_3     = (fabsf(eff_bias) < 1e-6f && fabsf(bi_scale - 3.0f) < 1e-4f);
+        const uint32_t bw_ne     = bw_base ? ad_bw->dst_elems : 0u;
+        const uint32_t pos_doff  = ad_pos->dst_offset;
+        const uint32_t nrm_doff  = do_norm ? ad_norm->dst_offset : 0u;
+        const uint32_t stride    = lay->rsx_stride;
+
+        for (uint32_t v = 0u; v < vert_count; v++) {
+            uint32_t sv = start_vert + v;
+            uint8_t* vout = dst_be + v * stride;
+
+            const uint8_t* psrc = pos_base + sv * pos_stride;
+            uint32_t pu0, pu1, pu2;
+            memcpy(&pu0, psrc + 0u, 4); memcpy(&pu1, psrc + 4u, 4); memcpy(&pu2, psrc + 8u, 4);
+            pu0 = __builtin_bswap32(pu0); pu1 = __builtin_bswap32(pu1); pu2 = __builtin_bswap32(pu2);
+            float px, py, pz;
+            memcpy(&px, &pu0, 4); memcpy(&py, &pu1, 4); memcpy(&pz, &pu2, 4);
+
+            float w[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+            if (bw_base) {
+                const uint8_t* bw_src = bw_base + sv * bw_stride;
+                float sum = 0.0f;
+                for (uint32_t k = 0u; k < bw_ne; k++) {
+                    uint32_t wu; memcpy(&wu, bw_src + k * 4u, 4);
+                    wu = __builtin_bswap32(wu);
+                    memcpy(&w[k], &wu, 4);
+                    sum += w[k];
+                }
+                if (bw_ne < 4u) {
+                    w[bw_ne] = (sum < 1.0f) ? (1.0f - sum) : 0.0f;
+                }
+            }
+
+            const uint8_t* bis = bi_base + sv * bi_stride;
+            uint8_t b0, b1, b2, b3;
+            if (bi_is_d3dcolor) { b0 = bis[2]; b1 = bis[1]; b2 = bis[0]; b3 = bis[3]; }
+            else                { b0 = bis[0]; b1 = bis[1]; b2 = bis[2]; b3 = bis[3]; }
+            const uint8_t bi_u[4] = { b0, b1, b2, b3 };
+
+            float nx = 0.0f, ny = 1.0f, nz = 0.0f;
+            if (do_norm) {
+                const uint8_t* nsrc = nrm_base + sv * nrm_stride;
+                uint32_t nu0, nu1, nu2;
+                memcpy(&nu0, nsrc + 0u, 4); memcpy(&nu1, nsrc + 4u, 4); memcpy(&nu2, nsrc + 8u, 4);
+                nu0 = __builtin_bswap32(nu0); nu1 = __builtin_bswap32(nu1); nu2 = __builtin_bswap32(nu2);
+                memcpy(&nx, &nu0, 4); memcpy(&ny, &nu1, 4); memcpy(&nz, &nu2, 4);
+            }
+
+            float sp0 = 0.0f, sp1 = 0.0f, sp2 = 0.0f;
+            float sn0 = 0.0f, sn1 = 0.0f, sn2 = 0.0f;
+            float used_w = 0.0f;
+            if (w[0] >= 0.9999f) {
+                int32_t r_s;
+                if (int_bone_3) {
+                    r_s = (int32_t)bi_u[0] * 3 + (int32_t)bone_base;
+                } else {
+                    float idx_f = (float)bi_u[0] * bi_scale + eff_bias + 0.5f;
+                    r_s = (idx_f >= 0.0f ? (int32_t)idx_f : (int32_t)(idx_f - 1.0f)) + (int32_t)bone_base;
+                }
+                if (r_s >= 0 && (uint32_t)r_s + 3u <= MAX_VS_CONSTS) {
+                    const float* m0 = vs_c[r_s];
+                    const float* m1 = vs_c[r_s + 1];
+                    const float* m2 = vs_c[r_s + 2];
+                    used_w = 1.0f;
+                    sp0 = px * m0[0] + py * m0[1] + pz * m0[2] + m0[3];
+                    sp1 = px * m1[0] + py * m1[1] + pz * m1[2] + m1[3];
+                    sp2 = px * m2[0] + py * m2[1] + pz * m2[2] + m2[3];
+                    if (do_norm) {
+                        sn0 = nx * m0[0] + ny * m0[1] + nz * m0[2];
+                        sn1 = nx * m1[0] + ny * m1[1] + nz * m1[2];
+                        sn2 = nx * m2[0] + ny * m2[1] + nz * m2[2];
+                    }
+                }
+            } else {
+                for (uint32_t k = 0u; k < 4u; k++) {
+                    float wk = w[k];
+                    if (wk <= 1e-6f) continue;
+                    int32_t r_s;
+                    if (int_bone_3) {
+                        r_s = (int32_t)bi_u[k] * 3 + (int32_t)bone_base;
+                    } else {
+                        float idx_f = (float)bi_u[k] * bi_scale + eff_bias + 0.5f;
+                        r_s = (idx_f >= 0.0f ? (int32_t)idx_f : (int32_t)(idx_f - 1.0f)) + (int32_t)bone_base;
+                    }
+                    if (r_s < 0 || (uint32_t)r_s + 3u > MAX_VS_CONSTS) continue;
+                    const float* m0 = vs_c[r_s];
+                    const float* m1 = vs_c[r_s + 1];
+                    const float* m2 = vs_c[r_s + 2];
+                    used_w += wk;
+                    sp0 += wk * (px * m0[0] + py * m0[1] + pz * m0[2] + m0[3]);
+                    sp1 += wk * (px * m1[0] + py * m1[1] + pz * m1[2] + m1[3]);
+                    sp2 += wk * (px * m2[0] + py * m2[1] + pz * m2[2] + m2[3]);
+                    if (do_norm) {
+                        sn0 += wk * (nx * m0[0] + ny * m0[1] + nz * m0[2]);
+                        sn1 += wk * (nx * m1[0] + ny * m1[1] + nz * m1[2]);
+                        sn2 += wk * (nx * m2[0] + ny * m2[1] + nz * m2[2]);
+                    }
+                }
+            }
+            if (used_w > 1e-6f) {
+                if (do_norm) {
+                    float nl2 = sn0 * sn0 + sn1 * sn1 + sn2 * sn2;
+                    float inv = (nl2 > 1e-12f) ? rsx_fast_rsqrtf(nl2) : 1.0f;
+                    sn0 *= inv; sn1 *= inv; sn2 *= inv;
+                    if (do_extr) {
+                        sp0 += sn0 * outline_extr;
+                        sp1 += sn1 * outline_extr;
+                        sp2 += sn2 * outline_extr;
+                    }
+                    uint8_t* n_out = vout + nrm_doff;
+                    memcpy(n_out + 0u, &sn0, 4);
+                    memcpy(n_out + 4u, &sn1, 4);
+                    memcpy(n_out + 8u, &sn2, 4);
+                }
+                uint8_t* p_out = vout + pos_doff;
+                memcpy(p_out + 0u, &sp0, 4);
+                memcpy(p_out + 4u, &sp1, 4);
+                memcpy(p_out + 8u, &sp2, 4);
+            }
+        }
+        return;
+    }
+
     for (uint32_t v = 0u; v < vert_count; v++) {
         uint32_t sv = start_vert + v;
         uint8_t* vout = dst_be + v * lay->rsx_stride;
 
         float pos[4];
-        read_le_attr_floats(ad_pos, sptrs[ad_pos->src_stream] + sv * sstrides[ad_pos->src_stream] + ad_pos->src_offset, pos);
+        read_le_attr_floats(ad_pos, pos_base + sv * pos_stride, pos);
 
         float w[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
-        if (ad_bw && sptrs[ad_bw->src_stream]) {
-            const uint8_t* bw_src = sptrs[ad_bw->src_stream] + sv * sstrides[ad_bw->src_stream] + ad_bw->src_offset;
+        if (bw_base) {
+            const uint8_t* bw_src = bw_base + sv * bw_stride;
             float raw_w[4];
             read_le_attr_floats(ad_bw, bw_src, raw_w);
             uint32_t ne = ad_bw->dst_elems;
@@ -2833,24 +3196,16 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
         }
 
         float bf[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        const uint8_t* bi_src = sptrs[ad_bi->src_stream] + sv * sstrides[ad_bi->src_stream] + ad_bi->src_offset;
-        read_le_attr_floats(ad_bi, bi_src, bf);
+        read_le_attr_floats(ad_bi, bi_base + sv * bi_stride, bf);
 
         float sp[3] = { 0.0f, 0.0f, 0.0f };
         float sn[3] = { 0.0f, 0.0f, 0.0f };
         float nrm[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
-        int do_norm = (ad_norm && ad_norm->dst_type == GCM_VERTEX_DATA_TYPE_F32 && sptrs[ad_norm->src_stream]);
         if (do_norm) {
-            read_le_attr_floats(ad_norm, sptrs[ad_norm->src_stream] + sv * sstrides[ad_norm->src_stream] + ad_norm->src_offset, nrm);
+            read_le_attr_floats(ad_norm, nrm_base + sv * nrm_stride, nrm);
         }
 
         float used_w = 0.0f;
-        float c90_scale = vs_c[90][0];
-        float c90_bias  = vs_c[90][1];
-        if (fabsf(c90_scale) < 1e-6f) {
-            c90_scale = (ad_bi->src_type == D3DDECLTYPE_D3DCOLOR) ? 765.0f : 3.0f;
-        }
-        float eff_bias = (bone_base == 0u) ? c90_bias : 0.0f;
         for (uint32_t k = 0u; k < 4u; k++) {
             float wk = w[k];
             if (wk <= 1e-6f) continue;
@@ -2869,24 +3224,31 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
             }
         }
         if (used_w > 1e-6f) {
+            if (do_norm) {
+                float nl2 = sn[0] * sn[0] + sn[1] * sn[1] + sn[2] * sn[2];
+                float inv = (nl2 > 1e-12f) ? (1.0f / sqrtf(nl2)) : 1.0f;
+                float nn0 = sn[0] * inv, nn1 = sn[1] * inv, nn2 = sn[2] * inv;
+                if (do_extr) {
+                    sp[0] += nn0 * outline_extr;
+                    sp[1] += nn1 * outline_extr;
+                    sp[2] += nn2 * outline_extr;
+                }
+                uint8_t* n_out = vout + ad_norm->dst_offset;
+                write_be32_f(n_out + 0u, nn0);
+                write_be32_f(n_out + 4u, nn1);
+                write_be32_f(n_out + 8u, nn2);
+            }
             uint8_t* p_out = vout + ad_pos->dst_offset;
             write_be32_f(p_out + 0u, sp[0]);
             write_be32_f(p_out + 4u, sp[1]);
             write_be32_f(p_out + 8u, sp[2]);
-            if (do_norm) {
-                float nl = sqrtf(sn[0] * sn[0] + sn[1] * sn[1] + sn[2] * sn[2]);
-                float inv = (nl > 1e-6f) ? (1.0f / nl) : 1.0f;
-                uint8_t* n_out = vout + ad_norm->dst_offset;
-                write_be32_f(n_out + 0u, sn[0] * inv);
-                write_be32_f(n_out + 4u, sn[1] * inv);
-                write_be32_f(n_out + 8u, sn[2] * inv);
-            }
         }
     }
 }
 
 static void exec_cmd_draw(const CmdDrawData* dd) {
     if (!g_ctx || dd->prim_count == 0u || dd->rsx_stride == 0u) return;
+    uint64_t draw_tb0 = rsx_read_tb();
 
     if (dd->to_offscreen_rt && dd->rt_tex_id < MAX_TEX_SLOT && g_rsx_texs[dd->rt_tex_id]) {
         rsx_bind_tex_surface(g_rsx_texs[dd->rt_tex_id], dd->rt_w, dd->rt_h);
@@ -3055,51 +3417,77 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     }
     g_rsx_cache.valid = 1;
 
-    /* Vertex shader parameters (dd->u_mvp is already resolved on PPU logic thread) */
+    /* Vertex shader parameters (cached across draws to eliminate redundant FIFO writes) */
     const uint8_t* payload = (const uint8_t*)(dd + 1);
     uint32_t vc_bytes = dd->vc_count * 16u;
     if (g_mvp_base_reg >= 0) {
-        rsxLoadVertexProgramParameterBlock(g_ctx, (u32)g_mvp_base_reg, 4u, dd->u_mvp);
+        if (!cvalid || memcmp(g_rsx_cache.vp_mvp, dd->u_mvp, 64u) != 0) {
+            rsxLoadVertexProgramParameterBlock(g_ctx, (u32)g_mvp_base_reg, 4u, dd->u_mvp);
+            memcpy(g_rsx_cache.vp_mvp, dd->u_mvp, 64u);
+        }
     }
-    if (g_vp_c_fix)       rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_fix,       dd->u_fix);
-    if (g_vp_c_mat)       rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_mat,       dd->u_mat);
-    if (g_vp_c_mode)      rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_mode,      dd->u_mode);
-    if (g_vp_c_skin)      rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_skin,      dd->u_skin);
-    if (g_vp_c_light_dir) rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_light_dir, dd->u_light_dir);
-    if (g_vp_c_amb)       rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_amb,       dd->u_amb);
-    if (g_vp_c_pos_scale) rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_pos_scale, dd->u_pos_scale);
-    if (g_vp_c_uv0_xform) rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_uv0_xform, dd->u_uv0_xform);
-    if (g_vp_c_tc1_u)     rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_tc1_u,     dd->u_tc1_u);
-    if (g_vp_c_tc1_v)     rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_tc1_v,     dd->u_tc1_v);
-    if (g_vp_c_tc2_u)     rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_tc2_u,     dd->u_tc2_u);
-    if (g_vp_c_tc2_v)     rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_tc2_v,     dd->u_tc2_v);
-    if (g_vp_c_l0)        rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_l0,        dd->u_l0);
-    if (g_vp_c_l1)        rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_l1,        dd->u_l1);
-    if (g_vp_c_l2)        rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_l2,        dd->u_l2);
-    if (g_vp_c_l3)        rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_l3,        dd->u_l3);
-    if (g_vp_c_lc0)       rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_lc0,       dd->u_lc0);
-    if (g_vp_c_lc1)       rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_lc1,       dd->u_lc1);
-    if (g_vp_c_lc2)       rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_lc2,       dd->u_lc2);
+#define RSX_SET_VP4(bit, hnd, val4) do { \
+        if (hnd) { \
+            uint32_t _m = (1u << (bit)); \
+            if (!(g_rsx_cache.vp_const_mask & _m) || memcmp(g_rsx_cache.vp_c[bit], (val4), 16u) != 0) { \
+                rsxSetVertexProgramParameter(g_ctx, g_vp, (hnd), (val4)); \
+                memcpy(g_rsx_cache.vp_c[bit], (val4), 16u); \
+                g_rsx_cache.vp_const_mask |= _m; \
+            } \
+        } \
+    } while (0)
+    RSX_SET_VP4(0,  g_vp_c_fix,       dd->u_fix);
+    RSX_SET_VP4(1,  g_vp_c_mat,       dd->u_mat);
+    RSX_SET_VP4(2,  g_vp_c_mode,      dd->u_mode);
+    RSX_SET_VP4(3,  g_vp_c_skin,      dd->u_skin);
+    RSX_SET_VP4(4,  g_vp_c_light_dir, dd->u_light_dir);
+    RSX_SET_VP4(5,  g_vp_c_amb,       dd->u_amb);
+    RSX_SET_VP4(6,  g_vp_c_pos_scale, dd->u_pos_scale);
+    RSX_SET_VP4(7,  g_vp_c_uv0_xform, dd->u_uv0_xform);
+    RSX_SET_VP4(8,  g_vp_c_tc1_u,     dd->u_tc1_u);
+    RSX_SET_VP4(9,  g_vp_c_tc1_v,     dd->u_tc1_v);
+    RSX_SET_VP4(10, g_vp_c_tc2_u,     dd->u_tc2_u);
+    RSX_SET_VP4(11, g_vp_c_tc2_v,     dd->u_tc2_v);
+    RSX_SET_VP4(12, g_vp_c_l0,        dd->u_l0);
+    RSX_SET_VP4(13, g_vp_c_l1,        dd->u_l1);
+    RSX_SET_VP4(14, g_vp_c_l2,        dd->u_l2);
+    RSX_SET_VP4(15, g_vp_c_l3,        dd->u_l3);
+    RSX_SET_VP4(16, g_vp_c_lc0,       dd->u_lc0);
+    RSX_SET_VP4(17, g_vp_c_lc1,       dd->u_lc1);
+    RSX_SET_VP4(18, g_vp_c_lc2,       dd->u_lc2);
+#undef RSX_SET_VP4
 
-    /* Fragment shader constants */
-    float fp_vals[11][4];
-    memcpy(fp_vals[0], dd->u_ps_ctrl,  16u);
-    memcpy(fp_vals[1], dd->u_tex_mask, 16u);
-    memcpy(fp_vals[2], dd->u_stage0,   16u);
-    memcpy(fp_vals[3], dd->u_stage1,   16u);
-    memcpy(fp_vals[4], dd->u_tf,       16u);
-    memcpy(fp_vals[5], dd->u_pc0,      16u);
-    memcpy(fp_vals[6], dd->u_fog,      16u);
-    memcpy(fp_vals[7], dd->u_fogc,     16u);
-    fp_vals[8][0] = g_cfg_cel_shading ? 1.0f : 0.0f;
-    fp_vals[8][1] = g_cfg_ink_thick;
-    fp_vals[8][2] = g_cfg_white_webs ? 1.0f : 0.0f;
-    fp_vals[8][3] = 0.0f;
-    fp_vals[9][0] = 0.0f; fp_vals[9][1] = 0.0f; fp_vals[9][2] = 0.0f; fp_vals[9][3] = 0.0f;
-    fp_vals[10][0]= 1.0f; fp_vals[10][1]= 1.0f; fp_vals[10][2]= 1.0f; fp_vals[10][3]= 0.0f;
-    rsx_upload_fp_constants(fp_vals);
+    /* Select specialized static FP40 microcode variant */
+    int fp_var = FP_VARIANT_FULL;
+    uint32_t max_samp_bind = MAX_SAMPLERS;
+    if (dd->u_ps_ctrl[0] > 0.5f) {
+        fp_var = FP_VARIANT_POST;
+        max_samp_bind = 2u;
+    } else {
+        int s1_on = (dd->u_tex_mask[1] > 0.5f) && (dd->u_stage1[0] > 0.5f);
+        int s2_on = (dd->u_tex_mask[2] > 0.5f) && (dd->u_stage1[2] > 0.5f);
+        int s3_on = (dd->u_tex_mask[3] > 0.5f) && (dd->u_stage1[3] > 0.5f);
+        int extras = g_cfg_cel_shading || g_cfg_white_webs;
+        if (!s1_on && !s2_on && !s3_on && !extras) {
+            fp_var = FP_VARIANT_S0;
+            max_samp_bind = 1u;
+            g_perf_fp_s0_cnt++;
+        } else if (s1_on && dd->u_stage1[0] < 10.5f && !s2_on && !s3_on && !extras) {
+            fp_var = FP_VARIANT_S1;
+            max_samp_bind = 2u;
+            g_perf_fp_s1_cnt++;
+        } else {
+            fp_var = FP_VARIANT_FULL;
+            max_samp_bind = MAX_SAMPLERS;
+            g_perf_fp_full_cnt++;
+        }
+    }
+    rsx_select_and_bind_fp(fp_var);
 
-    for (uint32_t s = 0u; s < MAX_SAMPLERS; s++) {
+    /* Fragment shader constants (packed directly via VP40 TEXCOORD2..7) */
+    rsx_upload_fp_constants_mode0(dd);
+
+    for (uint32_t s = 0u; s < max_samp_bind; s++) {
         uint32_t tid = dd->samp.tex_id[s];
         if (!g_rsx_cache.samp_valid[s] || g_rsx_cache.samp_tex_id[s] != tid ||
             g_rsx_cache.samp_au[s] != dd->samp.addr_u[s] || g_rsx_cache.samp_av[s] != dd->samp.addr_v[s] ||
@@ -3126,7 +3514,58 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     uint32_t base_vertex = 0u;
     int vb_dirty = 0;
 
-    if (dd->inline_vb_bytes > 0u) {
+    if (dd->rt_skin_en) {
+        uint32_t need_b = dd->num_verts * dd->rsx_stride;
+        uint8_t* vptr = NULL;
+        vb_vram_off = geo_ring_alloc(need_b, &vptr);
+        if (!vptr) return;
+        const uint8_t* sptrs[MAX_STREAMS];
+        uint32_t sstrides[MAX_STREAMS];
+        memset((void*)sptrs, 0, sizeof(sptrs));
+        memset(sstrides, 0, sizeof(sstrides));
+        for (uint32_t s = 0u; s < MAX_STREAMS; s++) {
+            uint32_t vid = dd->rt_skin_vb_id[s];
+            uint32_t off = dd->rt_skin_vb_off[s];
+            if (vid > 0u && vid < MAX_VB_SLOT && g_rsx_vbs[vid] && g_rsx_vbs[vid]->xdr_raw &&
+                off < g_rsx_vbs[vid]->xdr_raw_bytes) {
+                sptrs[s]    = g_rsx_vbs[vid]->xdr_raw + off;
+                sstrides[s] = dd->rt_skin_vb_stride[s];
+            }
+        }
+        if (!sptrs[0]) return;
+        RsxVertexLayout lay_tmp;
+        memset(&lay_tmp, 0, sizeof(lay_tmp));
+        lay_tmp.attr_count = dd->attr_count;
+        lay_tmp.rsx_stride = dd->rsx_stride;
+        memcpy(lay_tmp.attrs, dd->attrs, sizeof(dd->attrs));
+        uint16_t skip_mask = (uint16_t)((1u << 0) | (1u << 1) | (1u << 5));
+        for (uint32_t a = 0u; a < dd->attr_count; a++) {
+            if (dd->attrs[a].slot == 2u && dd->attrs[a].dst_type == GCM_VERTEX_DATA_TYPE_F32 &&
+                sptrs[dd->attrs[a].src_stream]) {
+                skip_mask |= (uint16_t)(1u << 2);
+            }
+        }
+        if (need_b > g_rt_skin_scratch_cap) {
+            uint32_t new_cap = ALIGN_UP(need_b, 4096u);
+            uint8_t* ns = (uint8_t*)realloc(g_rt_skin_scratch, new_cap);
+            if (ns) {
+                g_rt_skin_scratch     = ns;
+                g_rt_skin_scratch_cap = new_cap;
+            }
+        }
+        uint8_t* skin_dst = (g_rt_skin_scratch && need_b <= g_rt_skin_scratch_cap) ? g_rt_skin_scratch : vptr;
+        convert_vertices_le_to_be_masked(sptrs, sstrides, dd->attrs, dd->attr_count,
+                                         dd->rsx_stride, dd->rt_skin_vbase, dd->num_verts,
+                                         skin_dst, skip_mask);
+        ppu_skin_vertices_be(&lay_tmp, (const float (*)[4])payload,
+                             (uint32_t)dd->rt_skin_bone_base, dd->rt_skin_vbase, dd->num_verts,
+                             sptrs, sstrides, skin_dst, dd->rt_skin_outline_extr);
+        if (skin_dst != vptr) {
+            memcpy(vptr, skin_dst, need_b);
+        }
+        base_vertex = 0u;
+        vb_dirty = 1;
+    } else if (dd->inline_vb_bytes > 0u) {
         uint8_t* vptr = NULL;
         vb_vram_off = geo_ring_alloc(dd->inline_vb_bytes, &vptr);
         if (!vptr) return;
@@ -3264,15 +3703,30 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     }
     g_rsx_cache.active_attr_mask = cur_mask;
 
-    for (uint32_t a = 0u; a < dd->attr_count; a++) {
-        const RsxAttrDesc* ad = &dd->attrs[a];
-        uint32_t off = vb_vram_off + base_vertex * dd->rsx_stride + ad->dst_offset;
-        rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[ad->slot], 0u, off,
-                                 (u8)dd->rsx_stride, ad->dst_elems, ad->dst_type,
-                                 GCM_LOCATION_RSX);
+    uint32_t vb_eff_off = vb_vram_off + base_vertex * dd->rsx_stride;
+    int skip_attr_bind = (dd->inline_vb_bytes == 0u && !vb_dirty &&
+                          dd->static_vb_layout_sig != 0ull &&
+                          disable_mask == 0u &&
+                          g_rsx_cache.last_vb_off == vb_eff_off &&
+                          g_rsx_cache.last_vb_stride == dd->rsx_stride &&
+                          g_rsx_cache.last_vb_sig == dd->static_vb_layout_sig &&
+                          g_rsx_cache.active_attr_mask == cur_mask);
+    if (!skip_attr_bind) {
+        for (uint32_t a = 0u; a < dd->attr_count; a++) {
+            const RsxAttrDesc* ad = &dd->attrs[a];
+            uint32_t off = vb_eff_off + ad->dst_offset;
+            rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[ad->slot], 0u, off,
+                                     (u8)dd->rsx_stride, ad->dst_elems, ad->dst_type,
+                                     GCM_LOCATION_RSX);
+        }
+        g_rsx_cache.last_vb_off    = vb_eff_off;
+        g_rsx_cache.last_vb_stride = dd->rsx_stride;
+        g_rsx_cache.last_vb_sig    = dd->static_vb_layout_sig;
     }
-    if (dd->inline_vb_bytes > 0u || vb_dirty) {
+    if (vb_dirty || g_geo_ring_wrapped_since_inval || !g_rsx_cache.vcache_valid) {
         rsxInvalidateVertexCache(g_ctx);
+        g_geo_ring_wrapped_since_inval = 0;
+        g_rsx_cache.vcache_valid = 1;
     }
 
     u32 gprim = d3d_prim_to_gcm(dd->prim_type);
@@ -3300,6 +3754,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
 
     g_rt_draws++;
     g_rt_tris += dd->prim_count;
+    g_perf_rt_draw_tb_acc += (rsx_read_tb() - draw_tb0);
 }
 
 static void exec_cmd_free(const CmdFreeData* fd) {
@@ -3375,6 +3830,9 @@ static void exec_cmd_present(const CmdPresentData* pd) {
     if (!g_ctx) return;
 
     rsx_draw_cache_invalidate();
+    rsx_select_and_bind_fp(FP_VARIANT_POST);
+    uint64_t pres_tb0 = rsx_read_tb();
+    uint64_t fw_tb_this = 0ull;
     u64 start_sec = 0ull, start_nsec = 0ull;
     sysGetCurrentTime(&start_sec, &start_nsec);
 
@@ -3454,11 +3912,13 @@ static void exec_cmd_present(const CmdPresentData* pd) {
         if (gcmGetFlipStatus() != 0) {
             __atomic_fetch_add(&g_rsx_diag.flip_waits, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&g_rsx_diag.rt_state, "FLIP_WAIT", __ATOMIC_RELEASE);
+            uint64_t fw_tb0 = rsx_read_tb();
             u64 fw_s0 = 0ull, fw_ns0 = 0ull, fw_s1 = 0ull, fw_ns1 = 0ull;
             sysGetCurrentTime(&fw_s0, &fw_ns0);
             while (gcmGetFlipStatus() != 0) {
                 usleep(200);
             }
+            fw_tb_this = rsx_read_tb() - fw_tb0;
             sysGetCurrentTime(&fw_s1, &fw_ns1);
             int64_t dus = (int64_t)(fw_s1 - fw_s0) * 1000000ll + ((int64_t)fw_ns1 - (int64_t)fw_ns0) / 1000ll;
             if (dus > 0) __atomic_fetch_add(&g_rsx_diag.flip_wait_us, (uint32_t)dus, __ATOMIC_RELAXED);
@@ -3536,6 +3996,19 @@ static void exec_cmd_present(const CmdPresentData* pd) {
     sysGetCurrentTime(&end_sec, &end_nsec);
     float ppu_ms = (float)((int64_t)(end_sec - start_sec) * 1000.0 +
                            (double)((int64_t)end_nsec - (int64_t)start_nsec) * 1e-6);
+
+    uint64_t pres_tb_total = rsx_read_tb() - pres_tb0;
+    uint64_t pres_tb_excl  = (pres_tb_total > fw_tb_this) ? (pres_tb_total - fw_tb_this) : 0ull;
+    __atomic_store_n(&g_perf_rt_draw_ms_x100, (uint32_t)((g_perf_rt_draw_tb_acc * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_pres_ms_x100,    (uint32_t)((pres_tb_excl * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_fw_ms_x100,      (uint32_t)((fw_tb_this * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_fp_s0_last,      g_perf_fp_s0_cnt, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_fp_s1_last,      g_perf_fp_s1_cnt, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_fp_full_last,    g_perf_fp_full_cnt, __ATOMIC_RELAXED);
+    g_perf_rt_draw_tb_acc = 0ull;
+    g_perf_fp_s0_cnt = 0u;
+    g_perf_fp_s1_cnt = 0u;
+    g_perf_fp_full_cnt = 0u;
 
     static u64 prev_frame_ns = 0ull;
     u64 now_ns = end_sec * 1000000000ull + end_nsec;
@@ -4407,24 +4880,69 @@ static void submit_draw_command(ComDevice* dev, uint32_t prim_type, uint32_t pri
         }
     }
 
-    int pack_inline_v = (use_up_v || use_dyn_v || static_vb_id == 0u || is_skinned);
+    int offload_skin = 0;
+    if (is_skinned && st->vs && !use_up_v && !is_particle_uv && st->stream_vb[0]) {
+        offload_skin = 1;
+        for (uint32_t a = 0u; a < lay.attr_count; a++) {
+            ComVB* svb = st->stream_vb[lay.attrs[a].src_stream];
+            if (!svb || (svb->usage & D3DUSAGE_DYNAMIC) || !svb->uploaded_raw) {
+                offload_skin = 0;
+                break;
+            }
+        }
+    }
+
+    int pack_inline_v = offload_skin ? 0 : (use_up_v || use_dyn_v || static_vb_id == 0u || is_skinned);
+    int use_local_verts = (pack_inline_v || offload_skin);
 
     uint32_t actual_min_v = min_v;
-    if (pack_inline_v && is_indexed) {
+    if (use_local_verts && is_indexed) {
         if (have_idx_bytes && idx_bytes_ptr) {
+            static struct {
+                uint32_t ib_id;
+                uint32_t write_gen;
+                uint32_t start_idx;
+                uint32_t count;
+                uint32_t lo;
+                uint32_t hi;
+            } g_ib_range_cache[64];
+            int can_cache_ib = (!use_up_i && st->ib && !(st->ib->usage & D3DUSAGE_DYNAMIC));
             uint32_t lo = 0xFFFFFFFFu;
             uint32_t hi = 0u;
-            if (is_ib_16) {
-                for (uint32_t k = 0u; k < index_count; k++) {
-                    uint32_t idx = (uint32_t)read_le_u16_bytes(idx_bytes_ptr + k * 2u);
-                    if (idx < lo) lo = idx;
-                    if (idx > hi) hi = idx;
+            int cache_hit = 0;
+            uint32_t cidx = 0u;
+            if (can_cache_ib) {
+                cidx = ((st->ib->id * 2654435761u) ^ (start_idx * 40503u) ^ (index_count * 12289u)) & 63u;
+                if (g_ib_range_cache[cidx].ib_id == st->ib->id &&
+                    g_ib_range_cache[cidx].write_gen == st->ib->write_gen &&
+                    g_ib_range_cache[cidx].start_idx == start_idx &&
+                    g_ib_range_cache[cidx].count == index_count) {
+                    lo = g_ib_range_cache[cidx].lo;
+                    hi = g_ib_range_cache[cidx].hi;
+                    cache_hit = 1;
                 }
-            } else {
-                for (uint32_t k = 0u; k < index_count; k++) {
-                    uint32_t idx = read_le_u32_bytes(idx_bytes_ptr + k * 4u);
-                    if (idx < lo) lo = idx;
-                    if (idx > hi) hi = idx;
+            }
+            if (!cache_hit) {
+                if (is_ib_16) {
+                    for (uint32_t k = 0u; k < index_count; k++) {
+                        uint32_t idx = (uint32_t)read_le_u16_bytes(idx_bytes_ptr + k * 2u);
+                        if (idx < lo) lo = idx;
+                        if (idx > hi) hi = idx;
+                    }
+                } else {
+                    for (uint32_t k = 0u; k < index_count; k++) {
+                        uint32_t idx = read_le_u32_bytes(idx_bytes_ptr + k * 4u);
+                        if (idx < lo) lo = idx;
+                        if (idx > hi) hi = idx;
+                    }
+                }
+                if (can_cache_ib && lo <= hi) {
+                    g_ib_range_cache[cidx].ib_id     = st->ib->id;
+                    g_ib_range_cache[cidx].write_gen = st->ib->write_gen;
+                    g_ib_range_cache[cidx].start_idx = start_idx;
+                    g_ib_range_cache[cidx].count     = index_count;
+                    g_ib_range_cache[cidx].lo        = lo;
+                    g_ib_range_cache[cidx].hi        = hi;
                 }
             }
             if (lo <= hi) {
@@ -4437,25 +4955,31 @@ static void submit_draw_command(ComDevice* dev, uint32_t prim_type, uint32_t pri
         }
     }
 
-    if (pack_inline_v && !use_up_v) {
-        if (!st->stream_vb[0] || !st->stream_vb[0]->shadow) return;
+    if (use_local_verts && !use_up_v) {
+        if (!st->stream_vb[0]) return;
+        if (offload_skin) {
+            if (!st->stream_vb[0]->uploaded_raw) return;
+        } else if (!st->stream_vb[0]->shadow) {
+            return;
+        }
+        uint32_t vb0_bytes = offload_skin ? st->stream_vb[0]->uploaded_bytes : st->stream_vb[0]->shadow_size;
         uint32_t s0_stride = st->stream_stride[0] ? st->stream_stride[0] : lay.rsx_stride;
         uint32_t s0_off    = st->stream_offset[0];
         uint32_t vstart    = base_v + actual_min_v;
-        if (s0_off >= st->stream_vb[0]->shadow_size) return;
-        uint32_t max_v = (st->stream_vb[0]->shadow_size - s0_off) / s0_stride;
+        if (s0_off >= vb0_bytes) return;
+        uint32_t max_v = (vb0_bytes - s0_off) / s0_stride;
         if (vstart >= max_v) return;
         if (vstart + vert_count > max_v) {
             vert_count = max_v - vstart;
         }
     }
 
-    int pack_inline_i = (is_indexed && (use_up_i || use_dyn_i || (pack_inline_v && actual_min_v > 0u)));
+    int pack_inline_i = (is_indexed && (use_up_i || use_dyn_i || (use_local_verts && actual_min_v > 0u)));
 
     if (pack_inline_i && !have_idx_bytes) return;
 
-    uint32_t vc_count = 0u;
-    uint32_t vc_bytes = 0u;
+    uint32_t vc_count = offload_skin ? MAX_VS_CONSTS : 0u;
+    uint32_t vc_bytes = offload_skin ? (MAX_VS_CONSTS * 16u) : 0u;
     int synth_particle_tc0 = 0;
     uint32_t synth_tc0_off = 0u;
     if (is_particle_uv) {
@@ -4856,7 +5380,21 @@ static void submit_draw_command(ComDevice* dev, uint32_t prim_type, uint32_t pri
     dd->inline_ib_bytes = inline_ib_bytes;
     dd->inline_ib_is16  = is_ib_16;
 
-    if (pack_inline_v) {
+    if (offload_skin) {
+        memcpy(pay, st->vs_c, vc_bytes);
+        pay += vc_bytes;
+        dd->rt_skin_en           = 1u;
+        dd->rt_skin_bone_base    = (uint8_t)st->vs->bone_base;
+        dd->rt_skin_vbase        = base_v + actual_min_v;
+        dd->rt_skin_outline_extr = (st->vs->outline_reg >= 0) ? st->vs_c[st->vs->outline_reg][3] : 0.0f;
+        for (uint32_t s = 0u; s < MAX_STREAMS; s++) {
+            if (st->stream_vb[s]) {
+                dd->rt_skin_vb_id[s]     = st->stream_vb[s]->id;
+                dd->rt_skin_vb_off[s]    = st->stream_offset[s];
+                dd->rt_skin_vb_stride[s] = st->stream_stride[s];
+            }
+        }
+    } else if (pack_inline_v) {
         const uint8_t* sptrs[MAX_STREAMS];
         uint32_t sstrides[MAX_STREAMS];
         memset((void*)sptrs, 0, sizeof(sptrs));
@@ -4873,8 +5411,20 @@ static void submit_draw_command(ComDevice* dev, uint32_t prim_type, uint32_t pri
             }
         }
         uint32_t vbase = use_up_v ? actual_min_v : (base_v + actual_min_v);
-        convert_vertices_le_to_be(sptrs, sstrides, lay.attrs, lay.attr_count,
-                                  lay.rsx_stride, vbase, vert_count, pay);
+        uint16_t skip_mask = 0u;
+        if (is_skinned && st->vs) {
+            skip_mask = (uint16_t)((1u << 0) | (1u << 1) | (1u << 5));
+            for (uint32_t a = 0u; a < lay.attr_count; a++) {
+                if (lay.attrs[a].slot == 2u && lay.attrs[a].dst_type == GCM_VERTEX_DATA_TYPE_F32 &&
+                    sptrs[lay.attrs[a].src_stream]) {
+                    skip_mask |= (uint16_t)(1u << 2);
+                }
+            }
+        }
+        uint64_t vc_tb0 = rsx_read_tb();
+        convert_vertices_le_to_be_masked(sptrs, sstrides, lay.attrs, lay.attr_count,
+                                         lay.rsx_stride, vbase, vert_count, pay, skip_mask);
+        g_perf_vc_tb_acc += (rsx_read_tb() - vc_tb0);
         if (synth_particle_tc0) {
             const RsxAttrDesc* ad_p = NULL;
             for (uint32_t a = 0u; a < lay.attr_count; a++) {
@@ -4896,33 +5446,11 @@ static void submit_draw_command(ComDevice* dev, uint32_t prim_type, uint32_t pri
             }
         }
         if (is_skinned && st->vs) {
+            uint64_t sk_tb0 = rsx_read_tb();
+            float extr = (st->vs->outline_reg >= 0) ? st->vs_c[st->vs->outline_reg][3] : 0.0f;
             ppu_skin_vertices_be(&lay, st->vs_c, (uint32_t)st->vs->bone_base,
-                                 vbase, vert_count, sptrs, sstrides, pay);
-            if (st->vs->outline_reg >= 0) {
-                float extr = st->vs_c[st->vs->outline_reg][3];
-                const RsxAttrDesc* ad_p = NULL;
-                const RsxAttrDesc* ad_n = NULL;
-                for (uint32_t a = 0u; a < lay.attr_count; a++) {
-                    if (lay.attrs[a].slot == 0u) ad_p = &lay.attrs[a];
-                    else if (lay.attrs[a].slot == 2u) ad_n = &lay.attrs[a];
-                }
-                if (ad_p && ad_n) {
-                    for (uint32_t v = 0u; v < vert_count; v++) {
-                        uint8_t* vo = pay + v * lay.rsx_stride;
-                        float px, py, pz, nx, ny, nz;
-                        memcpy(&px, vo + ad_p->dst_offset + 0u, 4);
-                        memcpy(&py, vo + ad_p->dst_offset + 4u, 4);
-                        memcpy(&pz, vo + ad_p->dst_offset + 8u, 4);
-                        memcpy(&nx, vo + ad_n->dst_offset + 0u, 4);
-                        memcpy(&ny, vo + ad_n->dst_offset + 4u, 4);
-                        memcpy(&nz, vo + ad_n->dst_offset + 8u, 4);
-                        px += nx * extr; py += ny * extr; pz += nz * extr;
-                        memcpy(vo + ad_p->dst_offset + 0u, &px, 4);
-                        memcpy(vo + ad_p->dst_offset + 4u, &py, 4);
-                        memcpy(vo + ad_p->dst_offset + 8u, &pz, 4);
-                    }
-                }
-            }
+                                 vbase, vert_count, sptrs, sstrides, pay, extr);
+            g_perf_sk_tb_acc += (rsx_read_tb() - sk_tb0);
         }
         pay += inline_vb_bytes;
     } else {
@@ -4935,7 +5463,7 @@ static void submit_draw_command(ComDevice* dev, uint32_t prim_type, uint32_t pri
 
     if (pack_inline_i) {
         const uint8_t* isrc = idx_bytes_ptr;
-        uint32_t adj = pack_inline_v ? actual_min_v : 0u;
+        uint32_t adj = use_local_verts ? actual_min_v : 0u;
         if (is_ib_16) {
             uint16_t* idst = (uint16_t*)pay;
             for (uint32_t k = 0u; k < index_count; k++) {
@@ -5140,10 +5668,17 @@ static void free_com_host(ComHeader* h) {
     switch (h->kind) {
         case COM_VERTEXBUFFER9: {
             ComVB* vb = (ComVB*)h;
-            if (vb->locked) staging_free(vb->lock_staging_addr, vb->lock_size);
-            if (vb->shadow) {
-                if (g_xdr_shadow_total >= vb->shadow_size) g_xdr_shadow_total -= vb->shadow_size;
-                free(vb->shadow);
+            if (vb->persistent_stg_addr) {
+                staging_free(vb->persistent_stg_addr, vb->length);
+                vb->persistent_stg_addr = 0u;
+                vb->shadow              = NULL;
+                vb->shadow_size         = 0u;
+            } else {
+                if (vb->locked) staging_free(vb->lock_staging_addr, vb->lock_size);
+                if (vb->shadow) {
+                    if (g_xdr_shadow_total >= vb->shadow_size) g_xdr_shadow_total -= vb->shadow_size;
+                    free(vb->shadow);
+                }
             }
             CmdFreeData* fd = (CmdFreeData*)q_alloc_cmd(CMD_FREE_VRAM, sizeof(*fd));
             if (fd) { fd->kind = 1u; fd->id = vb->id; }
@@ -5151,10 +5686,17 @@ static void free_com_host(ComHeader* h) {
         }
         case COM_INDEXBUFFER9: {
             ComIB* ib = (ComIB*)h;
-            if (ib->locked) staging_free(ib->lock_staging_addr, ib->lock_size);
-            if (ib->shadow) {
-                if (g_xdr_shadow_total >= ib->shadow_size) g_xdr_shadow_total -= ib->shadow_size;
-                free(ib->shadow);
+            if (ib->persistent_stg_addr) {
+                staging_free(ib->persistent_stg_addr, ib->length);
+                ib->persistent_stg_addr = 0u;
+                ib->shadow              = NULL;
+                ib->shadow_size         = 0u;
+            } else {
+                if (ib->locked) staging_free(ib->lock_staging_addr, ib->lock_size);
+                if (ib->shadow) {
+                    if (g_xdr_shadow_total >= ib->shadow_size) g_xdr_shadow_total -= ib->shadow_size;
+                    free(ib->shadow);
+                }
             }
             CmdFreeData* fd = (CmdFreeData*)q_alloc_cmd(CMD_FREE_VRAM, sizeof(*fd));
             if (fd) { fd->kind = 2u; fd->id = ib->id; }
@@ -5232,7 +5774,15 @@ static void shim_IUnknown_AddRef(Ctx* c) {
 }
 
 static void shim_IUnknown_Release(Ctx* c) {
-    ComHeader* h = (ComHeader*)unwrap_com_any(D3D_ARG(0));
+    uint32_t obj_g = D3D_ARG(0);
+    if (__builtin_expect(g_pipe_wbusy && c != g_pipe_wc, 0)) {
+        if (pipe_defer_release(c, obj_g)) {
+            c->eax = 1u;
+            return;
+        }
+        pipe_fence_d3d(c, "IUnknown::Release");
+    }
+    ComHeader* h = (ComHeader*)unwrap_com_any(obj_g);
     if (!h) { c->eax = 0u; return; }
     int32_t rc = --h->refcount;
     if (rc <= 0) {
@@ -5240,6 +5790,15 @@ static void shim_IUnknown_Release(Ctx* c) {
         c->eax = 0u;
     } else {
         c->eax = (uint32_t)rc;
+    }
+}
+
+void d3d9_rsx_release_deferred(uint32_t obj_g) {
+    ComHeader* h = (ComHeader*)unwrap_com_any(obj_g);
+    if (!h) return;
+    int32_t rc = --h->refcount;
+    if (rc <= 0) {
+        free_com_host(h);
     }
 }
 
@@ -5606,11 +6165,50 @@ static void shim_Dev_Present(Ctx* c) {
         usm_home_exit_now();
     }
     static uint32_t s_frame_num = 0u;
+    int eff_cap   = (telemetry_get_fps_cap_override() >= 0) ? telemetry_get_fps_cap_override() : g_cfg_fps_cap;
+    int eff_vsync = (telemetry_get_vsync_override()   >= 0) ? telemetry_get_vsync_override()   : g_cfg_vsync;
+
+    /* Unlock engine FrameTimer (0x00965bf0) from 30 FPS to configured target (default 60 FPS).
+     * Keep slowest_fps (fields[11]/[13]) at <= 30.0f to prevent multi-tick catch-up spirals. */
+    uint32_t ft = usm_guest_ptr_valid(0x00965bf0u, 4u) ? LD32(0x00965bf0u) : 0u;
+    if (ft != 0u && usm_guest_ptr_valid(ft, 0x58u)) {
+        float target_fps  = (eff_cap <= 0) ? 1000.0f : (float)eff_cap;
+        float slowest_fps = (target_fps < 30.0f) ? target_fps : 30.0f;
+        if (LDF32(ft + 0x28u) != target_fps || LDF32(ft + 0x2Cu) != slowest_fps) {
+            STF32(ft + 0x28u, target_fps);
+            STF32(ft + 0x2Cu, slowest_fps);
+            STF32(ft + 0x30u, 1.0f / target_fps);
+            STF32(ft + 0x34u, 1.0f / slowest_fps);
+        }
+        if (eff_cap <= 0) {
+            ST8(ft + 0x38u, 0u);
+        }
+    }
+
+    uint64_t now_tb = rsx_read_tb();
+    if (g_perf_logic_tb_prev != 0ull && now_tb > g_perf_logic_tb_prev) {
+        __atomic_store_n(&g_perf_logic_ms_x100, (uint32_t)(((now_tb - g_perf_logic_tb_prev) * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_perf_sub_ms_x100, (uint32_t)((g_perf_sub_tb_acc * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_vc_ms_x100,  (uint32_t)((g_perf_vc_tb_acc  * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_sk_ms_x100,  (uint32_t)((g_perf_sk_tb_acc  * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_qw_ms_x100,  (uint32_t)((g_perf_qw_tb_acc  * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    g_perf_logic_tb_prev = now_tb;
+    g_perf_sub_tb_acc    = 0ull;
+    g_perf_vc_tb_acc     = 0ull;
+    g_perf_sk_tb_acc     = 0ull;
+    g_perf_qw_tb_acc     = 0ull;
+
+    {
+        extern void native_perf_on_present(void) __attribute__((weak));
+        if (native_perf_on_present) native_perf_on_present();
+    }
+
     CmdPresentData* pd = (CmdPresentData*)q_alloc_cmd(CMD_PRESENT, sizeof(*pd));
     if (pd) {
         pd->frame_num    = ++s_frame_num;
-        pd->vsync        = g_cfg_vsync;
-        pd->fps_cap      = g_cfg_fps_cap;
+        pd->vsync        = eff_vsync;
+        pd->fps_cap      = eff_cap;
         pd->res_mode     = g_cfg_res_mode;
         pd->msaa         = g_cfg_msaa;
         pd->aniso        = g_cfg_aniso;
@@ -5803,6 +6401,14 @@ static void shim_Dev_CreateVertexBuffer(Ctx* c) {
     vb->usage       = usage;
     vb->fvf         = fvf;
     vb->pool        = pool;
+    if ((usage & D3DUSAGE_DYNAMIC) != 0u && len <= (1536u << 10)) {
+        uint32_t pstg = staging_alloc(len);
+        if (pstg != 0u) {
+            vb->persistent_stg_addr = pstg;
+            vb->shadow              = d3d_guest_ptr(pstg);
+            vb->shadow_size         = len;
+        }
+    }
     uint32_t vbg = alloc_guest_com(g_vtbl_vb, vb);
     if (vbg == 0u) {
         recycle_vb_id(vb->id);
@@ -5838,6 +6444,14 @@ static void shim_Dev_CreateIndexBuffer(Ctx* c) {
     ib->usage    = usage;
     ib->format   = fmt ? fmt : D3DFMT_INDEX16;
     ib->pool     = pool;
+    if ((usage & D3DUSAGE_DYNAMIC) != 0u && len <= (1536u << 10)) {
+        uint32_t pstg = staging_alloc(len);
+        if (pstg != 0u) {
+            ib->persistent_stg_addr = pstg;
+            ib->shadow              = d3d_guest_ptr(pstg);
+            ib->shadow_size         = len;
+        }
+    }
     uint32_t ibg = alloc_guest_com(g_vtbl_ib, ib);
     if (ibg == 0u) {
         recycle_ib_id(ib->id);
@@ -6111,6 +6725,8 @@ static void shim_Dev_SetTexture(Ctx* c) {
     uint32_t tg = D3D_ARG(2);
     if (!dev) { c->eax = D3DERR_INVALIDCALL_HR; return; }
     if (st < MAX_SAMPLERS) {
+        uint32_t cur_g = dev->st.tex[st] ? dev->st.tex[st]->hdr.guest_addr : 0u;
+        if (cur_g == tg) { c->eax = D3D_OK; return; }
         dev->st.tex[st] = (tg != 0u) ? (ComTexture*)unwrap_com_any(tg) : NULL;
     }
     c->eax = D3D_OK;
@@ -6243,7 +6859,11 @@ static void shim_Dev_DrawPrimitive(Ctx* c) {
     uint32_t pt  = D3D_ARG(1);
     uint32_t sv  = D3D_ARG(2);
     uint32_t pc  = D3D_ARG(3);
-    if (dev) submit_draw_command(dev, pt, pc, 0, sv, 0u, 0u, 0u, NULL, 0u, NULL, 0u);
+    if (dev) {
+        uint64_t sub_tb0 = rsx_read_tb();
+        submit_draw_command(dev, pt, pc, 0, sv, 0u, 0u, 0u, NULL, 0u, NULL, 0u);
+        g_perf_sub_tb_acc += (rsx_read_tb() - sub_tb0);
+    }
     c->eax = D3D_OK;
 }
 
@@ -6257,7 +6877,9 @@ static void shim_Dev_DrawIndexedPrimitive(Ctx* c) {
     uint32_t pc     = D3D_ARG(6);
     if (dev) {
         uint32_t eff_bv = (base_v > 0) ? (uint32_t)base_v : 0u;
+        uint64_t sub_tb0 = rsx_read_tb();
         submit_draw_command(dev, pt, pc, 1, min_v, num_v, si, eff_bv, NULL, 0u, NULL, 0u);
+        g_perf_sub_tb_acc += (rsx_read_tb() - sub_tb0);
     }
     c->eax = D3D_OK;
 }
@@ -6269,7 +6891,9 @@ static void shim_Dev_DrawPrimitiveUP(Ctx* c) {
     uint32_t vdata  = D3D_ARG(3);
     uint32_t stride = D3D_ARG(4);
     if (dev && vdata != 0u && stride != 0u) {
+        uint64_t sub_tb0 = rsx_read_tb();
         submit_draw_command(dev, pt, pc, 0, 0u, 0u, 0u, 0u, d3d_guest_ptr(vdata), stride, NULL, 0u);
+        g_perf_sub_tb_acc += (rsx_read_tb() - sub_tb0);
     }
     c->eax = D3D_OK;
 }
@@ -6285,8 +6909,10 @@ static void shim_Dev_DrawIndexedPrimitiveUP(Ctx* c) {
     uint32_t vdata  = D3D_ARG(7);
     uint32_t stride = D3D_ARG(8);
     if (dev && idata != 0u && vdata != 0u && stride != 0u) {
+        uint64_t sub_tb0 = rsx_read_tb();
         submit_draw_command(dev, pt, pc, 1, min_v, num_v, 0u, 0u,
                             d3d_guest_ptr(vdata), stride, d3d_guest_ptr(idata), ifmt);
+        g_perf_sub_tb_acc += (rsx_read_tb() - sub_tb0);
     }
     c->eax = D3D_OK;
 }
@@ -6361,7 +6987,12 @@ static void shim_Dev_CreateVertexDeclaration(Ctx* c) {
 static void shim_Dev_SetVertexDeclaration(Ctx* c) {
     ComDevice* dev = unwrap_dev(D3D_ARG(0));
     uint32_t dg = D3D_ARG(1);
-    if (dev) dev->st.decl = dg ? (ComVertDecl*)unwrap_com(dg, COM_VERTEXDECL9) : NULL;
+    if (dev) {
+        uint32_t cur_g = dev->st.decl ? dev->st.decl->hdr.guest_addr : 0u;
+        if (cur_g != dg) {
+            dev->st.decl = dg ? (ComVertDecl*)unwrap_com(dg, COM_VERTEXDECL9) : NULL;
+        }
+    }
     c->eax = D3D_OK;
 }
 
@@ -6445,7 +7076,12 @@ static void shim_Dev_CreateVertexShader(Ctx* c) {
 static void shim_Dev_SetVertexShader(Ctx* c) {
     ComDevice* dev = unwrap_dev(D3D_ARG(0));
     uint32_t sg = D3D_ARG(1);
-    if (dev) dev->st.vs = sg ? (ComVS*)unwrap_com(sg, COM_VERTEXSHADER9) : NULL;
+    if (dev) {
+        uint32_t cur_g = dev->st.vs ? dev->st.vs->hdr.guest_addr : 0u;
+        if (cur_g != sg) {
+            dev->st.vs = sg ? (ComVS*)unwrap_com(sg, COM_VERTEXSHADER9) : NULL;
+        }
+    }
     c->eax = D3D_OK;
 }
 
@@ -6470,12 +7106,15 @@ static void shim_Dev_SetVertexShaderConstantF(Ctx* c) {
     uint32_t cnt   = D3D_ARG(3);
     if (dev && ptr_g != 0u && start < MAX_VS_CONSTS) {
         uint32_t n = (start + cnt <= MAX_VS_CONSTS) ? cnt : (MAX_VS_CONSTS - start);
-        if (n > 0u && usm_guest_ptr_valid(ptr_g, n * 16u)) {
+        if (n > 0u && ptr_g >= GUEST_BASE &&
+            (uint64_t)(ptr_g - GUEST_BASE) + ((uint64_t)n << 4) <= (uint64_t)g_mem_size) {
             const uint32_t* src = (const uint32_t*)d3d_guest_ptr(ptr_g);
             uint32_t* dst = (uint32_t*)&dev->st.vs_c[start][0];
-            uint32_t words = n * 4u;
-            for (uint32_t i = 0u; i < words; i++) {
-                dst[i] = bswap32_u(src[i]);
+            for (uint32_t i = 0u; i < n; i++, src += 4, dst += 4) {
+                dst[0] = __builtin_bswap32(src[0]);
+                dst[1] = __builtin_bswap32(src[1]);
+                dst[2] = __builtin_bswap32(src[2]);
+                dst[3] = __builtin_bswap32(src[3]);
             }
         }
     }
@@ -6531,8 +7170,34 @@ static void shim_Dev_CreatePixelShader(Ctx* c) {
 static void shim_Dev_SetPixelShader(Ctx* c) {
     ComDevice* dev = unwrap_dev(D3D_ARG(0));
     uint32_t sg = D3D_ARG(1);
-    if (dev) dev->st.ps = sg ? (ComPS*)unwrap_com(sg, COM_PIXELSHADER9) : NULL;
+    if (dev) {
+        uint32_t cur_g = dev->st.ps ? dev->st.ps->hdr.guest_addr : 0u;
+        if (cur_g != sg) {
+            dev->st.ps = sg ? (ComPS*)unwrap_com(sg, COM_PIXELSHADER9) : NULL;
+        }
+    }
     c->eax = D3D_OK;
+}
+
+void d3d9_rsx_set_ps_fast(uint32_t ps_g) {
+    ComDevice* dev = g_primary_dev;
+    if (!dev) return;
+    uint32_t cur_g = dev->st.ps ? dev->st.ps->hdr.guest_addr : 0u;
+    if (cur_g == ps_g) return;
+    dev->st.ps = ps_g ? (ComPS*)unwrap_com(ps_g, COM_PIXELSHADER9) : NULL;
+}
+
+void d3d9_rsx_set_vs_decl_fast(uint32_t decl_g, uint32_t vs_g) {
+    ComDevice* dev = g_primary_dev;
+    if (!dev) return;
+    uint32_t cur_d = dev->st.decl ? dev->st.decl->hdr.guest_addr : 0u;
+    if (cur_d != decl_g) {
+        dev->st.decl = decl_g ? (ComVertDecl*)unwrap_com(decl_g, COM_VERTEXDECL9) : NULL;
+    }
+    uint32_t cur_v = dev->st.vs ? dev->st.vs->hdr.guest_addr : 0u;
+    if (cur_v != vs_g) {
+        dev->st.vs = vs_g ? (ComVS*)unwrap_com(vs_g, COM_VERTEXSHADER9) : NULL;
+    }
 }
 
 static void shim_Dev_GetPixelShader(Ctx* c) {
@@ -6556,12 +7221,15 @@ static void shim_Dev_SetPixelShaderConstantF(Ctx* c) {
     uint32_t cnt   = D3D_ARG(3);
     if (dev && ptr_g != 0u && start < MAX_PS_CONSTS) {
         uint32_t n = (start + cnt <= MAX_PS_CONSTS) ? cnt : (MAX_PS_CONSTS - start);
-        if (n > 0u && usm_guest_ptr_valid(ptr_g, n * 16u)) {
+        if (n > 0u && ptr_g >= GUEST_BASE &&
+            (uint64_t)(ptr_g - GUEST_BASE) + ((uint64_t)n << 4) <= (uint64_t)g_mem_size) {
             const uint32_t* src = (const uint32_t*)d3d_guest_ptr(ptr_g);
             uint32_t* dst = (uint32_t*)&dev->st.ps_c[start][0];
-            uint32_t words = n * 4u;
-            for (uint32_t i = 0u; i < words; i++) {
-                dst[i] = bswap32_u(src[i]);
+            for (uint32_t i = 0u; i < n; i++, src += 4, dst += 4) {
+                dst[0] = __builtin_bswap32(src[0]);
+                dst[1] = __builtin_bswap32(src[1]);
+                dst[2] = __builtin_bswap32(src[2]);
+                dst[3] = __builtin_bswap32(src[3]);
             }
         }
     }
@@ -6589,12 +7257,32 @@ static void shim_Dev_SetStreamSource(Ctx* c) {
     uint32_t vbg    = D3D_ARG(2);
     uint32_t off    = D3D_ARG(3);
     uint32_t stride = D3D_ARG(4);
+    if (__builtin_expect(g_pipe_wbusy && c != g_pipe_wc, 0)) {
+        if (num == 0u && vbg == 0u && off == 0u && stride == 0u && pipe_skip_unbind(c)) {
+            c->eax = D3D_OK;
+            return;
+        }
+        pipe_fence_d3d(c, "Device::SetStreamSource");
+    }
     if (dev && num < MAX_STREAMS) {
+        uint32_t cur_g = dev->st.stream_vb[num] ? dev->st.stream_vb[num]->hdr.guest_addr : 0u;
+        if (cur_g == vbg && dev->st.stream_offset[num] == off && dev->st.stream_stride[num] == stride) {
+            c->eax = D3D_OK;
+            return;
+        }
         dev->st.stream_vb[num]     = vbg ? (ComVB*)unwrap_com(vbg, COM_VERTEXBUFFER9) : NULL;
         dev->st.stream_offset[num] = off;
         dev->st.stream_stride[num] = stride;
     }
     c->eax = D3D_OK;
+}
+
+void d3d9_rsx_unbind_stream0(void) {
+    if (g_primary_dev) {
+        g_primary_dev->st.stream_vb[0]     = NULL;
+        g_primary_dev->st.stream_offset[0] = 0u;
+        g_primary_dev->st.stream_stride[0] = 0u;
+    }
 }
 
 static void shim_Dev_GetStreamSource(Ctx* c) {
@@ -6621,7 +7309,12 @@ static void shim_Dev_GetStreamSource(Ctx* c) {
 static void shim_Dev_SetIndices(Ctx* c) {
     ComDevice* dev = unwrap_dev(D3D_ARG(0));
     uint32_t ibg = D3D_ARG(1);
-    if (dev) dev->st.ib = ibg ? (ComIB*)unwrap_com(ibg, COM_INDEXBUFFER9) : NULL;
+    if (dev) {
+        uint32_t cur_g = dev->st.ib ? dev->st.ib->hdr.guest_addr : 0u;
+        if (cur_g != ibg) {
+            dev->st.ib = ibg ? (ComIB*)unwrap_com(ibg, COM_INDEXBUFFER9) : NULL;
+        }
+    }
     c->eax = D3D_OK;
 }
 
@@ -6691,6 +7384,16 @@ static void shim_VB_Lock(Ctx* c) {
     if (off + sz > vb->length) sz = (vb->length > off) ? (vb->length - off) : 0u;
     if (sz == 0u) sz = 16u;
 
+    if (vb->persistent_stg_addr != 0u) {
+        vb->locked            = 1;
+        vb->lock_staging_addr = vb->persistent_stg_addr + off;
+        vb->lock_offset       = off;
+        vb->lock_size         = sz;
+        vb->lock_flags        = flags;
+        ST32(pp, vb->persistent_stg_addr + off);
+        c->eax = D3D_OK;
+        return;
+    }
     if (vb->locked) {
         staging_free(vb->lock_staging_addr, vb->lock_size);
         vb->locked            = 0;
@@ -6717,6 +7420,12 @@ static void shim_VB_Lock(Ctx* c) {
 static void shim_VB_Unlock(Ctx* c) {
     ComVB* vb = (ComVB*)unwrap_com(D3D_ARG(0), COM_VERTEXBUFFER9);
     if (!vb || !vb->locked) { c->eax = D3D_OK; return; }
+    if (vb->persistent_stg_addr != 0u) {
+        vb->locked            = 0;
+        vb->lock_staging_addr = 0u;
+        c->eax = D3D_OK;
+        return;
+    }
 
     if (!(vb->lock_flags & D3DLOCK_READONLY)) {
         int is_dynamic = (vb->usage & D3DUSAGE_DYNAMIC) != 0u;
@@ -6729,6 +7438,8 @@ static void shim_VB_Unlock(Ctx* c) {
             if ((vb->lock_flags & (D3DLOCK_DISCARD | D3DLOCK_NOOVERWRITE)) ||
                 vb->unlock_frames >= 4u) {
                 vb->usage |= D3DUSAGE_DYNAMIC;
+                vb->uploaded_raw   = 0u;
+                vb->uploaded_bytes = 0u;
                 is_dynamic = 1;
             }
         }
@@ -6770,6 +7481,8 @@ static void shim_VB_Unlock(Ctx* c) {
                         ud->size     = src_sz;
                         ud->xdr_copy = copy;
                         ud->is_ib_16 = 0;
+                        vb->uploaded_raw   = 1u;
+                        vb->uploaded_bytes = src_sz;
                     } else {
                         free(copy);
                     }
@@ -6807,6 +7520,16 @@ static void shim_IB_Lock(Ctx* c) {
     if (off + sz > ib->length) sz = (ib->length > off) ? (ib->length - off) : 0u;
     if (sz == 0u) sz = 16u;
 
+    if (ib->persistent_stg_addr != 0u) {
+        ib->locked            = 1;
+        ib->lock_staging_addr = ib->persistent_stg_addr + off;
+        ib->lock_offset       = off;
+        ib->lock_size         = sz;
+        ib->lock_flags        = flags;
+        ST32(pp, ib->persistent_stg_addr + off);
+        c->eax = D3D_OK;
+        return;
+    }
     if (ib->locked) {
         staging_free(ib->lock_staging_addr, ib->lock_size);
         ib->locked            = 0;
@@ -6833,7 +7556,17 @@ static void shim_IB_Lock(Ctx* c) {
 static void shim_IB_Unlock(Ctx* c) {
     ComIB* ib = (ComIB*)unwrap_com(D3D_ARG(0), COM_INDEXBUFFER9);
     if (!ib || !ib->locked) { c->eax = D3D_OK; return; }
+    if (ib->persistent_stg_addr != 0u) {
+        if (!(ib->lock_flags & D3DLOCK_READONLY)) {
+            ib->write_gen++;
+        }
+        ib->locked            = 0;
+        ib->lock_staging_addr = 0u;
+        c->eax = D3D_OK;
+        return;
+    }
     if (!(ib->lock_flags & D3DLOCK_READONLY)) {
+        ib->write_gen++;
         int is_dynamic = (ib->usage & D3DUSAGE_DYNAMIC) != 0u;
         uint32_t cur_f = g_rt_frame_idx;
         if (!is_dynamic) {
@@ -6892,6 +7625,120 @@ static void shim_IB_Unlock(Ctx* c) {
     ib->locked            = 0;
     ib->lock_staging_addr = 0u;
     c->eax = D3D_OK;
+}
+
+int d3d9_rsx_copy_mesh_buffers(uint32_t dst_vb_g, uint32_t src_vb_g, uint32_t vb_bytes,
+                               uint32_t dst_ib_g, uint32_t src_ib_g, uint32_t ib_bytes) {
+    ComVB* svb = (ComVB*)unwrap_com(src_vb_g, COM_VERTEXBUFFER9);
+    ComVB* dvb = (ComVB*)unwrap_com(dst_vb_g, COM_VERTEXBUFFER9);
+    if (!svb || !dvb || !svb->shadow || svb->locked || dvb->locked ||
+        vb_bytes > svb->shadow_size || vb_bytes > dvb->length) {
+        return 0;
+    }
+    ComIB* sib = NULL;
+    ComIB* dib = NULL;
+    if (ib_bytes > 0u) {
+        sib = (ComIB*)unwrap_com(src_ib_g, COM_INDEXBUFFER9);
+        dib = (ComIB*)unwrap_com(dst_ib_g, COM_INDEXBUFFER9);
+        if (!sib || !dib || !sib->shadow || sib->locked || dib->locked ||
+            ib_bytes > sib->shadow_size || ib_bytes > dib->length) {
+            return 0;
+        }
+    }
+    if (!dvb->shadow) {
+        int is_dyn = (dvb->usage & D3DUSAGE_DYNAMIC) != 0u;
+        int allow_small = (dvb->length <= (128u << 10)) &&
+                          (g_xdr_shadow_total + dvb->length <= RSX_XDR_SHADOW_CAP + (2u << 20));
+        if (is_dyn || (g_xdr_shadow_total + dvb->length <= RSX_XDR_SHADOW_CAP) || allow_small) {
+            dvb->shadow = (uint8_t*)calloc(1, dvb->length);
+            if (dvb->shadow) {
+                dvb->shadow_size = dvb->length;
+                g_xdr_shadow_total += dvb->length;
+            }
+        }
+        if (!dvb->shadow) return 0;
+    }
+    if (ib_bytes > 0u && !dib->shadow) {
+        int is_dyn = (dib->usage & D3DUSAGE_DYNAMIC) != 0u;
+        int allow_small = (dib->length <= (128u << 10)) &&
+                          (g_xdr_shadow_total + dib->length <= RSX_XDR_SHADOW_CAP + (2u << 20));
+        if (is_dyn || (g_xdr_shadow_total + dib->length <= RSX_XDR_SHADOW_CAP) || allow_small) {
+            dib->shadow = (uint8_t*)calloc(1, dib->length);
+            if (dib->shadow) {
+                dib->shadow_size = dib->length;
+                g_xdr_shadow_total += dib->length;
+            }
+        }
+        if (!dib->shadow) return 0;
+    }
+    if (vb_bytes > 0u) {
+        memcpy(dvb->shadow, svb->shadow, vb_bytes);
+        if (dvb->persistent_stg_addr == 0u) {
+            int is_dyn = (dvb->usage & D3DUSAGE_DYNAMIC) != 0u;
+            uint32_t cur_f = g_rt_frame_idx;
+            if (!is_dyn) {
+                if (dvb->last_unlock_frame != cur_f) dvb->unlock_frames++;
+                dvb->last_unlock_frame = cur_f;
+                if (dvb->unlock_frames >= 4u) {
+                    dvb->usage |= D3DUSAGE_DYNAMIC;
+                    dvb->uploaded_raw   = 0u;
+                    dvb->uploaded_bytes = 0u;
+                    is_dyn = 1;
+                }
+            }
+            if (!is_dyn) {
+                dvb->last_layout_sig = 0ull;
+                dvb->last_stride     = 0u;
+                uint8_t* copy = (uint8_t*)malloc(dvb->shadow_size);
+                if (copy) {
+                    memcpy(copy, dvb->shadow, dvb->shadow_size);
+                    CmdUploadBufData* ud = (CmdUploadBufData*)q_alloc_cmd(CMD_UPLOAD_VB, sizeof(*ud));
+                    if (ud) {
+                        ud->id       = dvb->id;
+                        ud->size     = dvb->shadow_size;
+                        ud->xdr_copy = copy;
+                        ud->is_ib_16 = 0;
+                        dvb->uploaded_raw   = 1u;
+                        dvb->uploaded_bytes = dvb->shadow_size;
+                    } else {
+                        free(copy);
+                    }
+                }
+            }
+        }
+    }
+    if (ib_bytes > 0u) {
+        memcpy(dib->shadow, sib->shadow, ib_bytes);
+        dib->write_gen++;
+        if (dib->persistent_stg_addr == 0u) {
+            int is_dyn = (dib->usage & D3DUSAGE_DYNAMIC) != 0u;
+            uint32_t cur_f = g_rt_frame_idx;
+            if (!is_dyn) {
+                if (dib->last_unlock_frame != cur_f) dib->unlock_frames++;
+                dib->last_unlock_frame = cur_f;
+                if (dib->unlock_frames >= 4u) {
+                    dib->usage |= D3DUSAGE_DYNAMIC;
+                    is_dyn = 1;
+                }
+            }
+            if (!is_dyn) {
+                uint8_t* copy = (uint8_t*)malloc(dib->shadow_size);
+                if (copy) {
+                    memcpy(copy, dib->shadow, dib->shadow_size);
+                    CmdUploadBufData* ud = (CmdUploadBufData*)q_alloc_cmd(CMD_UPLOAD_IB, sizeof(*ud));
+                    if (ud) {
+                        ud->id       = dib->id;
+                        ud->size     = dib->shadow_size;
+                        ud->xdr_copy = copy;
+                        ud->is_ib_16 = (dib->format == D3DFMT_INDEX16);
+                    } else {
+                        free(copy);
+                    }
+                }
+            }
+        }
+    }
+    return 1;
 }
 
 static void shim_IB_GetDesc(Ctx* c) {
@@ -7203,7 +8050,11 @@ static uint32_t build_vtable(const VtblSlotSpec* specs, uint32_t count) {
     uint32_t addr = win32_perm_alloc(count * 4u);
     if (addr == 0u) return 0u;
     for (uint32_t i = 0u; i < count; i++) {
-        uint32_t stub = win32_shim_new(specs[i].name, specs[i].fn, specs[i].pops);
+        uint8_t fm = 1u;
+        if (specs[i].fn == shim_IUnknown_Release || specs[i].fn == shim_Dev_SetStreamSource) {
+            fm = 2u;
+        }
+        uint32_t stub = win32_shim_new_d3d(specs[i].name, specs[i].fn, specs[i].pops, fm);
         ST32(addr + i * 4u, stub);
     }
     return addr;
@@ -7556,6 +8407,9 @@ void d3d9_rsx_shutdown(void) {
     free(g_queues[0].buf);
     free(g_queues[1].buf);
     g_queues[0].buf = g_queues[1].buf = NULL;
+    free(g_rt_skin_scratch);
+    g_rt_skin_scratch     = NULL;
+    g_rt_skin_scratch_cap = 0u;
     free(g_io_buf);
     g_io_buf = NULL;
     sysCondDestroy(g_q_work_cond);
@@ -7660,6 +8514,17 @@ void d3d9_rsx_get_diag_stats(UsmRsxDiagStats* out) {
     out->fp_ring_wraps      = __atomic_load_n(&g_rsx_diag.fp_ring_wraps, __ATOMIC_RELAXED);
     out->last_cmd_op        = __atomic_load_n(&g_rsx_diag.last_cmd_op, __ATOMIC_RELAXED);
     out->rt_state           = __atomic_load_n(&g_rsx_diag.rt_state, __ATOMIC_ACQUIRE);
+    out->logic_ms           = (float)__atomic_load_n(&g_perf_logic_ms_x100,   __ATOMIC_RELAXED) * 0.01f;
+    out->submit_ms          = (float)__atomic_load_n(&g_perf_sub_ms_x100,     __ATOMIC_RELAXED) * 0.01f;
+    out->vconv_ms           = (float)__atomic_load_n(&g_perf_vc_ms_x100,      __ATOMIC_RELAXED) * 0.01f;
+    out->skin_ms            = (float)__atomic_load_n(&g_perf_sk_ms_x100,      __ATOMIC_RELAXED) * 0.01f;
+    out->q_wait_ms          = (float)__atomic_load_n(&g_perf_qw_ms_x100,      __ATOMIC_RELAXED) * 0.01f;
+    out->rt_draw_ms         = (float)__atomic_load_n(&g_perf_rt_draw_ms_x100, __ATOMIC_RELAXED) * 0.01f;
+    out->present_ms         = (float)__atomic_load_n(&g_perf_pres_ms_x100,    __ATOMIC_RELAXED) * 0.01f;
+    out->flip_wait_ms       = (float)__atomic_load_n(&g_perf_fw_ms_x100,      __ATOMIC_RELAXED) * 0.01f;
+    out->fp_s0_draws        = __atomic_load_n(&g_perf_fp_s0_last,   __ATOMIC_RELAXED);
+    out->fp_s1_draws        = __atomic_load_n(&g_perf_fp_s1_last,   __ATOMIC_RELAXED);
+    out->fp_full_draws      = __atomic_load_n(&g_perf_fp_full_last, __ATOMIC_RELAXED);
 }
 
 /* -------------------------------------------------------------------------

@@ -264,6 +264,8 @@ static rc_fn const*    g_rc_impls = NULL;
 static uint32_t        g_rc_count = 0u;
 
 static uint32_t        g_icall_cache[USM_ICALL_CACHE_SIZE];
+IcallFastEntry         g_icall_fast_cache[USM_ICALL_FAST_SIZE];
+volatile uint32_t      g_icall_override_active = 0u;
 static IcallOverride   g_overrides[USM_ICALL_MAX_OVERRIDES];
 static uint32_t        g_override_count = 0u;
 
@@ -286,6 +288,8 @@ int icall_init(void) {
         return -1;
     }
     memset(g_icall_cache, 0, sizeof(g_icall_cache));
+    memset(g_icall_fast_cache, 0, sizeof(g_icall_fast_cache));
+    g_icall_override_active = 0u;
     memset(g_overrides, 0, sizeof(g_overrides));
     memset(g_host_callbacks, 0, sizeof(g_host_callbacks));
     g_rc_addrs       = NULL;
@@ -303,6 +307,8 @@ void icall_shutdown(void) {
     }
     usm_lock_acquire(&g_icall_lock);
     memset(g_icall_cache, 0, sizeof(g_icall_cache));
+    memset(g_icall_fast_cache, 0, sizeof(g_icall_fast_cache));
+    g_icall_override_active = 0u;
     memset(g_overrides, 0, sizeof(g_overrides));
     memset(g_host_callbacks, 0, sizeof(g_host_callbacks));
     g_rc_addrs       = NULL;
@@ -318,6 +324,10 @@ void icall_shutdown(void) {
 void icall_flush_cache(void) {
     for (uint32_t i = 0; i < USM_ICALL_CACHE_SIZE; i++) {
         __atomic_store_n(&g_icall_cache[i], 0u, __ATOMIC_RELAXED);
+    }
+    for (uint32_t i = 0; i < USM_ICALL_FAST_SIZE; i++) {
+        __atomic_store_n(&g_icall_fast_cache[i].addr, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_icall_fast_cache[i].fn, NULL, __ATOMIC_RELAXED);
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
 }
@@ -354,6 +364,7 @@ int icall_register_override(uint32_t guest_addr, rc_fn fn) {
     g_overrides[g_override_count].guest_addr = guest_addr;
     g_overrides[g_override_count].fn         = fn;
     __atomic_store_n(&g_override_count, g_override_count + 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_icall_override_active, 1u, __ATOMIC_RELEASE);
     icall_flush_cache();
     usm_lock_release(&g_icall_lock);
     return 0;
@@ -371,6 +382,7 @@ int icall_unregister_override(uint32_t guest_addr) {
             g_overrides[last].guest_addr = 0u;
             g_overrides[last].fn = NULL;
             __atomic_store_n(&g_override_count, last, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_icall_override_active, (last != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
             icall_flush_cache();
             usm_lock_release(&g_icall_lock);
             return 0;
@@ -454,7 +466,11 @@ __attribute__((hot)) rc_fn icall_resolve(uint32_t guest_addr) {
     uint32_t k = __atomic_load_n(&g_icall_cache[h], __ATOMIC_RELAXED);
     if (k != 0u && k <= g_rc_count && g_rc_addrs[k - 1u] == guest_addr) {
         g_icall_hits++;
-        return g_rc_impls[k - 1u];
+        rc_fn fn = g_rc_impls[k - 1u];
+        uint32_t fh = ((guest_addr >> 4) ^ (guest_addr >> 15)) & (USM_ICALL_FAST_SIZE - 1u);
+        __atomic_store_n(&g_icall_fast_cache[fh].fn, fn, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_icall_fast_cache[fh].addr, guest_addr, __ATOMIC_RELEASE);
+        return fn;
     }
 
     g_icall_misses++;
@@ -464,7 +480,11 @@ __attribute__((hot)) rc_fn icall_resolve(uint32_t guest_addr) {
         return NULL;
     }
     __atomic_store_n(&g_icall_cache[h], k, __ATOMIC_RELAXED);
-    return g_rc_impls[k - 1u];
+    rc_fn fn = g_rc_impls[k - 1u];
+    uint32_t fh = ((guest_addr >> 4) ^ (guest_addr >> 15)) & (USM_ICALL_FAST_SIZE - 1u);
+    __atomic_store_n(&g_icall_fast_cache[fh].fn, fn, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_icall_fast_cache[fh].addr, guest_addr, __ATOMIC_RELEASE);
+    return fn;
 }
 
 void icall_get_stats(uint32_t* out_calls, uint32_t* out_hits, uint32_t* out_misses, uint32_t* out_unresolved) {

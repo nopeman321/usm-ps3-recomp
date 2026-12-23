@@ -15,6 +15,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include "handle_table.h"
 
 #include <sys/file.h>
 #include <sys/mutex.h>
@@ -358,8 +359,43 @@ static void swap_bytes(uint8_t* a, uint8_t* b, uint32_t sz) {
     }
 }
 
-static void guest_qsort_rec(uint32_t base_g, int32_t lo, int32_t hi, uint32_t sz, uint32_t cmp_fn, uint32_t piv_tmp) {
+static inline int32_t qsort_call_cmp(rc_fn cmp_impl, uint32_t cmp_fn, uint32_t a0, uint32_t a1) {
+    if (cmp_impl) {
+        Ctx* cur = rc_ctx();
+        if (cur) {
+            uint32_t saved_esp = cur->esp;
+            uint32_t sp = saved_esp - 16u;
+            ST32(sp + 0u, 0xFFFFFFF0u);
+            ST32(sp + 4u, a0);
+            ST32(sp + 8u, a1);
+            cur->esp = sp;
+            cmp_impl(cur);
+            int32_t r = (int32_t)cur->eax;
+            cur->esp = saved_esp;
+            return r;
+        }
+    }
+    uint32_t a[2] = { a0, a1 };
+    return (int32_t)win32_guest_call(cmp_fn, 2, a);
+}
+
+static void guest_qsort_rec(uint32_t base_g, int32_t lo, int32_t hi, uint32_t sz,
+                            rc_fn cmp_impl, uint32_t cmp_fn, uint32_t piv_tmp) {
     while (lo < hi) {
+        if (hi - lo <= 8) {
+            for (int32_t i = lo + 1; i <= hi; i++) {
+                memcpy(RC_H(piv_tmp), RC_H(base_g + (uint32_t)i * sz), sz);
+                int32_t j = i - 1;
+                while (j >= lo && qsort_call_cmp(cmp_impl, cmp_fn, base_g + (uint32_t)j * sz, piv_tmp) > 0) {
+                    memcpy(RC_H(base_g + (uint32_t)(j + 1) * sz), RC_H(base_g + (uint32_t)j * sz), sz);
+                    j--;
+                }
+                if (j + 1 != i) {
+                    memcpy(RC_H(base_g + (uint32_t)(j + 1) * sz), RC_H(piv_tmp), sz);
+                }
+            }
+            return;
+        }
         int32_t i = lo, j = hi;
         int32_t mid = lo + ((hi - lo) >> 1);
         uint32_t pivot_g = base_g + (uint32_t)mid * sz;
@@ -367,16 +403,8 @@ static void guest_qsort_rec(uint32_t base_g, int32_t lo, int32_t hi, uint32_t sz
         memcpy(RC_H(piv_tmp), RC_H(pivot_g), sz);
 
         while (i <= j) {
-            while (1) {
-                uint32_t a[2] = { base_g + (uint32_t)i * sz, piv_tmp };
-                if ((int32_t)win32_guest_call(cmp_fn, 2, a) < 0) i++;
-                else break;
-            }
-            while (1) {
-                uint32_t a[2] = { base_g + (uint32_t)j * sz, piv_tmp };
-                if ((int32_t)win32_guest_call(cmp_fn, 2, a) > 0) j--;
-                else break;
-            }
+            while (qsort_call_cmp(cmp_impl, cmp_fn, base_g + (uint32_t)i * sz, piv_tmp) < 0) i++;
+            while (qsort_call_cmp(cmp_impl, cmp_fn, base_g + (uint32_t)j * sz, piv_tmp) > 0) j--;
             if (i <= j) {
                 if (i != j) {
                     swap_bytes((uint8_t*)RC_H(base_g + (uint32_t)i * sz),
@@ -388,11 +416,206 @@ static void guest_qsort_rec(uint32_t base_g, int32_t lo, int32_t hi, uint32_t sz
         }
         /* Recurse on the smaller partition, iterate on the larger one -> O(log N) stack depth. */
         if (j - lo < hi - i) {
-            if (lo < j) guest_qsort_rec(base_g, lo, j, sz, cmp_fn, piv_tmp);
+            if (lo < j) guest_qsort_rec(base_g, lo, j, sz, cmp_impl, cmp_fn, piv_tmp);
             lo = i;
         } else {
-            if (i < hi) guest_qsort_rec(base_g, i, hi, sz, cmp_fn, piv_tmp);
+            if (i < hi) guest_qsort_rec(base_g, i, hi, sz, cmp_impl, cmp_fn, piv_tmp);
             hi = j;
+        }
+    }
+}
+
+static inline int32_t qsort_load_le_i32(const uint8_t* p) {
+    uint32_t u;
+    memcpy(&u, p, 4);
+    return (int32_t)__builtin_bswap32(u);
+}
+
+static inline float qsort_load_le_f32(const uint8_t* p) {
+    uint32_t u;
+    memcpy(&u, p, 4);
+    u = __builtin_bswap32(u);
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+/* Fast native sorters for 0x55fd90 (desc i32 @ +0x80) and 0x55fdc0 (asc f32 @ +0x08).
+ * Uses a single linear sortedness check + indirect key-index Ciura Shellsort +
+ * O(N) cycle-leader in-place permutation so large (144 B) structs move at most once. */
+typedef struct { int32_t key; uint32_t idx; } QSortI32Entry;
+typedef struct { float   key; uint32_t idx; } QSortF32Entry;
+
+static const uint32_t g_qsort_ciura_gaps[8] = { 701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u };
+
+static void qsort_fallback_i32_desc_80(uint8_t* base, int32_t lo, int32_t hi, uint32_t sz) {
+    uint8_t piv[256];
+    while (lo < hi) {
+        if (hi - lo <= 8) {
+            for (int32_t i = lo + 1; i <= hi; i++) {
+                memcpy(piv, base + (uint32_t)i * sz, sz);
+                int32_t pkey = qsort_load_le_i32(piv + 0x80u);
+                int32_t j = i - 1;
+                while (j >= lo && qsort_load_le_i32(base + (uint32_t)j * sz + 0x80u) < pkey) {
+                    memcpy(base + (uint32_t)(j + 1) * sz, base + (uint32_t)j * sz, sz);
+                    j--;
+                }
+                if (j + 1 != i) memcpy(base + (uint32_t)(j + 1) * sz, piv, sz);
+            }
+            return;
+        }
+        int32_t i = lo, j = hi;
+        int32_t pkey = qsort_load_le_i32(base + (uint32_t)(lo + ((hi - lo) >> 1)) * sz + 0x80u);
+        while (i <= j) {
+            while (qsort_load_le_i32(base + (uint32_t)i * sz + 0x80u) > pkey) i++;
+            while (qsort_load_le_i32(base + (uint32_t)j * sz + 0x80u) < pkey) j--;
+            if (i <= j) {
+                if (i != j) swap_bytes(base + (uint32_t)i * sz, base + (uint32_t)j * sz, sz);
+                i++;
+                j--;
+            }
+        }
+        if (j - lo < hi - i) {
+            if (lo < j) qsort_fallback_i32_desc_80(base, lo, j, sz);
+            lo = i;
+        } else {
+            if (i < hi) qsort_fallback_i32_desc_80(base, i, hi, sz);
+            hi = j;
+        }
+    }
+}
+
+static void qsort_fast_i32_desc_80(uint8_t* base, uint32_t num, uint32_t sz) {
+    int32_t prev = qsort_load_le_i32(base + 0x80u);
+    int sorted = 1;
+    for (uint32_t i = 1u; i < num; i++) {
+        int32_t cur = qsort_load_le_i32(base + i * sz + 0x80u);
+        if (cur > prev) { sorted = 0; break; }
+        prev = cur;
+    }
+    if (sorted) return;
+    if (num > 2048u) {
+        qsort_fallback_i32_desc_80(base, 0, (int32_t)num - 1, sz);
+        return;
+    }
+    QSortI32Entry ent[2048];
+    for (uint32_t i = 0u; i < num; i++) {
+        ent[i].key = qsort_load_le_i32(base + i * sz + 0x80u);
+        ent[i].idx = i;
+    }
+    for (int g = 0; g < 8; g++) {
+        uint32_t gap = g_qsort_ciura_gaps[g];
+        if (gap >= num) continue;
+        for (uint32_t i = gap; i < num; i++) {
+            QSortI32Entry v = ent[i];
+            uint32_t j = i;
+            while (j >= gap && ent[j - gap].key < v.key) {
+                ent[j] = ent[j - gap];
+                j -= gap;
+            }
+            ent[j] = v;
+        }
+    }
+    uint8_t tmp[256];
+    for (uint32_t i = 0u; i < num; i++) {
+        if (ent[i].idx == i) continue;
+        memcpy(tmp, base + i * sz, sz);
+        uint32_t dst = i;
+        for (;;) {
+            uint32_t src = ent[dst].idx;
+            ent[dst].idx = dst;
+            if (src == i) {
+                memcpy(base + dst * sz, tmp, sz);
+                break;
+            }
+            memcpy(base + dst * sz, base + src * sz, sz);
+            dst = src;
+        }
+    }
+}
+
+static void qsort_fallback_f32_asc_08(uint8_t* base, int32_t lo, int32_t hi, uint32_t sz) {
+    uint8_t piv[256];
+    while (lo < hi) {
+        if (hi - lo <= 8) {
+            for (int32_t i = lo + 1; i <= hi; i++) {
+                memcpy(piv, base + (uint32_t)i * sz, sz);
+                float pkey = qsort_load_le_f32(piv + 0x08u);
+                int32_t j = i - 1;
+                while (j >= lo && qsort_load_le_f32(base + (uint32_t)j * sz + 0x08u) > pkey) {
+                    memcpy(base + (uint32_t)(j + 1) * sz, base + (uint32_t)j * sz, sz);
+                    j--;
+                }
+                if (j + 1 != i) memcpy(base + (uint32_t)(j + 1) * sz, piv, sz);
+            }
+            return;
+        }
+        int32_t i = lo, j = hi;
+        float pkey = qsort_load_le_f32(base + (uint32_t)(lo + ((hi - lo) >> 1)) * sz + 0x08u);
+        while (i <= j) {
+            while (qsort_load_le_f32(base + (uint32_t)i * sz + 0x08u) < pkey) i++;
+            while (qsort_load_le_f32(base + (uint32_t)j * sz + 0x08u) > pkey) j--;
+            if (i <= j) {
+                if (i != j) swap_bytes(base + (uint32_t)i * sz, base + (uint32_t)j * sz, sz);
+                i++;
+                j--;
+            }
+        }
+        if (j - lo < hi - i) {
+            if (lo < j) qsort_fallback_f32_asc_08(base, lo, j, sz);
+            lo = i;
+        } else {
+            if (i < hi) qsort_fallback_f32_asc_08(base, i, hi, sz);
+            hi = j;
+        }
+    }
+}
+
+static void qsort_fast_f32_asc_08(uint8_t* base, uint32_t num, uint32_t sz) {
+    float prev = qsort_load_le_f32(base + 0x08u);
+    int sorted = 1;
+    for (uint32_t i = 1u; i < num; i++) {
+        float cur = qsort_load_le_f32(base + i * sz + 0x08u);
+        if (cur < prev) { sorted = 0; break; }
+        prev = cur;
+    }
+    if (sorted) return;
+    if (num > 2048u) {
+        qsort_fallback_f32_asc_08(base, 0, (int32_t)num - 1, sz);
+        return;
+    }
+    QSortF32Entry ent[2048];
+    for (uint32_t i = 0u; i < num; i++) {
+        ent[i].key = qsort_load_le_f32(base + i * sz + 0x08u);
+        ent[i].idx = i;
+    }
+    for (int g = 0; g < 8; g++) {
+        uint32_t gap = g_qsort_ciura_gaps[g];
+        if (gap >= num) continue;
+        for (uint32_t i = gap; i < num; i++) {
+            QSortF32Entry v = ent[i];
+            uint32_t j = i;
+            while (j >= gap && ent[j - gap].key > v.key) {
+                ent[j] = ent[j - gap];
+                j -= gap;
+            }
+            ent[j] = v;
+        }
+    }
+    uint8_t tmp[256];
+    for (uint32_t i = 0u; i < num; i++) {
+        if (ent[i].idx == i) continue;
+        memcpy(tmp, base + i * sz, sz);
+        uint32_t dst = i;
+        for (;;) {
+            uint32_t src = ent[dst].idx;
+            ent[dst].idx = dst;
+            if (src == i) {
+                memcpy(base + dst * sz, tmp, sz);
+                break;
+            }
+            memcpy(base + dst * sz, base + src * sz, sz);
+            dst = src;
         }
     }
 }
@@ -400,9 +623,18 @@ static void guest_qsort_rec(uint32_t base_g, int32_t lo, int32_t hi, uint32_t sz
 static void crt_qsort(Ctx* c) {
     uint32_t base = ARG(0), num = ARG(1), sz = ARG(2), cmp = ARG(3);
     if (base && num > 1u && sz > 0u && cmp) {
+        if (cmp == 0x55fd90u && sz >= 0x84u && sz <= 256u) {
+            qsort_fast_i32_desc_80((uint8_t*)RC_H(base), num, sz);
+            return;
+        }
+        if (cmp == 0x55fdc0u && sz >= 0x0Cu && sz <= 256u) {
+            qsort_fast_f32_asc_08((uint8_t*)RC_H(base), num, sz);
+            return;
+        }
+        rc_fn cmp_impl = icall_resolve(cmp);
         uint32_t piv_tmp = win32_arena_alloc(sz);
         if (!piv_tmp) return;
-        guest_qsort_rec(base, 0, (int32_t)num - 1, sz, cmp, piv_tmp);
+        guest_qsort_rec(base, 0, (int32_t)num - 1, sz, cmp_impl, cmp, piv_tmp);
         win32_arena_free(piv_tmp);
     }
 }
@@ -1129,7 +1361,16 @@ static void crt_log(Ctx* c)   { FPUSH(log(LDF64(c->esp))); }
 static void crt_log10(Ctx* c) { FPUSH(log10(LDF64(c->esp))); }
 static void crt_fmod(Ctx* c)  { FPUSH(fmod(LDF64(c->esp), LDF64(c->esp + 8u))); }
 static void crt_floor(Ctx* c) { FPUSH(floor(LDF64(c->esp))); }
-static void crt_ceil(Ctx* c)  { FPUSH(ceil(LDF64(c->esp))); }
+static void crt_ceil(Ctx* c) {
+    double x = LDF64(c->esp);
+    if (x > -4503599627370496.0 && x < 4503599627370496.0) {
+        int64_t ix = (int64_t)x;
+        double d = (double)ix;
+        FPUSH((x > d) ? (d + 1.0) : d);
+    } else {
+        FPUSH(ceil(x));
+    }
+}
 static void crt_fabs(Ctx* c)  { FPUSH(fabs(LDF64(c->esp))); }
 
 /* ============================================================================
@@ -1202,16 +1443,49 @@ static void crt_getmainargs(Ctx* c) {
     c->eax = 0u;
 }
 
-static void crt_isalpha(Ctx* c)    { c->eax = isalpha((unsigned char)ARG(0)) ? 1u : 0u; }
-static void crt_isdigit(Ctx* c)    { c->eax = isdigit((unsigned char)ARG(0)) ? 1u : 0u; }
-static void crt_isspace(Ctx* c)    { c->eax = isspace((unsigned char)ARG(0)) ? 1u : 0u; }
-static void crt_isalnum(Ctx* c)    { c->eax = isalnum((unsigned char)ARG(0)) ? 1u : 0u; }
-static void crt_isxdigit(Ctx* c)   { c->eax = isxdigit((unsigned char)ARG(0)) ? 1u : 0u; }
-static void crt_isupper(Ctx* c)    { c->eax = isupper((unsigned char)ARG(0)) ? 1u : 0u; }
-static void crt_islower(Ctx* c)    { c->eax = islower((unsigned char)ARG(0)) ? 1u : 0u; }
-static void crt_isprint(Ctx* c)    { c->eax = isprint((unsigned char)ARG(0)) ? 1u : 0u; }
-static void crt_tolower(Ctx* c)    { c->eax = (uint32_t)tolower((unsigned char)ARG(0)); }
-static void crt_toupper(Ctx* c)    { c->eax = (uint32_t)toupper((unsigned char)ARG(0)); }
+static void crt_isalpha(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    unsigned char l = (unsigned char)(ch | 0x20u);
+    c->eax = (l >= 'a' && l <= 'z') ? 1u : 0u;
+}
+static void crt_isdigit(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    c->eax = (ch >= '0' && ch <= '9') ? 1u : 0u;
+}
+static void crt_isspace(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    c->eax = (ch == ' ' || (ch >= '\t' && ch <= '\r')) ? 1u : 0u;
+}
+static void crt_isalnum(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    unsigned char l = (unsigned char)(ch | 0x20u);
+    c->eax = ((l >= 'a' && l <= 'z') || (ch >= '0' && ch <= '9')) ? 1u : 0u;
+}
+static void crt_isxdigit(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    unsigned char l = (unsigned char)(ch | 0x20u);
+    c->eax = ((ch >= '0' && ch <= '9') || (l >= 'a' && l <= 'f')) ? 1u : 0u;
+}
+static void crt_isupper(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    c->eax = (ch >= 'A' && ch <= 'Z') ? 1u : 0u;
+}
+static void crt_islower(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    c->eax = (ch >= 'a' && ch <= 'z') ? 1u : 0u;
+}
+static void crt_isprint(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    c->eax = (ch >= 0x20u && ch <= 0x7Eu) ? 1u : 0u;
+}
+static void crt_tolower(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    c->eax = (uint32_t)((ch >= 'A' && ch <= 'Z') ? (ch + 32u) : ch);
+}
+static void crt_toupper(Ctx* c) {
+    unsigned char ch = (unsigned char)ARG(0);
+    c->eax = (uint32_t)((ch >= 'a' && ch <= 'z') ? (ch - 32u) : ch);
+}
 static void crt_ismbblead(Ctx* c)  { (void)c; c->eax = 0u; }
 
 static void crt_ldexp(Ctx* c) {

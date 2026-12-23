@@ -1,0 +1,69 @@
+/* Ultimate Spider-Man PS3 - Specialized RSX Fragment Shader: Modes 1..4 (Post / UI)
+ *
+ * Handles Bloom bright-pass (1), Tent blur (2), Final Composite (3), and 2D UI / Overlay (4)
+ * without carrying Mode 0's register footprint or arithmetic.
+ */
+
+struct FsIn {
+    float4 col0    : COLOR0;
+    float4 col1    : COLOR1;
+    float4 tc01    : TEXCOORD0;
+    float4 tc23    : TEXCOORD1;
+    float4 f_ctrl  : TEXCOORD2;
+    float4 f_tmask : TEXCOORD3;
+    float4 f_stg0  : TEXCOORD4;
+    float4 f_stg1  : TEXCOORD5;
+    float4 f_pc0   : TEXCOORD6;
+    float4 f_fog   : TEXCOORD7;
+};
+
+float4 main(
+    FsIn i,
+    uniform sampler2D s0 : TEXUNIT0,
+    uniform sampler2D s1 : TEXUNIT1
+) : COLOR
+{
+    float4 out_col = float4(0.0, 0.0, 0.0, 1.0);
+
+    if (i.f_ctrl.x < 1.5) {
+        /* Mode 1: Bloom bright-pass + 4-tap downsample */
+        float2 d = i.f_pc0.xy;
+        float3 c = (tex2D(s0, i.tc01.xy + float2(-d.x, -d.y)).rgb
+                  + tex2D(s0, i.tc01.xy + float2( d.x, -d.y)).rgb
+                  + tex2D(s0, i.tc01.xy + float2(-d.x,  d.y)).rgb
+                  + tex2D(s0, i.tc01.xy + float2( d.x,  d.y)).rgb) * 0.25;
+        float lum = dot(c, float3(0.299, 0.587, 0.114));
+        float w = saturate((lum - i.f_pc0.w) * 2.5);
+        out_col = float4(c * w, 1.0);
+    } else if (i.f_ctrl.x < 2.5) {
+        /* Mode 2: 4-tap tent blur */
+        float2 d = i.f_pc0.xy;
+        float3 c = (tex2D(s0, i.tc01.xy + float2(-d.x, -d.y)).rgb
+                  + tex2D(s0, i.tc01.xy + float2( d.x, -d.y)).rgb
+                  + tex2D(s0, i.tc01.xy + float2(-d.x,  d.y)).rgb
+                  + tex2D(s0, i.tc01.xy + float2( d.x,  d.y)).rgb) * 0.25;
+        out_col = float4(c, 1.0);
+    } else if (i.f_ctrl.x < 3.5) {
+        /* Mode 3: Composite scene + bloom + console palette + gamma */
+        float4 base = tex2D(s0, i.tc01.xy);
+        if (i.f_pc0.z > 0.001) {
+            base.rgb = saturate(base.rgb + tex2D(s1, i.tc01.xy).rgb * i.f_pc0.z);
+        }
+        if (i.f_fog.w > 0.5) {
+            float l = dot(base.rgb, float3(0.299, 0.587, 0.114));
+            float3 sat = lerp(float3(l, l, l), base.rgb, 1.12);
+            base.rgb = saturate((sat - 0.5) * 1.06 + 0.5);
+        }
+        base.rgb = pow(max(base.rgb, float3(0.0001, 0.0001, 0.0001)), i.f_fog.xyz);
+        out_col = float4(base.rgb, 1.0);
+    } else {
+        /* Mode 4: 2D UI / Overlay */
+        float4 ui = i.col0;
+        if (i.f_tmask.x > 0.5) {
+            ui *= tex2D(s0, i.tc01.xy);
+        }
+        out_col = ui;
+    }
+
+    return out_col;
+}

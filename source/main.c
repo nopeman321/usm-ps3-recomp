@@ -388,11 +388,27 @@ volatile uint32_t g_usm_last_caller   = 0u;
 volatile uint32_t g_usm_icall_count   = 0u;
 static volatile int g_logic_exited    = 0;
 
+static inline rc_fn icall_resolve_fast(uint32_t target) {
+    if (__builtin_expect(!g_icall_override_active && target < SHIM_BASE && target != 0u, 1)) {
+        uint32_t fh = ((target >> 4) ^ (target >> 15)) & (USM_ICALL_FAST_SIZE - 1u);
+        if (g_icall_fast_cache[fh].addr == target) {
+            return g_icall_fast_cache[fh].fn;
+        }
+    }
+    return icall_resolve(target);
+}
+
 __attribute__((weak)) void rc_call(Ctx* c, uint32_t target, uint32_t ret) {
     g_usm_last_guest_fn = target;
     g_usm_last_caller   = ret;
     g_usm_icall_count++;
-    rc_fn f = icall_resolve(target);
+    if (target >= SHIM_BASE && target < USM_ICALL_CALLBACK_BASE) {
+        if (!usm_shim_dispatch(c, target)) {
+            rc_native(c, target);
+        }
+        return;
+    }
+    rc_fn f = icall_resolve_fast(target);
     if (!f) {
         rc_native(c, target);
         return;
@@ -405,7 +421,16 @@ __attribute__((weak)) void rc_call(Ctx* c, uint32_t target, uint32_t ret) {
 __attribute__((weak)) void rc_tail(Ctx* c, uint32_t target) {
     g_usm_last_guest_fn = target;
     g_usm_icall_count++;
-    rc_fn f = icall_resolve(target);
+    if (target >= SHIM_BASE && target < USM_ICALL_CALLBACK_BASE) {
+        uint32_t ra = LD32(c->esp);
+        c->esp += 4u;
+        if (!usm_shim_dispatch(c, target)) {
+            rc_native(c, target);
+        }
+        c->target = ra;
+        return;
+    }
+    rc_fn f = icall_resolve_fast(target);
     if (f) {
         f(c);
         return;

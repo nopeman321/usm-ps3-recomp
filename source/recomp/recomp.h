@@ -46,6 +46,11 @@ void rc_retbad(uint32_t fn, const char* reg, uint32_t local, uint32_t ctx);
 #define RC_ON(k) rc_on[k]
 #define RC_CHECKRET(t, callee, next) do { if (c->target != (t)) rc_bad_return(c, (callee), (next)); } while (0)
 #endif
+void native_ehvec_ctor(Ctx* restrict c);
+void native_411f30(Ctx* restrict c);
+void native_411fc0(Ctx* restrict c);
+void native_sort_render_opaque(Ctx* restrict c);
+void native_sort_render_trans(Ctx* restrict c);
 void f_401000(Ctx* restrict c);
 void f_401008(Ctx* restrict c);
 void f_401010(Ctx* restrict c);

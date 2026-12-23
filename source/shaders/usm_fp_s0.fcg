@@ -1,0 +1,50 @@
+/* Ultimate Spider-Man PS3 - Specialized RSX Fragment Shader: Mode 0 Stage-0 Fast Path
+ *
+ * Used when pass == 0 and only sampler 0 is active (no stage 1/2/3, no cel, no white webs).
+ * Strictly straight-line, zero branches, zero half-precision H registers (usm_gt keeps
+ * every mask in the full R register file). Same FsIn layout as usm_fshader.fcg.
+ */
+
+struct FsIn {
+    float4 col0    : COLOR0;
+    float4 col1    : COLOR1;
+    float4 tc01    : TEXCOORD0;
+    float4 tc23    : TEXCOORD1;
+    float4 f_ctrl  : TEXCOORD2;
+    float4 f_tmask : TEXCOORD3;
+    float4 f_stg0  : TEXCOORD4;
+    float4 f_stg1  : TEXCOORD5;
+    float4 f_pc0   : TEXCOORD6;
+    float4 f_fog   : TEXCOORD7;
+};
+
+float usm_gt(float x, float edge)
+{
+    return saturate((x - edge) * 4096.0);
+}
+
+float4 main(
+    FsIn i,
+    uniform sampler2D s0 : TEXUNIT0
+) : COLOR
+{
+    float4 t0 = tex2D(s0, i.tc01.xy);
+    float4 cur = saturate(i.col0);
+
+    /* Stage 0: modulate / add / alpha mode (numeric masks, no predicates) */
+    float3 s0_mul = cur.rgb * t0.rgb * i.f_stg0.y;
+    float3 s0_mix = lerp(s0_mul, t0.rgb, i.f_stg0.x);
+    cur.rgb = saturate(s0_mix + t0.rgb * i.f_stg0.z);
+    float a_tex  = usm_gt(i.f_stg0.w, 0.5) * (1.0 - usm_gt(i.f_stg0.w, 1.5));
+    float a_prod = usm_gt(i.f_stg0.w, 1.5);
+    cur.a = lerp(lerp(cur.a, t0.a, a_tex), cur.a * t0.a, a_prod);
+
+    /* Specular highlight (already gated in VP40) */
+    cur.rgb = saturate(cur.rgb + i.col1.rgb);
+
+    /* Manhattan Distance Fog (precomputed in VP40) */
+    cur.rgb = lerp(cur.rgb, i.f_fog.gba, i.f_fog.r);
+
+    float4 out_col = saturate(cur);
+    return out_col;
+}

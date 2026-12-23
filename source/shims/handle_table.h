@@ -58,9 +58,18 @@ uint32_t      handle_active_count(void);
 
 /* ---- icall Dispatch Table API (32-bit guest PC -> 64-bit PPC64 OPD rc_fn) ---- */
 #define USM_ICALL_CACHE_SIZE     16384u
+#define USM_ICALL_FAST_SIZE      4096u
 #define USM_ICALL_MAX_OVERRIDES  512u
 #define USM_ICALL_CALLBACK_BASE  0xFFF80000u
 #define USM_ICALL_MAX_CALLBACKS  256u
+
+typedef struct IcallFastEntry {
+    uint32_t addr;
+    rc_fn    fn;
+} IcallFastEntry;
+
+extern IcallFastEntry    g_icall_fast_cache[USM_ICALL_FAST_SIZE];
+extern volatile uint32_t g_icall_override_active;
 
 int      icall_init(void);
 void     icall_shutdown(void);

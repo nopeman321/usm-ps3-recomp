@@ -92,7 +92,7 @@ static char                  g_phase_detail[64] = "boot";
 /* home_guard defaults OFF: PS/Home -> Quit (SYSUTIL_EXIT_GAME) must always be
  * able to return to the XMB. The opt-in guard only exists for diagnostic runs
  * that explicitly request it in telemetry.cfg (home_guard=1). */
-static UsmTelemConfig        g_cfg = { 1, 0, "255.255.255.255", 9999u, 0, 0, 0, 0, 0 };
+static UsmTelemConfig        g_cfg = { 1, 0, "255.255.255.255", 9999u, 0, 0, 0, 0, 0, -1, -1 };
 
 static TelemThreadSlot g_tthreads[MAX_TELEM_THREADS];
 static __thread TelemThreadSlot* g_tls_telem_slot = NULL;
@@ -280,6 +280,12 @@ static void load_cfg_file(const char* path) {
                 } else if (strcasecmp(key, "rsx_diag_blend_off") == 0) {
                     /* Diagnostico E4 (solo shim con overrides RSX): default 0. */
                     g_cfg.rsx_diag_blend_off = (atoi(val) != 0) ? 1 : 0;
+                } else if (strcasecmp(key, "vsync") == 0) {
+                    int v = atoi(val);
+                    g_cfg.vsync_override = (v < 0) ? -1 : (v ? 1 : 0);
+                } else if (strcasecmp(key, "fps_cap") == 0) {
+                    int fc = atoi(val);
+                    g_cfg.fps_cap_override = (fc < 0) ? -1 : fc;
                 }
             }
             if (!nl) break;
@@ -460,6 +466,8 @@ void telemetry_toggle_hud(void) { __atomic_xor_fetch(&g_cfg.hud_enabled, 1, __AT
 int  telemetry_is_home_guard_enabled(void) { return __atomic_load_n(&g_cfg.home_guard, __ATOMIC_ACQUIRE); }
 int  telemetry_rsx_diag_alpha_test_off(void) { return __atomic_load_n(&g_cfg.rsx_diag_alpha_test_off, __ATOMIC_ACQUIRE); }
 int  telemetry_rsx_diag_blend_off(void) { return __atomic_load_n(&g_cfg.rsx_diag_blend_off, __ATOMIC_ACQUIRE); }
+int  telemetry_get_vsync_override(void) { return __atomic_load_n(&g_cfg.vsync_override, __ATOMIC_ACQUIRE); }
+int  telemetry_get_fps_cap_override(void) { return __atomic_load_n(&g_cfg.fps_cap_override, __ATOMIC_ACQUIRE); }
 
 void telemetry_log_vprintf(const char* fmt, va_list ap) {
     if (!fmt) return;
@@ -632,7 +640,16 @@ void telemetry_thread_enter_wait(UsmWaitKind kind, uint32_t target_addr, uint32_
     __atomic_store_n(&s->wait_target, target_addr, __ATOMIC_RELAXED);
     __atomic_store_n(&s->wait_handle, handle, __ATOMIC_RELAXED);
     __atomic_store_n(&s->wait_since_tb, read_tb(), __ATOMIC_RELAXED);
-    snprintf(s->wait_label, sizeof(s->wait_label), "%s", label ? label : "");
+    if (label) {
+        size_t i = 0u;
+        while (i + 1u < sizeof(s->wait_label) && label[i] != '\0') {
+            s->wait_label[i] = label[i];
+            i++;
+        }
+        s->wait_label[i] = '\0';
+    } else {
+        s->wait_label[0] = '\0';
+    }
 }
 
 void telemetry_thread_leave_wait(void) {
@@ -860,12 +877,21 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
     uint32_t h_act = 0u, h_peak = 0u, h_fail = 0u;
     handle_table_get_stats(&h_act, &h_peak, &h_fail);
 
+    UsmNativePerf np;
+    memset(&np, 0, sizeof(np));
+    {
+        extern void native_perf_get_stats(UsmNativePerf* out) __attribute__((weak));
+        if (native_perf_get_stats) native_perf_get_stats(&np);
+    }
+
     telemetry_log(
         "hb[%u] ph=%s | f=%u %.1ffps(%.1fms ppu=%.1fms) %ux%u->%ux%u drw=%u tri=%u | "
         "vram=%.1fMB(rt=%.1f tex=%.1f geo=%.1f ev=%u qst=%u) | "
         "xdr=%.1f(av=%.1f) heap=%.1f/%.1f(pk=%.1f oom=%u) h=%u(pk=%u) | "
         "fs=ok:%u/fail:%u/mod:%u/rd:%.1fMB | aud=v:%u/%u dry:%u | pad=%d(p%d) | "
-        "ic=%u sh=%u stubs=%u fn=0x%08x<-0x%08x(%s)\n",
+        "ic=%u sh=%u stubs=%u fn=0x%08x<-0x%08x(%s) | "
+        "perf=lg:%.1fms(sub:%.1f vc:%.1f sk:%.1f qw:%.1f) rt:%.1fms(fw:%.1f) fp=%u/%u/%u | "
+        "np=tk:%.1f bd:%.1f ex:%.1f pt:%.1f(%u) an:%.1f rc:%.1f\n",
         hb_idx, telemetry_phase_name(telemetry_get_phase()),
         rsx.frame_count, (double)rsx.fps, (double)rsx.frame_ms, (double)rsx.ppu_render_ms,
         rsx.internal_w, rsx.internal_h, rsx.output_w, rsx.output_h,
@@ -884,9 +910,19 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
         aud.playing_voices, aud.total_buffers, aud.dry_underruns,
         inp.connected, inp.active_port,
         icalls, shims, g_stub_total_hits,
-        last_guest_fn, last_caller, last_shim ? last_shim : "none");
+        last_guest_fn, last_caller, last_shim ? last_shim : "none",
+        (double)rsxd.logic_ms, (double)rsxd.submit_ms, (double)rsxd.vconv_ms,
+        (double)rsxd.skin_ms, (double)rsxd.q_wait_ms, (double)rsxd.rt_draw_ms,
+        (double)rsxd.flip_wait_ms,
+        rsxd.fp_s0_draws, rsxd.fp_s1_draws, rsxd.fp_full_draws,
+        (double)np.tick_ms, (double)np.build_ms, (double)np.exec_ms,
+        (double)np.part_ms, np.part_emitters, (double)np.anim_ms, (double)np.ring_ms);
 
     telemetry_dump_snapshot(USM_DIAG_PATH, "HEARTBEAT");
+    if (hb_idx == 20u) {
+        extern void win32_log_top_shims(void) __attribute__((weak));
+        if (win32_log_top_shims) win32_log_top_shims();
+    }
 }
 
 void telemetry_dump_snapshot(const char* path, const char* reason) {
@@ -935,6 +971,7 @@ void telemetry_dump_snapshot(const char* path, const char* reason) {
         "RSX Rings: geo_wraps=%u  fp_wraps=%u  tex_evict=%u  tex_fail=%u\n"
         "Staging  : used=%u KB  peak=%u KB  oom=%u\n"
         "RSX State: %s (last_cmd=%u)\n"
+        "Perf     : lg=%.2fms (sub=%.2f vc=%.2f sk=%.2f qw=%.2f)  rt_draw=%.2fms  pres=%.2fms  fw=%.2fms  fp=%u/%u/%u\n"
         "\n[AUDIO / DSOUND -> LIBAUDIO]\n"
         "Mixer    : active=%d  bufs=%u  playing=%u  streaming=%u  pcm=%.2f MB  blocks=%llu  dry=%u  err=%u\n"
         "\n[INPUT / DINPUT -> DS3]\n"
@@ -964,6 +1001,10 @@ void telemetry_dump_snapshot(const char* path, const char* reason) {
         rsxd.geo_ring_wraps, rsxd.fp_ring_wraps, rsxd.tex_evictions, rsxd.tex_alloc_fails,
         rsxd.staging_used_bytes >> 10, rsxd.staging_peak_bytes >> 10, rsxd.staging_ooms,
         rsxd.rt_state ? rsxd.rt_state : "unknown", rsxd.last_cmd_op,
+        (double)rsxd.logic_ms, (double)rsxd.submit_ms, (double)rsxd.vconv_ms,
+        (double)rsxd.skin_ms, (double)rsxd.q_wait_ms, (double)rsxd.rt_draw_ms,
+        (double)rsxd.present_ms, (double)rsxd.flip_wait_ms,
+        rsxd.fp_s0_draws, rsxd.fp_s1_draws, rsxd.fp_full_draws,
         aud.mixer_active, aud.total_buffers, aud.playing_voices, aud.streaming_voices,
         (double)aud.xdr_pcm_bytes / ONE_MIB_F, (unsigned long long)aud.blocks_mixed,
         aud.dry_underruns, aud.init_errors,

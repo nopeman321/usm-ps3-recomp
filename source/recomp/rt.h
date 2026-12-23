@@ -376,12 +376,10 @@ void   rc_st80(void* p, double v);
 #define LDF80(a)    rc_ld80((const void*)RC_P(a))
 #define STF80(a, v) rc_st80((void*)RC_P(a), (double)(v))
 
-/* Memory barrier on translated loop back-edges so cross-thread polls reload guest RAM. */
-#if defined(__PPC__) || defined(__powerpc__) || defined(__PPU__)
-#define BARRIER  __asm__ volatile("lwsync" ::: "memory")
-#else
+/* Compiler memory barrier on translated loop back-edges so cross-thread polls reload guest RAM.
+ * Cell PPU L1/L2 caches are hardware-coherent across SMT threads; explicit synchronization
+ * primitives (CriticalSection, Event, Interlocked*, rc_xchg32) emit hardware barriers. */
 #define BARRIER  __asm__ volatile("" ::: "memory")
-#endif
 #define FNCLEX() ((void)0)
 
 /* Fast x86 PF (even parity of low byte) without libgcc __paritysi2 call on PPC64/ARM. */

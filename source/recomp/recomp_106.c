@@ -10490,7 +10490,7 @@ L_770435:
   /* 770457 mov dword ptr [ebp + 0x88], ebx */ ST32((uint32_t)(ebp + 0x88u), ebx);
   /* 77045d mov ecx, 0x10 */ ecx = 0x10u;
   /* 770462 mov edi, ebp */ edi = ebp;
-  /* 770464 rep movsd dword ptr es:[edi], dword ptr [esi] */ while (ecx) { ST32(edi, LD32(esi)); esi += 4; edi += 4; ecx--; }
+  /* 770464 rep movsd dword ptr es:[edi], dword ptr [esi] */ memcpy((void*)RC_P(edi), (const void*)RC_P(esi), 64); esi += 64; edi += 64; ecx = 0u;
   /* 770466 mov eax, dword ptr [0x971f00] */ eax = LD32((uint32_t)(c->tls[4] + 0x0u));
   /* 77046b lea ecx, [esp + 0x10] */ ecx = (uint32_t)(esp + 0x10u);
   /* 77046f mov dword ptr [esp + 0x10], edx */ ST32((uint32_t)(esp + 0x10u), edx);
@@ -10504,7 +10504,7 @@ L_770435:
   /* 770489 mov eax, dword ptr [esp + 0x20] */ eax = LD32((uint32_t)(esp + 0x20u));
   /* 77048d lea edi, [ebp + 0x40] */ edi = (uint32_t)(ebp + 0x40u);
   /* 770490 mov ecx, 0x10 */ ecx = 0x10u;
-  /* 770495 rep movsd dword ptr es:[edi], dword ptr [esi] */ while (ecx) { ST32(edi, LD32(esi)); esi += 4; edi += 4; ecx--; }
+  /* 770495 rep movsd dword ptr es:[edi], dword ptr [esi] */ memcpy((void*)RC_P(edi), (const void*)RC_P(esi), 64); esi += 64; edi += 64; ecx = 0u;
   /* 770497 mov esi, dword ptr [esp + 0x88] */ esi = LD32((uint32_t)(esp + 0x88u));
   /* 77049e xor edx, edx */ { uint32_t a = edx, b = edx, r; r = a ^ b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); edx = r; }
   /* 7704a0 add esp, 8 */ { uint32_t a = esp, b = 0x8u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
@@ -10526,7 +10526,7 @@ L_7704c9:
   /* 7704d8 mov dword ptr [0x971f0c], ecx */ ST32((uint32_t)(c->tls[0] + 0x0u), ecx);
   /* 7704de mov ecx, 8 */ ecx = 0x8u;
   /* 7704e3 mov dword ptr [ebp + 0x90], edi */ ST32((uint32_t)(ebp + 0x90u), edi);
-  /* 7704e9 rep movsd dword ptr es:[edi], dword ptr [esi] */ while (ecx) { ST32(edi, LD32(esi)); esi += 4; edi += 4; ecx--; }
+  /* 7704e9 rep movsd dword ptr es:[edi], dword ptr [esi] */ memcpy((void*)RC_P(edi), (const void*)RC_P(esi), 32); esi += 32; edi += 32; ecx = 0u;
   /* 7704eb jmp 0x7704f7 */ goto L_7704f7;
 L_7704ed:
   /* 7704ed mov dword ptr [ebp + 0x90], 0x972820 */ ST32((uint32_t)(ebp + 0x90u), 0x972820u);
@@ -10583,7 +10583,7 @@ L_770570:
   /* 770588 push edx */ { uint32_t v = edx; esp -= 4; ST32(esp, v); }
   /* 770589 push eax */ { uint32_t v = eax; esp -= 4; ST32(esp, v); }
   /* 77058a push ebp */ { uint32_t v = ebp; esp -= 4; ST32(esp, v); }
-  /* 77058b call dword ptr [edi + 8] */ { unsigned fd0 = c->fdepth; { uint32_t t = LD32((uint32_t)(edi + 0x8u)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); rc_call(c, t, 0x77058eu); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); } RC_CHECKFPU(fd0 + 0, 0x77058bu); }
+  /* 77058b call dword ptr [edi + 8] */ { unsigned fd0 = c->fdepth; { uint32_t t = LD32((uint32_t)(edi + 0x8u)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); if (t == 0x411f30u) { c->esp -= 4u; ST32(c->esp, 0x77058eu); native_411f30(c); } else if (t == 0x411fc0u) { c->esp -= 4u; ST32(c->esp, 0x77058eu); native_411fc0(c); } else { rc_call(c, t, 0x77058eu); } SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); } RC_CHECKFPU(fd0 + 0, 0x77058bu); }
   /* 77058e mov eax, dword ptr [ebx + 8] */ eax = LD32((uint32_t)(ebx + 0x8u));
   /* 770591 inc esi */ { uint32_t a = esi, r; r = (a + 1) & 0xffffffffu; of = r == 0x80000000u; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esi = r; }
   /* 770592 cmp esi, eax */ { uint32_t a = esi, b = eax, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
@@ -10635,7 +10635,7 @@ L_7705f0:
   /* 7705fa add esi, ebp */ { uint32_t a = esi, b = ebp, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esi = r; }
   /* 7705fc mov edi, ebx */ edi = ebx;
   /* 7705fe mov ecx, 0x10 */ ecx = 0x10u;
-  /* 770603 rep movsd dword ptr es:[edi], dword ptr [esi] */ while (ecx) { ST32(edi, LD32(esi)); esi += 4; edi += 4; ecx--; }
+  /* 770603 rep movsd dword ptr es:[edi], dword ptr [esi] */ memcpy((void*)RC_P(edi), (const void*)RC_P(esi), 64); esi += 64; edi += 64; ecx = 0u;
   /* 770605 mov ecx, dword ptr [edx + 8] */ ecx = LD32((uint32_t)(edx + 0x8u));
   /* 770608 inc eax */ { uint32_t a = eax, r; r = (a + 1) & 0xffffffffu; of = r == 0x80000000u; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); eax = r; }
   /* 770609 add ebx, 0x40 */ { uint32_t a = ebx, b = 0x40u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ebx = r; }

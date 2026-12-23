@@ -60,6 +60,12 @@ extern void     crt_register_shims(void);
 extern uint32_t crt_data_import(const char* name);
 extern void     dinput_ds3_register_shims(void);
 
+/* Parallel EXEC pipeline hooks implemented in source/recomp/native.c */
+extern volatile int  g_pipe_wbusy;
+extern Ctx* volatile g_pipe_wc;
+extern void pipe_fence_d3d(Ctx* c, const char* name);
+extern int  pipe_defer_free(uint32_t guest_ptr);
+
 /* Weak hook for M2 D3D9 / M3 DSound / Bink shims to register if linked. */
 __attribute__((weak)) void d3d9_rsx_register_shims(void) {}
 __attribute__((weak)) void dsound_spu_register_shims(void) {}
@@ -410,6 +416,10 @@ void win32_arena_free(uint32_t guest_ptr) {
         return;
     }
 
+    if (__builtin_expect(g_pipe_wbusy && pipe_defer_free(guest_ptr), 0)) {
+        return;
+    }
+
     uint32_t off = (guest_ptr - GUEST_BASE) - BLOCK_HDR_SIZE;
     sysMutexLock(g_heap_mutex, 0);
     HeapBlock* blk = block_at(off);
@@ -619,6 +629,7 @@ typedef struct ShimSlot {
     usm_shim_fn fn;
     int         pops;
     uint32_t    calls;
+    uint8_t     d3d_fence_mode;
 } ShimSlot;
 
 static ShimSlot    g_shims[SHIM_MAX_SLOTS];
@@ -677,7 +688,7 @@ uint32_t win32_shim_register(const char* dll, const char* name, usm_shim_fn fn, 
     return SHIM_BASE + (idx << 2);
 }
 
-uint32_t win32_shim_new(const char* name, usm_shim_fn fn, int pops) {
+uint32_t win32_shim_new_d3d(const char* name, usm_shim_fn fn, int pops, uint8_t fence_mode) {
     if (!g_shim_ready) {
         shim_table_init();
     }
@@ -691,11 +702,16 @@ uint32_t win32_shim_new(const char* name, usm_shim_fn fn, int pops) {
     ShimSlot* s = &g_shims[idx];
     snprintf(s->dll, sizeof(s->dll), "COM");
     snprintf(s->name, sizeof(s->name), "%s", name ? name : "com_method");
-    s->fn    = fn ? fn : shim_unimplemented_stub;
-    s->pops  = (pops >= 0) ? pops : 0;
-    s->calls = 0u;
+    s->fn             = fn ? fn : shim_unimplemented_stub;
+    s->pops           = (pops >= 0) ? pops : 0;
+    s->calls          = 0u;
+    s->d3d_fence_mode = fence_mode;
     sysMutexUnlock(g_shim_mutex);
     return SHIM_BASE + (idx << 2);
+}
+
+uint32_t win32_shim_new(const char* name, usm_shim_fn fn, int pops) {
+    return win32_shim_new_d3d(name, fn, pops, 0u);
 }
 
 volatile const char* g_usm_last_shim = "none";
@@ -707,24 +723,53 @@ int usm_shim_dispatch(Ctx* c, uint32_t target) {
         return 0;
     }
     uint32_t idx = (target - SHIM_BASE) >> 2;
-    if (idx >= g_nshims) {
+    if (__builtin_expect(idx >= g_nshims, 0)) {
         return 0;
     }
     ShimSlot* s = &g_shims[idx];
     g_usm_last_shim = s->name;
     g_usm_shim_calls++;
     s->calls++;
-    telemetry_thread_set_call(0u, 0u, s->name);
-    if (s->fn == shim_unimplemented_stub) {
+    if (__builtin_expect(s->fn == shim_unimplemented_stub, 0)) {
         extern volatile uint32_t g_usm_last_caller;
         uint32_t caller = g_usm_last_caller;
         telemetry_record_stub_hit(s->dll, s->name, s->pops, caller);
+    }
+    if (__builtin_expect(s->d3d_fence_mode == 1u && g_pipe_wbusy && c != g_pipe_wc, 0)) {
+        pipe_fence_d3d(c, s->name);
     }
     s->fn(c);
     if (s->pops > 0) {
         c->esp += (uint32_t)s->pops;
     }
     return 1;
+}
+
+void win32_log_top_shims(void) {
+    uint32_t n = g_nshims;
+    if (n > SHIM_MAX_SLOTS) n = SHIM_MAX_SLOTS;
+    uint32_t best_idx[10];
+    uint32_t best_cnt[10];
+    for (int k = 0; k < 10; k++) { best_idx[k] = 0xFFFFFFFFu; best_cnt[k] = 0u; }
+    for (uint32_t i = 0u; i < n; i++) {
+        uint32_t cnt = g_shims[i].calls;
+        if (cnt == 0u || cnt <= best_cnt[9]) continue;
+        int pos = 9;
+        while (pos > 0 && cnt > best_cnt[pos - 1]) {
+            best_cnt[pos] = best_cnt[pos - 1];
+            best_idx[pos] = best_idx[pos - 1];
+            pos--;
+        }
+        best_cnt[pos] = cnt;
+        best_idx[pos] = i;
+    }
+    char buf[512];
+    int off = snprintf(buf, sizeof(buf), "[SHIM-TOP10]");
+    for (int k = 0; k < 10 && best_idx[k] != 0xFFFFFFFFu && off < (int)sizeof(buf) - 1; k++) {
+        off += snprintf(buf + off, sizeof(buf) - (size_t)off, " %s=%u",
+                        g_shims[best_idx[k]].name, best_cnt[k]);
+    }
+    rc_log("%s\n", buf);
 }
 
 uint32_t win32_guest_call(uint32_t fn, int nargs, const uint32_t* args) {

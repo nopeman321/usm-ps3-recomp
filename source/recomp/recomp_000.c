@@ -32465,34 +32465,6 @@ void f_40fca0(Ctx* restrict c) {
 }
 
 void __attribute__((hot)) f_40fcd0(Ctx* restrict c) {
-  uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
-  uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
-  (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
-  RC_RETSAVE;
-  RC_HIT(219);
-  /* 40fcd0 mov eax, dword ptr [esp + 0xc] */ eax = LD32((uint32_t)(esp + 0xcu));
-  /* 40fcd4 dec eax */ { uint32_t a = eax, r; r = (a - 1) & 0xffffffffu; of = a == 0x80000000u; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); eax = r; }
-  /* 40fcd5 js 0x40fcfd */ if (sf) { goto L_40fcfd; }
-  /* 40fcd7 push ebx */ { uint32_t v = ebx; esp -= 4; ST32(esp, v); }
-  /* 40fcd8 mov ebx, dword ptr [esp + 0x14] */ ebx = LD32((uint32_t)(esp + 0x14u));
-  /* 40fcdc push ebp */ { uint32_t v = ebp; esp -= 4; ST32(esp, v); }
-  /* 40fcdd mov ebp, dword ptr [esp + 0x10] */ ebp = LD32((uint32_t)(esp + 0x10u));
-  /* 40fce1 push esi */ { uint32_t v = esi; esp -= 4; ST32(esp, v); }
-  /* 40fce2 mov esi, dword ptr [esp + 0x10] */ esi = LD32((uint32_t)(esp + 0x10u));
-  /* 40fce6 push edi */ { uint32_t v = edi; esp -= 4; ST32(esp, v); }
-  /* 40fce7 lea edi, [eax + 1] */ edi = (uint32_t)(eax + 0x1u);
-  /* 40fcea lea ebx, [ebx] */ ebx = (uint32_t)(ebx);
-L_40fcf0:
-  /* 40fcf0 mov ecx, esi */ ecx = esi;
-  /* 40fcf2 call ebx */ { uint32_t t = ebx; SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); rc_call(c, t, 0x40fcf4u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); }
-  /* 40fcf4 add esi, ebp */ { uint32_t a = esi, b = ebp, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esi = r; }
-  /* 40fcf6 dec edi */ { uint32_t a = edi, r; r = (a - 1) & 0xffffffffu; of = a == 0x80000000u; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); edi = r; }
-  /* 40fcf7 jne 0x40fcf0 */ if (!zf) { BARRIER; goto L_40fcf0; }
-  /* 40fcf9 pop edi */ { uint32_t v = LD32(esp); esp += 4; edi = v; }
-  /* 40fcfa pop esi */ { uint32_t v = LD32(esp); esp += 4; esi = v; }
-  /* 40fcfb pop ebp */ { uint32_t v = LD32(esp); esp += 4; ebp = v; }
-  /* 40fcfc pop ebx */ { uint32_t v = LD32(esp); esp += 4; ebx = v; }
-L_40fcfd:
-  /* 40fcfd ret 0x10 */ c->target = LD32(esp); esp += 20; SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi); return;
+  native_ehvec_ctor(c);
 }
 

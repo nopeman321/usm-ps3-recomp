@@ -1,0 +1,186 @@
+"""Isolated RPCS3 populated gameplay performance benchmark for USM-PS3.
+
+Wait condition uses game window + heartbeat count (hb[>=8]) instead of a fixed
+boot-log byte threshold, so it works with USM_SHADER_DBG=0.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import re
+import shutil
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import rpcs3_worker as w
+
+
+def parse_heartbeats(log_path: Path) -> list[str]:
+    if not log_path.exists():
+        return []
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return [ln for ln in text.splitlines() if re.match(r"^\[\s*\d+\s*ms\]\[[0-9a-fA-F]+\]\s+hb\[\d+\]", ln)]
+
+
+def main() -> int:
+    tag = sys.argv[1] if len(sys.argv) > 1 else "M1"
+    wait_boot_s = int(sys.argv[2]) if len(sys.argv) > 2 else 2400
+
+    # Ensure no lingering clone is running
+    rec = w.read_json(w.LOOP_DIR / "active_pid.json", {})
+    if rec and w.process_alive(rec.get("pid", -1)):
+        print(f"Stopping existing clone PID {rec['pid']}...", flush=True)
+        w.stop_own(rec["pid"])
+        time.sleep(1.0)
+
+    # Remove stale logs so heartbeat detection only sees the current run
+    for stale in (
+        w.RUNTIME / "dev_hdd0" / "tmp" / "usm_boot.log",
+        w.RUNTIME / "dev_hdd0" / "tmp" / "usm_diag.txt",
+    ):
+        if stale.exists():
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+
+    # Remove residual telemetry.cfg if present
+    for cfg in (
+        w.RUNTIME / "dev_hdd0" / "game" / w.APP_ID / "USRDIR" / "telemetry.cfg",
+        w.RUNTIME / "dev_hdd0" / "tmp" / "telemetry.cfg",
+    ):
+        if cfg.exists():
+            cfg.unlink()
+            print(f"Removed residual {cfg}", flush=True)
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    run_dir = w.RUNS / f"{tag}-perf-{stamp}"
+    vdir = run_dir / f"variant_{tag}"
+    capdir = vdir / "captures"
+    capdir.mkdir(parents=True, exist_ok=True)
+
+    deployed = w.deploy_artifacts()
+    print("Deployed:", json.dumps(deployed), flush=True)
+    w.set_profile("fast", log_shaders=False)
+
+    info = w.launch("fast", run_dir, timeout_s=0)
+    w.write_json(w.LOOP_DIR / "active_pid.json", info)
+    pid = info["pid"]
+    print(f"Launched rsxlab PID={pid}", flush=True)
+
+    user32 = ctypes.windll.user32
+    diagpath = w.RUNTIME / "dev_hdd0" / "tmp" / "usm_diag.txt"
+
+    def foreground() -> int:
+        wins = w.find_game_windows(pid)
+        if not wins:
+            raise RuntimeError(f"PID {pid} has no game window")
+        hwnd = max(wins, key=lambda x: x["width"] * x["height"])["hwnd"]
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.25)
+        return hwnd
+
+    def press(key: str, hold_ms: int, note: str) -> None:
+        foreground()
+        r = w.press_key(pid, key, hold_ms)
+        print(f"KEY {key} ({note}) posted={r.get('posted_down')}", flush=True)
+
+    def capture(name: str, note: str = "") -> None:
+        foreground()
+        out = capdir / name
+        r = w.capture_window(pid, out)
+        r["note"] = note
+        out.with_suffix(".json").write_text(json.dumps(r, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"CAP {name} {r.get('bytes')} B {r.get('size')}", flush=True)
+
+    def wait_until(t: float) -> None:
+        while time.monotonic() < t:
+            time.sleep(0.05)
+
+    # 1. Wait for menu (poll usm_diag.txt to avoid Windows lock on usm_boot.log)
+    t0 = time.monotonic()
+    last_hb = -1
+    while time.monotonic() - t0 < wait_boot_s:
+        if not w.process_alive(pid):
+            raise RuntimeError("RPCS3 exited before menu")
+        hb_num = 0
+        if diagpath.exists():
+            try:
+                dtext = diagpath.read_text(encoding="utf-8", errors="replace")
+                m = re.search(r"hb\s*[:=]\s*(\d+)", dtext)
+                if m:
+                    hb_num = int(m.group(1))
+                elif "fps=" in dtext:
+                    hb_num = 8
+            except OSError:
+                hb_num = 0
+        if hb_num > last_hb:
+            last_hb = hb_num
+            print(f"[+{time.monotonic()-t0:6.1f}s] diag hb={hb_num}", flush=True)
+        if hb_num >= 8 and w.find_game_windows(pid):
+            break
+        time.sleep(1.5)
+    else:
+        raise RuntimeError(f"Timeout waiting for menu ({wait_boot_s}s)")
+
+    print(f"Menu ready after {time.monotonic()-t0:.1f}s", flush=True)
+    time.sleep(2.0)
+    capture(f"{tag}-00-menu.png", "main menu")
+
+    # 2. NEW GAME -> profile -> load level
+    press("DOWN", 180, "select NEW GAME")
+    time.sleep(0.7)
+    press("Z", 180, "confirm NEW GAME")
+    time.sleep(3.5)
+    capture(f"{tag}-01-profile.png", "profile screen")
+
+    press("Z", 200, "confirm SPIDEY OK")
+    t_confirm = time.monotonic()
+    wait_until(t_confirm + 40.0)
+    capture(f"{tag}-02-combat-dialog.png", "COMBAT dialog")
+
+    # 3. Dismiss COMBAT and SPIDER-SENSE dialogs and capture steady populated gameplay
+    press("Z", 200, "dismiss COMBAT dialog")
+    t_z = time.monotonic()
+    wait_until(t_z + 2.5)
+    press("Z", 200, "dismiss SPIDER-SENSE dialog")
+    wait_until(t_z + 6.5)
+    capture(f"{tag}-03-gameplay.png", "gameplay +6.5s")
+    wait_until(t_z + 14.0)
+    capture(f"{tag}-04-gameplay-later.png", "gameplay +14s")
+    wait_until(t_z + 22.0)
+    capture(f"{tag}-05-gameplay-steady.png", "gameplay +22s")
+    wait_until(t_z + 32.0)
+    capture(f"{tag}-06-gameplay-30s.png", "gameplay +32s")
+
+    stop_res = w.stop_own(pid)
+    print("STOP:", json.dumps(stop_res), flush=True)
+    time.sleep(0.8)
+
+    for rel, out in [
+        ("dev_hdd0/tmp/usm_boot.log", "usm_boot.log"),
+        ("dev_hdd0/tmp/usm_diag.txt", "usm_diag.txt"),
+        ("log/RPCS3.log", "RPCS3.log"),
+    ]:
+        src = w.RUNTIME / rel
+        if src.exists():
+            dst = vdir / out
+            shutil.copy2(src, dst)
+            print(f"Collected {out}: {dst.stat().st_size} B", flush=True)
+
+    hbs = parse_heartbeats(vdir / "usm_boot.log")
+    print(f"=== HEARTBEATS ({len(hbs)}) ===", flush=True)
+    for ln in hbs[-15:]:
+        print(ln, flush=True)
+
+    print(f"RUN_DIR={run_dir}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

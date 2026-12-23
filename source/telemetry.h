@@ -110,6 +110,18 @@ typedef struct UsmAudioStats {
     uint32_t init_errors;
 } UsmAudioStats;
 
+typedef struct UsmNativePerf {
+    float    tick_ms;
+    float    build_ms;
+    float    exec_ms;
+    float    part_ms;
+    float    anim_ms;
+    float    ring_ms;
+    uint32_t part_emitters;
+} UsmNativePerf;
+
+void native_perf_get_stats(UsmNativePerf* out);
+
 typedef struct UsmInputStats {
     int      pad_inited;
     int      connected;
@@ -139,6 +151,17 @@ typedef struct UsmRsxDiagStats {
     uint32_t fp_ring_wraps;
     uint32_t last_cmd_op;
     const char* rt_state;
+    float    logic_ms;
+    float    submit_ms;
+    float    vconv_ms;
+    float    skin_ms;
+    float    q_wait_ms;
+    float    rt_draw_ms;
+    float    present_ms;
+    float    flip_wait_ms;
+    uint32_t fp_s0_draws;
+    uint32_t fp_s1_draws;
+    uint32_t fp_full_draws;
 } UsmRsxDiagStats;
 
 typedef struct UsmTelemConfig {
@@ -151,6 +174,8 @@ typedef struct UsmTelemConfig {
     int      home_guard;     /* 1 = ignore SYSUTIL_EXIT_GAME (Home/Quit con choque accidental) */
     int      rsx_diag_alpha_test_off; /* DIAGNOSTICO (E4), default 0: fuerza alpha test OFF en draws Mode 0 */
     int      rsx_diag_blend_off;      /* DIAGNOSTICO (E4), default 0: fuerza blend OFF (neutro ONE/ZERO) en draws Mode 0 */
+    int      vsync_override;          /* -1 = runtime default, 0 = HSYNC/off, 1 = VSYNC/on */
+    int      fps_cap_override;        /* -1 = runtime default, 0 = uncapped, 30/60/120 */
 } UsmTelemConfig;
 
 /* Lifecycle & config */
@@ -164,6 +189,8 @@ void telemetry_toggle_hud(void);
 int  telemetry_is_home_guard_enabled(void);
 int  telemetry_rsx_diag_alpha_test_off(void);
 int  telemetry_rsx_diag_blend_off(void);
+int  telemetry_get_vsync_override(void);
+int  telemetry_get_fps_cap_override(void);
 
 /* Logging (thread-safe, unbuffered LV2 write + ring buffer + optional UDP) */
 uint64_t telemetry_elapsed_ms(void);
