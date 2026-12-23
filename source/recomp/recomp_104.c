@@ -8858,8 +8858,8 @@ L_75b445:
 L_75b45d:
   /* 75b45d mov ecx, dword ptr [ebp - 0x1f8] */ ecx = LD32((uint32_t)(ebp + 0xfffffe08u));
   /* 75b463 mov dword ptr [ebp - 0x1fc], ecx */ ST32((uint32_t)(ebp + 0xfffffe04u), ecx);
-  /* 75b469 cmp dword ptr [ebp - 0x1fc], 7 */ { uint32_t A = (uint32_t)(ebp + 0xfffffe04u); uint32_t a = LD32(A), b = 0x7u, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
-  /* 75b470 ja 0x75b4ed */ if (!(cf|zf)) { goto L_75b4ed; }
+  /* 75b469 cmp dword ptr [ebp - 0x1fc], 7 */ { uint32_t _fl = LD32((uint32_t)(ebp + 0xfffffe04u)); if (_fl <= 7u) { extern void native_emit_particles(Ctx* restrict c, uint32_t em, uint32_t inst, uint32_t flags); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->ebx = ebx, c->esi = esi, c->edi = edi, c->ebp = ebp); native_emit_particles(c, LD32((uint32_t)(ebp + 0xfffffffcu)), LD32((uint32_t)(ebx + 0x8u)), _fl); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esi = c->esi, edi = c->edi, ebp = c->ebp); goto L_75b4ed; } }
+  goto L_75b4ed;
   /* 75b472 mov edx, dword ptr [ebp - 0x1fc] */ edx = LD32((uint32_t)(ebp + 0xfffffe04u));
   /* 75b478 jmp dword ptr [edx*4 + 0x75b504] */ { uint32_t t = LD32((uint32_t)(edx*4 + 0x75b504u)); switch (t) { case 0x75b47fu: goto L_75b47f; case 0x75b48du: goto L_75b48d; case 0x75b49bu: goto L_75b49b; case 0x75b4a9u: goto L_75b4a9; case 0x75b4b7u: goto L_75b4b7; case 0x75b4c5u: goto L_75b4c5; case 0x75b4d3u: goto L_75b4d3; case 0x75b4e1u: goto L_75b4e1; default: break; } SYNC_OUT; rc_jmp(c, t, 0x75b478u); return; }
 L_75b47f:

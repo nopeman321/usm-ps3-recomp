@@ -81,9 +81,23 @@ def main() -> int:
         if not wins:
             raise RuntimeError(f"PID {pid} has no game window")
         hwnd = max(wins, key=lambda x: x["width"] * x["height"])["hwnd"]
+        user32.ShowWindow(hwnd, 5)
+        user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
-        time.sleep(0.25)
+        user32.PostMessageW(hwnd, 0x0006, 1, 0)  # WM_ACTIVATE WA_ACTIVE
+        user32.PostMessageW(hwnd, 0x0007, 0, 0)  # WM_SETFOCUS
+        time.sleep(0.30)
         return hwnd
+
+    def read_diag_draws() -> int:
+        if not diagpath.exists():
+            return -1
+        try:
+            dtext = diagpath.read_text(encoding="utf-8", errors="replace")
+            md = re.search(r"draws=(\d+)", dtext)
+            return int(md.group(1)) if md else -1
+        except OSError:
+            return -1
 
     def press(key: str, hold_ms: int, note: str) -> None:
         foreground()
@@ -138,11 +152,16 @@ def main() -> int:
     time.sleep(2.0)
     capture(f"{tag}-00-menu.png", "main menu")
 
-    # 2. NEW GAME -> profile -> load level
-    press("DOWN", 180, "select NEW GAME")
-    time.sleep(0.7)
-    press("Z", 180, "confirm NEW GAME")
-    time.sleep(3.5)
+    # 2. NEW GAME -> profile -> load level (retry if menu still at drw=88)
+    for attempt in range(3):
+        press("DOWN", 220, f"select NEW GAME (try {attempt+1})")
+        time.sleep(0.8)
+        press("Z", 220, f"confirm NEW GAME (try {attempt+1})")
+        time.sleep(3.5)
+        drw_now = read_diag_draws()
+        print(f"After NEW GAME try {attempt+1}: draws={drw_now}", flush=True)
+        if drw_now != 88 and drw_now != -1:
+            break
     capture(f"{tag}-01-profile.png", "profile screen")
 
     press("Z", 200, "confirm SPIDEY OK")
@@ -187,9 +206,9 @@ def main() -> int:
         print(ln, flush=True)
     log_p = vdir / "usm_boot.log"
     if log_p.exists():
-        m8s = [ln for ln in log_p.read_text(encoding="utf-8", errors="replace").splitlines() if "m8[" in ln]
-        print(f"=== M8 BREAKDOWN ({len(m8s)}) ===", flush=True)
-        for ln in m8s[-12:]:
+        m8s = [ln for ln in log_p.read_text(encoding="utf-8", errors="replace").splitlines() if "m8[" in ln or "m10b[" in ln or "m10e[" in ln]
+        print(f"=== M8/M10 BREAKDOWN ({len(m8s)}) ===", flush=True)
+        for ln in m8s[-18:]:
             print(ln, flush=True)
 
     print(f"RUN_DIR={run_dir}", flush=True)

@@ -925,6 +925,17 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
         (double)np.b_af0_ms, np.c_af0, (double)np.b_b50_1_ms, (double)np.b_2b2_ms,
         (double)np.b_b50_2_ms, np.c_b50, (double)np.b_ex0_ms, np.c_ex0,
         (double)np.b_73e7_ms, (double)np.ex_77d0_ms);
+    {
+        extern void m10_prof_fmt(uint32_t grp, char* out, size_t cap) __attribute__((weak));
+        extern volatile uint32_t g_m10_sk_dup_last, g_m10_sk_vtx_last, g_m10_sk_dvtx_last;
+        char mb[180], me[180];
+        mb[0] = '\0'; me[0] = '\0';
+        if (m10_prof_fmt) { m10_prof_fmt(0u, mb, sizeof(mb)); m10_prof_fmt(1u, me, sizeof(me)); }
+        telemetry_log("m10b[%u] %s\n", hb_idx, mb);
+        telemetry_log("m10e[%u] skdup=%u/%u(dv=%u/%u) %s\n", hb_idx,
+                      g_m10_sk_dup_last, rsxd.rt_skin_draws,
+                      g_m10_sk_dvtx_last, g_m10_sk_vtx_last, me);
+    }
 
     telemetry_dump_snapshot(USM_DIAG_PATH, "HEARTBEAT");
     if (hb_idx == 20u) {

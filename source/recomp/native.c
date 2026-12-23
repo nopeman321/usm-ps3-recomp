@@ -10,6 +10,7 @@
  */
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <ppu-lv2.h>
@@ -693,6 +694,49 @@ uint32_t g_m8_cnt[3] = { 0u };
 static uint32_t g_np_m8_x100[10] = { 0u };
 static uint32_t g_np_m8_cnt[3]   = { 0u };
 
+/* M10 flamegraph buckets: b=f_743380 (kind 0), d=f_743440 (kind 1), o=f_77e190 (kind 2), t=f_77e220 (kind 3) */
+#define M10_SLOTS 32u
+typedef struct M10Slot { uint32_t fn; uint32_t cnt; uint64_t tb; } M10Slot;
+static M10Slot g_m10_live[2][M10_SLOTS]; /* [0]=bd (743380/743440), [1]=ex (77e190/77e220) */
+static M10Slot g_m10_snap[2][M10_SLOTS];
+
+void m10_prof_add(uint32_t grp, uint32_t fn, uint64_t dt) {
+    if (grp > 1u || !fn) return;
+    M10Slot* tbl = g_m10_live[grp];
+    uint32_t h = ((fn * 2654435761u) >> 27) & (M10_SLOTS - 1u);
+    for (uint32_t i = 0u; i < M10_SLOTS; i++) {
+        uint32_t idx = (h + i) & (M10_SLOTS - 1u);
+        if (tbl[idx].fn == fn || tbl[idx].fn == 0u) {
+            tbl[idx].fn = fn;
+            tbl[idx].cnt++;
+            tbl[idx].tb += dt;
+            return;
+        }
+    }
+}
+
+void m10_prof_fmt(uint32_t grp, char* out, size_t cap) {
+    if (!out || cap == 0u || grp > 1u) return;
+    M10Slot arr[M10_SLOTS];
+    memcpy(arr, g_m10_snap[grp], sizeof(arr));
+    /* top 6 by tb */
+    size_t pos = 0u;
+    out[0] = '\0';
+    for (int k = 0; k < 6; k++) {
+        int best = -1;
+        uint64_t btb = 0ull;
+        for (uint32_t i = 0u; i < M10_SLOTS; i++) {
+            if (arr[i].fn && arr[i].tb > btb) { btb = arr[i].tb; best = (int)i; }
+        }
+        if (best < 0) break;
+        uint32_t x100 = (uint32_t)((arr[best].tb * 100ull) / 79800ull);
+        int n = snprintf(out + pos, cap - pos, "%s%06x:%.2f/%u",
+                         k ? " " : "", arr[best].fn, (double)x100 * 0.01, arr[best].cnt);
+        if (n > 0 && pos + (size_t)n < cap) pos += (size_t)n;
+        arr[best].fn = 0u;
+    }
+}
+
 void native_perf_on_present(void) {
     uint64_t bd = (s_tb_wf > s_tb_wf_ex) ? (s_tb_wf - s_tb_wf_ex) : 0ull;
     uint64_t w_ex = __atomic_exchange_n(&g_pipe_w_tb_acc, 0ull, __ATOMIC_RELAXED);
@@ -712,6 +756,8 @@ void native_perf_on_present(void) {
         __atomic_store_n(&g_np_m8_cnt[i], g_m8_cnt[i], __ATOMIC_RELAXED);
         g_m8_cnt[i] = 0u;
     }
+    memcpy(g_m10_snap, g_m10_live, sizeof(g_m10_live));
+    memset(g_m10_live, 0, sizeof(g_m10_live));
     s_tb_tk = s_tb_wf = s_tb_wf_ex = s_tb_ex = s_tb_pt = s_tb_an = s_tb_rc = 0ull;
     s_cnt_pt = 0u;
 }
@@ -1616,4 +1662,338 @@ void f_81e320(Ctx* restrict c) {
         ST32(idx_addr,  (uint32_t)idx);
     }
     ret_pop(c, 0u);
+}
+
+/* =========================================================================
+ * M12: Native BE-Safe Particle Emitter (replaces 8 clones f_75c1e0..f_7627c0)
+ * flags bit 0 (0x1) = rotation (sincos)
+ * flags bit 1 (0x2) = random sprite frame index
+ * flags bit 2 (0x4) = position jitter + velocity + clamp
+ * ========================================================================= */
+extern void f_75bb40(Ctx* restrict c);
+extern void f_75bc10(Ctx* restrict c);
+
+static inline float pt_sin_lane(float a, uint32_t lane,
+                                float half, float quarter, float k1, float k9) {
+    uint32_t off = lane * 4u;
+    float m  = (-fabsf(a)) * LDF32(0x882518u + off);
+    float f  = ceilf(m) - m;
+    float y  = fabsf(f - half) - quarter;
+    float y2 = y * y;
+    float y3 = y2 * y;
+    float y4 = y2 * y2;
+    float y5 = y4 * y;
+    float y7 = y3 * y4;
+    float y9 = y5 * y4;
+    float q  = y9 * k9;
+    q += y7 * LDF32(0x882578u + off);
+    q += y5 * LDF32(0x882568u + off);
+    q += y3 * LDF32(0x882558u + off);
+    return y * k1 + q;
+}
+
+static inline void pt_lerp4(float out[4], uint32_t tb, float t,
+                            float lo, float hi, float scale) {
+    float x = (hi < t) ? hi : (lo > t ? lo : t);
+    x *= scale;
+    int32_t i = (int32_t)tl_f32(x);
+    float f = x - (float)i;
+    uint32_t a = tb + (uint32_t)i * 16u;
+    for (int k = 0; k < 4; k++) {
+        float v0 = LDF32(a + 4u * (uint32_t)k);
+        float v1 = LDF32(a + 16u + 4u * (uint32_t)k);
+        out[k] = (v1 - v0) * f + v0;
+    }
+}
+
+static inline void pt_rand_vec4(float out[4], uint32_t p, float t_arg,
+                                uint32_t* io_rng, float rk) {
+    if (__builtin_expect((LD32(0x971638u) & 3u) != 3u, 0)) {
+        uint32_t fl = LD32(0x971638u);
+        if (!(fl & 1u)) {
+            fl |= 1u;
+            ST32(0x971638u, fl);
+            ST32(0x971628u, 0x3f800000u); ST32(0x97162cu, 0x3f800000u);
+            ST32(0x971630u, 0x3f800000u); ST32(0x971634u, 0x3f800000u);
+        }
+        if (!(fl & 2u)) {
+            fl |= 2u;
+            ST32(0x971638u, fl);
+            ST32(0x971618u, 0x40000000u); ST32(0x97161cu, 0x40000000u);
+            ST32(0x971620u, 0x40000000u); ST32(0x971624u, 0x40000000u);
+        }
+    }
+    uint32_t r = *io_rng;
+    uint32_t v[3];
+    for (int i = 0; i < 3; i++) {
+        r = r * 0x41c64e6du + 0x3039u;
+        v[i] = r >> 16;
+    }
+    *io_rng = r;
+    float x = (float)(int32_t)v[0] * rk;
+    float y = (float)(int32_t)v[1] * rk;
+    float z = (float)(int32_t)v[2] * rk;
+    out[0] = (LDF32(0x971618u) * x - LDF32(0x971628u)) * LDF32(p);
+    out[1] = (LDF32(0x97161cu) * y - LDF32(0x97162cu)) * LDF32(p + 4u);
+    out[2] = (LDF32(0x971620u) * z - LDF32(0x971630u)) * LDF32(p + 8u);
+    out[3] = (t_arg * LDF32(0x971624u) - LDF32(0x971634u)) * LDF32(p + 12u);
+}
+
+static inline uint32_t pt_alloc_quad_slow(Ctx* restrict c, const float col[4],
+                                          int use_comp, uint32_t rng) {
+    ST32(0x93ad40u, rng);
+    uint32_t s_esp = c->esp, s_ebx = c->ebx, s_esi = c->esi, s_edi = c->edi, s_ebp = c->ebp;
+    uint32_t col_addr = (s_esp - 16u) & ~15u;
+    stv4(col_addr, col);
+    uint32_t call_esp = col_addr - 8u;
+    ST32(call_esp + 4u, col_addr);
+    ST32(call_esp, 0x75c54au);
+    c->esp = call_esp;
+    c->ecx = 0x97163cu;
+    if (use_comp) f_75bc10(c);
+    else          f_75bb40(c);
+    uint32_t ret = c->eax;
+    c->esp = s_esp; c->ebx = s_ebx; c->esi = s_esi; c->edi = s_edi; c->ebp = s_ebp;
+    return ret;
+}
+
+static inline void pt_pack_comp_vert(uint32_t dst, const float v[3],
+                                     uint32_t u, uint32_t fr) {
+    ST16(dst + 0u, (uint16_t)tl_f32(v[0]));
+    ST16(dst + 2u, (uint16_t)tl_f32(v[1]));
+    ST16(dst + 4u, (uint16_t)tl_f32(v[2]));
+    ST16(dst + 6u, (uint16_t)((fr << 4) | (u & 15u)));
+}
+
+static inline void pt_pack_full_vert(uint32_t dst, const float v[3],
+                                     float u, float vv) {
+    STF32(dst + 0u,  v[0]);
+    STF32(dst + 4u,  v[1]);
+    STF32(dst + 8u,  v[2]);
+    STF32(dst + 16u, u);
+    STF32(dst + 20u, vv);
+}
+
+void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
+                                                uint32_t inst, uint32_t flags) {
+    const uint32_t count = LD32(inst + 0x74u);
+    if (!count) return;
+
+    const int do_rot    = (flags & 1u) != 0u;
+    const int do_frame  = (flags & 2u) != 0u;
+    const int do_jitter = (flags & 4u) != 0u;
+    const int use_comp  = (LD8(0x972ab0u) != 0u);
+
+    const float inv_em_scale = LDF32(0x86f840u) / LDF32(em + 0x28u);
+    const uint32_t base  = LD32(inst + 0x70u);
+    const uint32_t hdr   = LD32(inst + 0x78u);
+    uint32_t p_pos       = base + LD8(hdr + 0x08u);
+    uint32_t p_seed      = base + LD8(hdr + 0x1cu);
+    uint32_t p_age       = base + LD8(hdr + 0x11u);
+    uint32_t p_invl      = base + LD8(hdr + 0x12u);
+    uint32_t p_spin      = (LD32(hdr) & (1u << 6)) ? (base + LD8(hdr + 0x0eu)) : 0u;
+    const uint32_t stride = LD32(hdr + 0x04u);
+
+    const uint32_t em2   = LD32(inst + 0x90u);
+    const float tn_mul   = LDF32(em2 + 0x52cu);
+    const float tn_add   = LDF32(em2 + 0x528u);
+    const int32_t n_sub_base = (int32_t)tl_f32(LDF32(em2 + 0x520u));
+    if (n_sub_base <= 0) return;
+
+    const float k255     = LDF32(0x871978u);
+    const float inv255   = 1.0f / k255;
+    const float lp_lo    = LDF32(0x871780u);
+    const float lp_hi    = LDF32(0x87eb44u);
+    const float lp_scale = LDF32(0x8a5a68u);
+    const float rk       = LDF32(0x8b5544u);
+    const float k_rad    = LDF32(0x870f14u);
+    const float k_half   = LDF32(0x870d44u);
+    const float k_qtr    = LDF32(0x87e6f0u);
+    const float k_s1     = LDF32(0x883528u);
+    const float k_s9     = LDF32(0x88352cu);
+    const float k_hpi    = LDF32(0x883534u);
+
+    const uint32_t argb  = LD32(inst + 0x88u);
+    const float v_col[4] = {
+        (float)(argb & 0xffu) * inv255,
+        (float)((argb >> 8) & 0xffu) * inv255,
+        (float)((argb >> 16) & 0xffu) * inv255,
+        (float)((argb >> 24) & 0xffu) * inv255
+    };
+    const float v_bpos[4] = {
+        LDF32(inst + 0x7cu), LDF32(inst + 0x80u), LDF32(inst + 0x84u), 1.0f
+    };
+    const float v_orig[4] = {
+        LDF32(inst + 0x40u), LDF32(inst + 0x44u), LDF32(inst + 0x48u), 1.0f
+    };
+    const float rb0[4] = {
+        LDF32(inst + 0x50u), LDF32(inst + 0x54u), LDF32(inst + 0x58u), LDF32(inst + 0x5cu)
+    };
+    const float ub0[4] = {
+        LDF32(inst + 0x60u), LDF32(inst + 0x64u), LDF32(inst + 0x68u), LDF32(inst + 0x6cu)
+    };
+
+    float sz_bias[4], p_min[4], p_max[4], j_d[4], j_acc[4];
+    ldv4(sz_bias, em + 0x390u);
+    if (do_jitter) {
+        ldv4(p_min, em + 0x510u);
+        ldv4(p_max, em + 0x500u);
+        ldv4(j_d,   em + 0x4d0u);
+        ldv4(j_acc, em + 0x4f0u);
+    }
+    const float spin_mul = do_rot ? (-LDF32(em + 0x53cu)) : 0.0f;
+    const uint32_t nfr   = do_frame ? LD32(em + 0x1cu) : 1u;
+
+    uint32_t rng = LD32(0x93ad40u);
+    for (uint32_t idx = 0u; idx < count; idx++) {
+        float rel[4] = {
+            LDF32(p_pos)      - v_orig[0],
+            LDF32(p_pos + 4u) - v_orig[1],
+            LDF32(p_pos + 8u) - v_orig[2],
+            1.0f              - v_orig[3]
+        };
+        uint32_t s = LD32(p_seed);
+        s ^= (s >> 11);
+        s ^= (s & 0xff3a58adu) << 7;
+        s ^= (s & 0xffffdf8cu) << 15;
+        rng = s;
+
+        float age  = LDF32(p_age);
+        float invl = LDF32(p_invl);
+        float t_norm = age * invl * tn_mul + tn_add;
+        float spin_v = p_spin ? LDF32(p_spin) : 0.0f;
+
+        float c_lerp[4], s_lerp[4];
+        pt_lerp4(c_lerp, em + 0x0e0u, age, lp_lo, lp_hi, lp_scale);
+        pt_lerp4(s_lerp, em + 0x290u, age, lp_lo, lp_hi, lp_scale);
+
+        for (int32_t sub = n_sub_base; sub > 0; sub--) {
+            rng = rng * 0x41c64e6du + 0x3039u;
+            uint32_t rc0 = (rng >> 29) << 4;
+            float col[4];
+            for (int k = 0; k < 4; k++) {
+                col[k] = v_col[k] * LDF32(em + 0x60u + rc0 + (uint32_t)k * 4u) * c_lerp[k];
+            }
+
+            uint32_t head = LD32(0x97163cu + 0x10u);
+            uint32_t tail = LD32(0x97163cu + 0x14u);
+            uint32_t qptr;
+            if (__builtin_expect(tail < 0x2580u && tail != head, 1)) {
+                uint32_t qi = tail - head;
+                uint32_t base_vb = LD32(0x97163cu + 0x18u);
+                qptr = base_vb + (use_comp ? (qi * 48u) : (qi * 96u));
+                ST32(0x97163cu + 0x14u, tail + 1u);
+                uint32_t cb0 = (uint32_t)(uint8_t)tl_f32(col[2] * k255);
+                uint32_t cb1 = (uint32_t)(uint8_t)tl_f32(col[1] * k255);
+                uint32_t cb2 = (uint32_t)(uint8_t)tl_f32(col[0] * k255);
+                uint32_t cb3 = (uint32_t)(uint8_t)tl_f32(col[3] * k255);
+                uint32_t packed_c = cb0 | (cb1 << 8) | (cb2 << 16) | (cb3 << 24);
+                if (use_comp) {
+                    ST32(qptr + 0x08u, packed_c);
+                    ST32(qptr + 0x14u, packed_c);
+                    ST32(qptr + 0x20u, packed_c);
+                    ST32(qptr + 0x2cu, packed_c);
+                } else {
+                    ST32(qptr + 0x0cu, packed_c);
+                    ST32(qptr + 0x24u, packed_c);
+                    ST32(qptr + 0x3cu, packed_c);
+                    ST32(qptr + 0x54u, packed_c);
+                }
+            } else {
+                qptr = pt_alloc_quad_slow(c, col, use_comp, rng);
+                if (!qptr) {
+                    ST32(0x93ad40u, rng);
+                    return;
+                }
+            }
+
+            rng = rng * 0x41c64e6du + 0x3039u;
+            uint32_t rs0 = (rng >> 29) << 4;
+            float sz[4];
+            for (int k = 0; k < 4; k++) {
+                sz[k] = LDF32(em + 0x210u + rs0 + (uint32_t)k * 4u) * s_lerp[k] + sz_bias[k];
+            }
+
+            float p[4] = { rel[0], rel[1], rel[2], rel[3] };
+            if (do_jitter) {
+                float jr0[4], jr1[4];
+                pt_rand_vec4(jr0, em + 0x4c0u, 0.0f, &rng, rk);
+                pt_rand_vec4(jr1, em + 0x4e0u, t_norm, &rng, rk);
+                float t2 = t_norm * t_norm;
+                for (int k = 0; k < 4; k++) {
+                    float v = p[k] + jr0[k] + (j_d[k] + jr1[k]) * t_norm + j_acc[k] * t2;
+                    if (v < p_min[k]) v = p_min[k];
+                    if (v > p_max[k]) v = p_max[k];
+                    p[k] = v;
+                }
+            }
+            p[0] += v_bpos[0] * inv_em_scale;
+            p[1] += v_bpos[1] * inv_em_scale;
+            p[2] += v_bpos[2] * inv_em_scale;
+
+            float rt[4], up[4];
+            if (do_rot) {
+                rng = rng * 0x41c64e6du + 0x3039u;
+                rng = rng * 0x41c64e6du + 0x3039u;
+                uint32_t ri = (rng >> 29) << 4;
+                float ang = (t_norm * LDF32(em + 0x3c4u + ri) + LDF32(em + 0x3c0u + ri)) * k_rad;
+                if (p_spin) ang += spin_mul * spin_v;
+                float sc0 = pt_sin_lane(ang + k_hpi, 0u, k_half, k_qtr, k_s1, k_s9);
+                float sc1 = pt_sin_lane(ang,         1u, k_half, k_qtr, k_s1, k_s9);
+                for (int k = 0; k < 4; k++) {
+                    rt[k] = rb0[k] * sc1 - ub0[k] * sc0;
+                    up[k] = ub0[k] * sc1 + rb0[k] * sc0;
+                }
+            } else {
+                rt[0] = rb0[0]; rt[1] = rb0[1]; rt[2] = rb0[2]; rt[3] = rb0[3];
+                up[0] = ub0[0]; up[1] = ub0[1]; up[2] = ub0[2]; up[3] = ub0[3];
+            }
+
+            float sr = (sz[0] * v_bpos[0]) * inv_em_scale;
+            float su = (sz[1] * v_bpos[1]) * inv_em_scale;
+            rt[0] *= sr; rt[1] *= sr; rt[2] *= sr;
+            up[0] *= su; up[1] *= su; up[2] *= su;
+
+            uint32_t fr = 0u;
+            if (do_frame && nfr) {
+                rng = rng * 0x41c64e6du + 0x3039u;
+                rng = rng * 0x41c64e6du + 0x3039u;
+                uint32_t rf = (rng >> 29) << 4;
+                int32_t fi = (int32_t)tl_f32(t_norm * LDF32(em + 0x444u + rf) + LDF32(em + 0x440u + rf));
+                fr = ((nfr << 16) + (uint32_t)fi) % nfr;
+            }
+
+            float v0[3] = {
+                p[0] - (rt[0] * sz[2] + up[0] * sz[3]),
+                p[1] - (rt[1] * sz[2] + up[1] * sz[3]),
+                p[2] - (rt[2] * sz[2] + up[2] * sz[3])
+            };
+            float v1[3] = { v0[0] + rt[0], v0[1] + rt[1], v0[2] + rt[2] };
+            float v2[3] = { v1[0] + up[0], v1[1] + up[1], v1[2] + up[2] };
+            float v3[3] = { v0[0] + up[0], v0[1] + up[1], v0[2] + up[2] };
+
+            if (use_comp) {
+                pt_pack_comp_vert(qptr + 0x00u, v0, 0u, fr);
+                pt_pack_comp_vert(qptr + 0x0cu, v1, 0u, fr + 1u);
+                pt_pack_comp_vert(qptr + 0x18u, v2, 1u, fr + 1u);
+                pt_pack_comp_vert(qptr + 0x24u, v3, 1u, fr);
+            } else {
+                uint32_t uv0 = 0x9716b8u + ((fr & 0xffffu) << 4);
+                uint32_t uv1 = 0x9716b8u + (((fr + 1u) & 0xffffu) << 4);
+                uint32_t uv2 = 0x9716b8u + (((fr + 0x11u) & 0xffffu) << 4);
+                uint32_t uv3 = 0x9716b8u + (((fr + 0x10u) & 0xffffu) << 4);
+                pt_pack_full_vert(qptr + 0x00u, v0, LDF32(uv0), LDF32(uv0 + 4u));
+                pt_pack_full_vert(qptr + 0x18u, v1, LDF32(uv1), LDF32(uv1 + 4u));
+                pt_pack_full_vert(qptr + 0x30u, v2, LDF32(uv2), LDF32(uv2 + 4u));
+                pt_pack_full_vert(qptr + 0x48u, v3, LDF32(uv3), LDF32(uv3 + 4u));
+            }
+        }
+
+        p_pos  += stride;
+        p_seed += stride;
+        p_age  += stride;
+        p_invl += stride;
+        if (p_spin) p_spin += stride;
+    }
+    ST32(0x93ad40u, rng);
 }
