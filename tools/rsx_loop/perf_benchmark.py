@@ -109,20 +109,26 @@ def main() -> int:
         if not w.process_alive(pid):
             raise RuntimeError("RPCS3 exited before menu")
         hb_num = 0
+        menu_ready = False
         if diagpath.exists():
             try:
                 dtext = diagpath.read_text(encoding="utf-8", errors="replace")
                 m = re.search(r"hb\s*[:=]\s*(\d+)", dtext)
                 if m:
                     hb_num = int(m.group(1))
-                elif "fps=" in dtext:
-                    hb_num = 8
+                mf = re.search(r"frames=(\d+)", dtext)
+                md = re.search(r"draws=(\d+)", dtext)
+                frames = int(mf.group(1)) if mf else 0
+                draws  = int(md.group(1)) if md else 0
+                if frames >= 300 and (draws in (55, 88) or frames >= 700):
+                    menu_ready = True
+                    hb_num = max(hb_num, 11)
             except OSError:
                 hb_num = 0
         if hb_num > last_hb:
             last_hb = hb_num
             print(f"[+{time.monotonic()-t0:6.1f}s] diag hb={hb_num}", flush=True)
-        if hb_num >= 8 and w.find_game_windows(pid):
+        if menu_ready and w.find_game_windows(pid):
             break
         time.sleep(1.5)
     else:

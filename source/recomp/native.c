@@ -54,7 +54,7 @@ typedef struct Fork {
 volatile int  g_pipe_wbusy = 0;
 Ctx* volatile g_pipe_wc    = NULL;
 static Ctx*   g_pipe_mc    = NULL;
-static int    g_pipe_enabled = 1;
+static int    g_pipe_enabled = 0; /* M7: 2 PPU threads (stable + better Cell L1/L2 & XDR) */
 static int    g_pipe_started = 0;
 
 static sys_ppu_thread_t g_pipe_thread;

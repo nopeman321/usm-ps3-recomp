@@ -157,6 +157,9 @@ typedef struct UsmRsxDiagStats {
     float    skin_ms;
     float    q_wait_ms;
     float    rt_draw_ms;
+    float    rt_skin_ms;
+    float    rt_vconv_ms;
+    uint32_t rt_skin_draws;
     float    present_ms;
     float    flip_wait_ms;
     uint32_t fp_s0_draws;

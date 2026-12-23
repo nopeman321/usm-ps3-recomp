@@ -890,7 +890,7 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
         "xdr=%.1f(av=%.1f) heap=%.1f/%.1f(pk=%.1f oom=%u) h=%u(pk=%u) | "
         "fs=ok:%u/fail:%u/mod:%u/rd:%.1fMB | aud=v:%u/%u dry:%u | pad=%d(p%d) | "
         "ic=%u sh=%u stubs=%u fn=0x%08x<-0x%08x(%s) | "
-        "perf=lg:%.1fms(sub:%.1f vc:%.1f sk:%.1f qw:%.1f) rt:%.1fms(fw:%.1f) fp=%u/%u/%u | "
+        "perf=lg:%.1fms(sub:%.1f vc:%.1f sk:%.1f qw:%.1f) rt:%.1fms(rsk:%.1f/%u rvc:%.1f fw:%.1f) fp=%u/%u/%u | "
         "np=tk:%.1f bd:%.1f ex:%.1f pt:%.1f(%u) an:%.1f rc:%.1f\n",
         hb_idx, telemetry_phase_name(telemetry_get_phase()),
         rsx.frame_count, (double)rsx.fps, (double)rsx.frame_ms, (double)rsx.ppu_render_ms,
@@ -913,6 +913,7 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
         last_guest_fn, last_caller, last_shim ? last_shim : "none",
         (double)rsxd.logic_ms, (double)rsxd.submit_ms, (double)rsxd.vconv_ms,
         (double)rsxd.skin_ms, (double)rsxd.q_wait_ms, (double)rsxd.rt_draw_ms,
+        (double)rsxd.rt_skin_ms, rsxd.rt_skin_draws, (double)rsxd.rt_vconv_ms,
         (double)rsxd.flip_wait_ms,
         rsxd.fp_s0_draws, rsxd.fp_s1_draws, rsxd.fp_full_draws,
         (double)np.tick_ms, (double)np.build_ms, (double)np.exec_ms,

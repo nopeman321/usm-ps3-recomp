@@ -494,11 +494,11 @@ static void qsort_fast_i32_desc_80(uint8_t* base, uint32_t num, uint32_t sz) {
         prev = cur;
     }
     if (sorted) return;
-    if (num > 2048u) {
+    if (num > 8192u) {
         qsort_fallback_i32_desc_80(base, 0, (int32_t)num - 1, sz);
         return;
     }
-    QSortI32Entry ent[2048];
+    static QSortI32Entry ent[8192];
     for (uint32_t i = 0u; i < num; i++) {
         ent[i].key = qsort_load_le_i32(base + i * sz + 0x80u);
         ent[i].idx = i;
@@ -580,11 +580,11 @@ static void qsort_fast_f32_asc_08(uint8_t* base, uint32_t num, uint32_t sz) {
         prev = cur;
     }
     if (sorted) return;
-    if (num > 2048u) {
+    if (num > 8192u) {
         qsort_fallback_f32_asc_08(base, 0, (int32_t)num - 1, sz);
         return;
     }
-    QSortF32Entry ent[2048];
+    static QSortF32Entry ent[8192];
     for (uint32_t i = 0u; i < num; i++) {
         ent[i].key = qsort_load_le_f32(base + i * sz + 0x08u);
         ent[i].idx = i;

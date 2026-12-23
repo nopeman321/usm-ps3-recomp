@@ -1306,6 +1306,9 @@ static uint64_t g_perf_vc_tb_acc     = 0ull;
 static uint64_t g_perf_sk_tb_acc     = 0ull;
 static uint64_t g_perf_qw_tb_acc     = 0ull;
 static uint64_t g_perf_rt_draw_tb_acc = 0ull;
+static uint64_t g_perf_rt_skin_tb_acc = 0ull;
+static uint64_t g_perf_rt_vconv_tb_acc = 0ull;
+static uint32_t g_perf_rt_skin_draws  = 0u;
 static uint32_t g_perf_fp_s0_cnt     = 0u;
 static uint32_t g_perf_fp_s1_cnt     = 0u;
 static uint32_t g_perf_fp_full_cnt   = 0u;
@@ -1315,6 +1318,20 @@ static volatile uint32_t g_perf_vc_ms_x100      = 0u;
 static volatile uint32_t g_perf_sk_ms_x100      = 0u;
 static volatile uint32_t g_perf_qw_ms_x100      = 0u;
 static volatile uint32_t g_perf_rt_draw_ms_x100 = 0u;
+static volatile uint32_t g_perf_rt_skin_ms_x100 = 0u;
+static volatile uint32_t g_perf_rt_vconv_ms_x100 = 0u;
+static volatile uint32_t g_perf_rt_skin_draws_last = 0u;
+
+static inline int rsx_vec4_eq(const float* a, const float* b) {
+    const uint32_t* ua = (const uint32_t*)a;
+    const uint32_t* ub = (const uint32_t*)b;
+    return ((ua[0] ^ ub[0]) | (ua[1] ^ ub[1]) | (ua[2] ^ ub[2]) | (ua[3] ^ ub[3])) == 0u;
+}
+static inline void rsx_vec4_copy(float* d, const float* s) {
+    uint32_t* ud = (uint32_t*)d;
+    const uint32_t* us = (const uint32_t*)s;
+    ud[0] = us[0]; ud[1] = us[1]; ud[2] = us[2]; ud[3] = us[3];
+}
 static volatile uint32_t g_perf_pres_ms_x100    = 0u;
 static volatile uint32_t g_perf_fw_ms_x100      = 0u;
 static volatile uint32_t g_perf_fp_s0_last      = 0u;
@@ -2319,11 +2336,11 @@ static inline void rsx_upload_fp_constants_mode0(const CmdDrawData* dd) {
         g_vp_c_tf, g_vp_c_pc0, g_vp_c_fog, g_vp_c_fogc
     };
     for (int i = 0; i < 8; i++) {
-        if (!g_last_fp_valid || memcmp(g_last_fp_consts[i], ptrs[i], 16u) != 0) {
+        if (!g_last_fp_valid || !rsx_vec4_eq(g_last_fp_consts[i], ptrs[i])) {
             if (k_vp_fp_consts[i]) {
                 rsxSetVertexProgramParameter(g_ctx, g_vp, k_vp_fp_consts[i], ptrs[i]);
             }
-            memcpy(g_last_fp_consts[i], ptrs[i], 16u);
+            rsx_vec4_copy(g_last_fp_consts[i], ptrs[i]);
         }
     }
     g_last_fp_valid = 1;
@@ -3055,6 +3072,12 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
         const uint32_t pos_doff  = ad_pos->dst_offset;
         const uint32_t nrm_doff  = do_norm ? ad_norm->dst_offset : 0u;
         const uint32_t stride    = lay->rsx_stride;
+        const float (* const bones)[4] = vs_c + ((bone_base < MAX_VS_CONSTS) ? bone_base : 0u);
+        const int32_t max_rel_r  = (int32_t)MAX_VS_CONSTS - (int32_t)((bone_base < MAX_VS_CONSTS) ? bone_base : MAX_VS_CONSTS);
+        const int pos_aligned    = ((((uintptr_t)pos_base | pos_stride) & 3u) == 0u);
+        const int nrm_aligned    = (!do_norm || ((((uintptr_t)nrm_base | nrm_stride) & 3u) == 0u));
+        const int bw_aligned     = (!bw_base || ((((uintptr_t)bw_base | bw_stride) & 3u) == 0u));
+        const int dst_aligned    = ((((uintptr_t)dst_be | stride | pos_doff | nrm_doff) & 3u) == 0u);
 
         for (uint32_t v = 0u; v < vert_count; v++) {
             uint32_t sv = start_vert + v;
@@ -3062,8 +3085,13 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
 
             const uint8_t* psrc = pos_base + sv * pos_stride;
             uint32_t pu0, pu1, pu2;
-            memcpy(&pu0, psrc + 0u, 4); memcpy(&pu1, psrc + 4u, 4); memcpy(&pu2, psrc + 8u, 4);
-            pu0 = __builtin_bswap32(pu0); pu1 = __builtin_bswap32(pu1); pu2 = __builtin_bswap32(pu2);
+            if (__builtin_expect(pos_aligned, 1)) {
+                const uint32_t* p32 = (const uint32_t*)psrc;
+                pu0 = __builtin_bswap32(p32[0]); pu1 = __builtin_bswap32(p32[1]); pu2 = __builtin_bswap32(p32[2]);
+            } else {
+                memcpy(&pu0, psrc + 0u, 4); memcpy(&pu1, psrc + 4u, 4); memcpy(&pu2, psrc + 8u, 4);
+                pu0 = __builtin_bswap32(pu0); pu1 = __builtin_bswap32(pu1); pu2 = __builtin_bswap32(pu2);
+            }
             float px, py, pz;
             memcpy(&px, &pu0, 4); memcpy(&py, &pu1, 4); memcpy(&pz, &pu2, 4);
 
@@ -3071,11 +3099,20 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
             if (bw_base) {
                 const uint8_t* bw_src = bw_base + sv * bw_stride;
                 float sum = 0.0f;
-                for (uint32_t k = 0u; k < bw_ne; k++) {
-                    uint32_t wu; memcpy(&wu, bw_src + k * 4u, 4);
-                    wu = __builtin_bswap32(wu);
-                    memcpy(&w[k], &wu, 4);
-                    sum += w[k];
+                if (__builtin_expect(bw_aligned, 1)) {
+                    const uint32_t* bw32 = (const uint32_t*)bw_src;
+                    for (uint32_t k = 0u; k < bw_ne; k++) {
+                        uint32_t wu = __builtin_bswap32(bw32[k]);
+                        memcpy(&w[k], &wu, 4);
+                        sum += w[k];
+                    }
+                } else {
+                    for (uint32_t k = 0u; k < bw_ne; k++) {
+                        uint32_t wu; memcpy(&wu, bw_src + k * 4u, 4);
+                        wu = __builtin_bswap32(wu);
+                        memcpy(&w[k], &wu, 4);
+                        sum += w[k];
+                    }
                 }
                 if (bw_ne < 4u) {
                     w[bw_ne] = (sum < 1.0f) ? (1.0f - sum) : 0.0f;
@@ -3092,8 +3129,13 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
             if (do_norm) {
                 const uint8_t* nsrc = nrm_base + sv * nrm_stride;
                 uint32_t nu0, nu1, nu2;
-                memcpy(&nu0, nsrc + 0u, 4); memcpy(&nu1, nsrc + 4u, 4); memcpy(&nu2, nsrc + 8u, 4);
-                nu0 = __builtin_bswap32(nu0); nu1 = __builtin_bswap32(nu1); nu2 = __builtin_bswap32(nu2);
+                if (__builtin_expect(nrm_aligned, 1)) {
+                    const uint32_t* n32 = (const uint32_t*)nsrc;
+                    nu0 = __builtin_bswap32(n32[0]); nu1 = __builtin_bswap32(n32[1]); nu2 = __builtin_bswap32(n32[2]);
+                } else {
+                    memcpy(&nu0, nsrc + 0u, 4); memcpy(&nu1, nsrc + 4u, 4); memcpy(&nu2, nsrc + 8u, 4);
+                    nu0 = __builtin_bswap32(nu0); nu1 = __builtin_bswap32(nu1); nu2 = __builtin_bswap32(nu2);
+                }
                 memcpy(&nx, &nu0, 4); memcpy(&ny, &nu1, 4); memcpy(&nz, &nu2, 4);
             }
 
@@ -3103,15 +3145,15 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
             if (w[0] >= 0.9999f) {
                 int32_t r_s;
                 if (int_bone_3) {
-                    r_s = (int32_t)bi_u[0] * 3 + (int32_t)bone_base;
+                    r_s = (int32_t)bi_u[0] * 3;
                 } else {
                     float idx_f = (float)bi_u[0] * bi_scale + eff_bias + 0.5f;
-                    r_s = (idx_f >= 0.0f ? (int32_t)idx_f : (int32_t)(idx_f - 1.0f)) + (int32_t)bone_base;
+                    r_s = (idx_f >= 0.0f ? (int32_t)idx_f : (int32_t)(idx_f - 1.0f));
                 }
-                if (r_s >= 0 && (uint32_t)r_s + 3u <= MAX_VS_CONSTS) {
-                    const float* m0 = vs_c[r_s];
-                    const float* m1 = vs_c[r_s + 1];
-                    const float* m2 = vs_c[r_s + 2];
+                if (r_s >= 0 && r_s + 3 <= max_rel_r) {
+                    const float* m0 = bones[r_s];
+                    const float* m1 = bones[r_s + 1];
+                    const float* m2 = bones[r_s + 2];
                     used_w = 1.0f;
                     sp0 = px * m0[0] + py * m0[1] + pz * m0[2] + m0[3];
                     sp1 = px * m1[0] + py * m1[1] + pz * m1[2] + m1[3];
@@ -3128,15 +3170,15 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
                     if (wk <= 1e-6f) continue;
                     int32_t r_s;
                     if (int_bone_3) {
-                        r_s = (int32_t)bi_u[k] * 3 + (int32_t)bone_base;
+                        r_s = (int32_t)bi_u[k] * 3;
                     } else {
                         float idx_f = (float)bi_u[k] * bi_scale + eff_bias + 0.5f;
-                        r_s = (idx_f >= 0.0f ? (int32_t)idx_f : (int32_t)(idx_f - 1.0f)) + (int32_t)bone_base;
+                        r_s = (idx_f >= 0.0f ? (int32_t)idx_f : (int32_t)(idx_f - 1.0f));
                     }
-                    if (r_s < 0 || (uint32_t)r_s + 3u > MAX_VS_CONSTS) continue;
-                    const float* m0 = vs_c[r_s];
-                    const float* m1 = vs_c[r_s + 1];
-                    const float* m2 = vs_c[r_s + 2];
+                    if (r_s < 0 || r_s + 3 > max_rel_r) continue;
+                    const float* m0 = bones[r_s];
+                    const float* m1 = bones[r_s + 1];
+                    const float* m2 = bones[r_s + 2];
                     used_w += wk;
                     sp0 += wk * (px * m0[0] + py * m0[1] + pz * m0[2] + m0[3]);
                     sp1 += wk * (px * m1[0] + py * m1[1] + pz * m1[2] + m1[3]);
@@ -3158,15 +3200,21 @@ static void ppu_skin_vertices_be(const RsxVertexLayout* lay, const float vs_c[MA
                         sp1 += sn1 * outline_extr;
                         sp2 += sn2 * outline_extr;
                     }
-                    uint8_t* n_out = vout + nrm_doff;
-                    memcpy(n_out + 0u, &sn0, 4);
-                    memcpy(n_out + 4u, &sn1, 4);
-                    memcpy(n_out + 8u, &sn2, 4);
+                    if (__builtin_expect(dst_aligned, 1)) {
+                        float* n_out = (float*)(vout + nrm_doff);
+                        n_out[0] = sn0; n_out[1] = sn1; n_out[2] = sn2;
+                    } else {
+                        uint8_t* n_out = vout + nrm_doff;
+                        memcpy(n_out + 0u, &sn0, 4); memcpy(n_out + 4u, &sn1, 4); memcpy(n_out + 8u, &sn2, 4);
+                    }
                 }
-                uint8_t* p_out = vout + pos_doff;
-                memcpy(p_out + 0u, &sp0, 4);
-                memcpy(p_out + 4u, &sp1, 4);
-                memcpy(p_out + 8u, &sp2, 4);
+                if (__builtin_expect(dst_aligned, 1)) {
+                    float* p_out = (float*)(vout + pos_doff);
+                    p_out[0] = sp0; p_out[1] = sp1; p_out[2] = sp2;
+                } else {
+                    uint8_t* p_out = vout + pos_doff;
+                    memcpy(p_out + 0u, &sp0, 4); memcpy(p_out + 4u, &sp1, 4); memcpy(p_out + 8u, &sp2, 4);
+                }
             }
         }
         return;
@@ -3429,9 +3477,9 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
 #define RSX_SET_VP4(bit, hnd, val4) do { \
         if (hnd) { \
             uint32_t _m = (1u << (bit)); \
-            if (!(g_rsx_cache.vp_const_mask & _m) || memcmp(g_rsx_cache.vp_c[bit], (val4), 16u) != 0) { \
+            if (!(g_rsx_cache.vp_const_mask & _m) || !rsx_vec4_eq(g_rsx_cache.vp_c[bit], (val4))) { \
                 rsxSetVertexProgramParameter(g_ctx, g_vp, (hnd), (val4)); \
-                memcpy(g_rsx_cache.vp_c[bit], (val4), 16u); \
+                rsx_vec4_copy(g_rsx_cache.vp_c[bit], (val4)); \
                 g_rsx_cache.vp_const_mask |= _m; \
             } \
         } \
@@ -3554,17 +3602,23 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
             }
         }
         uint8_t* skin_dst = (g_rt_skin_scratch && need_b <= g_rt_skin_scratch_cap) ? g_rt_skin_scratch : vptr;
+        uint64_t rvc_tb0 = rsx_read_tb();
         convert_vertices_le_to_be_masked(sptrs, sstrides, dd->attrs, dd->attr_count,
                                          dd->rsx_stride, dd->rt_skin_vbase, dd->num_verts,
                                          skin_dst, skip_mask);
+        uint64_t rsk_tb0 = rsx_read_tb();
+        g_perf_rt_vconv_tb_acc += (rsk_tb0 - rvc_tb0);
         ppu_skin_vertices_be(&lay_tmp, (const float (*)[4])payload,
                              (uint32_t)dd->rt_skin_bone_base, dd->rt_skin_vbase, dd->num_verts,
                              sptrs, sstrides, skin_dst, dd->rt_skin_outline_extr);
         if (skin_dst != vptr) {
             memcpy(vptr, skin_dst, need_b);
         }
+        g_perf_rt_skin_tb_acc += (rsx_read_tb() - rsk_tb0);
+        g_perf_rt_skin_draws++;
         base_vertex = 0u;
-        vb_dirty = 1;
+        /* Fresh non-overlapping geo_ring slot: vertex cache only needs invalidation on wrap. */
+        vb_dirty = 0;
     } else if (dd->inline_vb_bytes > 0u) {
         uint8_t* vptr = NULL;
         vb_vram_off = geo_ring_alloc(dd->inline_vb_bytes, &vptr);
@@ -4000,12 +4054,18 @@ static void exec_cmd_present(const CmdPresentData* pd) {
     uint64_t pres_tb_total = rsx_read_tb() - pres_tb0;
     uint64_t pres_tb_excl  = (pres_tb_total > fw_tb_this) ? (pres_tb_total - fw_tb_this) : 0ull;
     __atomic_store_n(&g_perf_rt_draw_ms_x100, (uint32_t)((g_perf_rt_draw_tb_acc * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_rt_skin_ms_x100, (uint32_t)((g_perf_rt_skin_tb_acc * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_rt_vconv_ms_x100,(uint32_t)((g_perf_rt_vconv_tb_acc * 100ull) / 79800ull), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_perf_rt_skin_draws_last, g_perf_rt_skin_draws, __ATOMIC_RELAXED);
     __atomic_store_n(&g_perf_pres_ms_x100,    (uint32_t)((pres_tb_excl * 100ull) / 79800ull), __ATOMIC_RELAXED);
     __atomic_store_n(&g_perf_fw_ms_x100,      (uint32_t)((fw_tb_this * 100ull) / 79800ull), __ATOMIC_RELAXED);
     __atomic_store_n(&g_perf_fp_s0_last,      g_perf_fp_s0_cnt, __ATOMIC_RELAXED);
     __atomic_store_n(&g_perf_fp_s1_last,      g_perf_fp_s1_cnt, __ATOMIC_RELAXED);
     __atomic_store_n(&g_perf_fp_full_last,    g_perf_fp_full_cnt, __ATOMIC_RELAXED);
     g_perf_rt_draw_tb_acc = 0ull;
+    g_perf_rt_skin_tb_acc = 0ull;
+    g_perf_rt_vconv_tb_acc = 0ull;
+    g_perf_rt_skin_draws = 0u;
     g_perf_fp_s0_cnt = 0u;
     g_perf_fp_s1_cnt = 0u;
     g_perf_fp_full_cnt = 0u;
@@ -8520,6 +8580,9 @@ void d3d9_rsx_get_diag_stats(UsmRsxDiagStats* out) {
     out->skin_ms            = (float)__atomic_load_n(&g_perf_sk_ms_x100,      __ATOMIC_RELAXED) * 0.01f;
     out->q_wait_ms          = (float)__atomic_load_n(&g_perf_qw_ms_x100,      __ATOMIC_RELAXED) * 0.01f;
     out->rt_draw_ms         = (float)__atomic_load_n(&g_perf_rt_draw_ms_x100, __ATOMIC_RELAXED) * 0.01f;
+    out->rt_skin_ms         = (float)__atomic_load_n(&g_perf_rt_skin_ms_x100, __ATOMIC_RELAXED) * 0.01f;
+    out->rt_vconv_ms        = (float)__atomic_load_n(&g_perf_rt_vconv_ms_x100, __ATOMIC_RELAXED) * 0.01f;
+    out->rt_skin_draws      = __atomic_load_n(&g_perf_rt_skin_draws_last, __ATOMIC_RELAXED);
     out->present_ms         = (float)__atomic_load_n(&g_perf_pres_ms_x100,    __ATOMIC_RELAXED) * 0.01f;
     out->flip_wait_ms       = (float)__atomic_load_n(&g_perf_fw_ms_x100,      __ATOMIC_RELAXED) * 0.01f;
     out->fp_s0_draws        = __atomic_load_n(&g_perf_fp_s0_last,   __ATOMIC_RELAXED);
