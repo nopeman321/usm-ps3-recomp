@@ -206,7 +206,7 @@ def main() -> int:
         print(ln, flush=True)
     log_p = vdir / "usm_boot.log"
     if log_p.exists():
-        m8s = [ln for ln in log_p.read_text(encoding="utf-8", errors="replace").splitlines() if "m8[" in ln or "m10b[" in ln or "m10e[" in ln]
+        m8s = [ln for ln in log_p.read_text(encoding="utf-8", errors="replace").splitlines() if "m8[" in ln or "m10b[" in ln or "m10e[" in ln or "[SKDBG]" in ln]
         print(f"=== M8/M10 BREAKDOWN ({len(m8s)}) ===", flush=True)
         for ln in m8s[-18:]:
             print(ln, flush=True)

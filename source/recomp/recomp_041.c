@@ -14056,7 +14056,7 @@ void __attribute__((hot)) f_54b250(Ctx* restrict c) {
   /* 54b275 je 0x54b2af */ if (zf) { goto L_54b2af; }
   /* 54b277 push esi */ { uint32_t v = esi; esp -= 4; ST32(esp, v); }
   /* 54b278 mov ecx, edi */ ecx = edi;
-  /* 54b27a call 0x530500 */ SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->esi = esi, c->edi = edi, RC_POISON(eax), RC_POISON(ebp)); if (RC_ON(8727)) { c->esp -= 4; ST32(c->esp, 0x54b27fu); f_530500(c); RC_CHECKRET(0x54b27fu, 0x530500u, 0x54b27fu); } else rc_native(c, 0x530500u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esi = c->esi, edi = c->edi);
+  /* 54b27a call 0x530500 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->esi = esi, c->edi = edi, RC_POISON(eax), RC_POISON(ebp)); if (RC_ON(8727)) { c->esp -= 4; ST32(c->esp, 0x54b27fu); f_530500(c); RC_CHECKRET(0x54b27fu, 0x530500u, 0x54b27fu); } else rc_native(c, 0x530500u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esi = c->esi, edi = c->edi); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x530500u, _mt1 - _mt0); } }
   /* 54b27f mov eax, dword ptr [esi + 8] */ eax = LD32((uint32_t)(esi + 0x8u));
   /* 54b282 shr eax, 0x1c */ { uint32_t a = eax, n = 0x1cu & 31, r; if (n) { r = n < 32 ? a >> n : 0; cf = (a >> (n - 1)) & 1; of = ((a >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); eax = r; } }
   /* 54b285 test al, 1 */ { uint32_t a = (eax & 0xffu), b = 0x1u, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 7) & 1); pf = PARITY(r); }
@@ -14068,7 +14068,7 @@ L_54b292:
   /* 54b292 mov ecx, dword ptr [esi + 0x14] */ ecx = LD32((uint32_t)(esi + 0x14u));
   /* 54b295 add ecx, 0x30 */ { uint32_t a = ecx, b = 0x30u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ecx = r; }
   /* 54b298 push ecx */ { uint32_t v = ecx; esp -= 4; ST32(esp, v); }
-  /* 54b299 call 0x521850 */ SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi, RC_POISON(eax)); if (RC_ON(8477)) { c->esp -= 4; ST32(c->esp, 0x54b29eu); f_521850(c); RC_CHECKRET(0x54b29eu, 0x521850u, 0x54b29eu); } else rc_native(c, 0x521850u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, esi = c->esi, edi = c->edi);
+  /* 54b299 call 0x521850 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi, RC_POISON(eax)); if (RC_ON(8477)) { c->esp -= 4; ST32(c->esp, 0x54b29eu); f_521850(c); RC_CHECKRET(0x54b29eu, 0x521850u, 0x54b29eu); } else rc_native(c, 0x521850u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, esi = c->esi, edi = c->edi); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x521850u, _mt1 - _mt0); } }
   /* 54b29e add esp, 4 */ { uint32_t a = esp, b = 0x4u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
   /* 54b2a1 mov dword ptr [0x95c888], 0x95cc08 */ ST32((uint32_t)(0x95c888u), 0x95cc08u);
   /* 54b2ab xor ebp, ebp */ { uint32_t a = ebp, b = ebp, r; r = a ^ b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ebp = r; }
@@ -14098,7 +14098,7 @@ L_54b2cf:
   /* 54b2f1 test al, al */ { uint32_t a = (eax & 0xffu), b = (eax & 0xffu), r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 7) & 1); pf = PARITY(r); }
   /* 54b2f3 je 0x54b300 */ if (zf) { goto L_54b300; }
   /* 54b2f5 mov ecx, dword ptr [edi + 0x94] */ ecx = LD32((uint32_t)(edi + 0x94u));
-  /* 54b2fb call 0x540380 */ SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, RC_POISON(eax), RC_POISON(edi)); if (RC_ON(9004)) { c->esp -= 4; ST32(c->esp, 0x54b300u); f_540380(c); RC_CHECKRET(0x54b300u, 0x540380u, 0x54b300u); } else rc_native(c, 0x540380u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, esi = c->esi);
+  /* 54b2fb call 0x540380 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, RC_POISON(eax), RC_POISON(edi)); if (RC_ON(9004)) { c->esp -= 4; ST32(c->esp, 0x54b300u); f_540380(c); RC_CHECKRET(0x54b300u, 0x540380u, 0x54b300u); } else rc_native(c, 0x540380u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, esi = c->esi); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x540380u, _mt1 - _mt0); } }
 L_54b300:
   /* 54b300 add edi, 0x30 */ { uint32_t a = edi, b = 0x30u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); edi = r; }
   /* 54b303 mov dword ptr [0x95c720], esi */ ST32((uint32_t)(0x95c720u), esi);
@@ -14129,7 +14129,7 @@ L_54b332:
   /* 54b349 push ebp */ { uint32_t v = ebp; esp -= 4; ST32(esp, v); }
   /* 54b34a push ecx */ { uint32_t v = ecx; esp -= 4; ST32(esp, v); }
   /* 54b34b mov ecx, esi */ ecx = esi;
-  /* 54b34d call dword ptr [edx + 0x16c] */ { uint32_t t = LD32((uint32_t)(edx + 0x16cu)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); rc_call(c, t, 0x54b353u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); }
+  /* 54b34d call dword ptr [edx + 0x16c] */ { uint32_t t = LD32((uint32_t)(edx + 0x16cu)); uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); rc_call(c, t, 0x54b353u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, t, _mt1 - _mt0); } }
   /* 54b353 mov ecx, esi */ ecx = esi;
   /* 54b355 call 0x4c0760 */ SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(5614)) { c->esp -= 4; ST32(c->esp, 0x54b35au); f_4c0760(c); RC_CHECKRET(0x54b35au, 0x4c0760u, 0x54b35au); } else rc_native(c, 0x4c0760u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx);
   /* 54b35a mov edx, dword ptr [esi + 8] */ edx = LD32((uint32_t)(esi + 0x8u));
@@ -14147,7 +14147,7 @@ L_54b370:
   /* 54b37e push ebp */ { uint32_t v = ebp; esp -= 4; ST32(esp, v); }
   /* 54b37f add edx, 0x30 */ { uint32_t a = edx, b = 0x30u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); edx = r; }
   /* 54b382 push edx */ { uint32_t v = edx; esp -= 4; ST32(esp, v); }
-  /* 54b383 call 0x52dff0 */ SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(8681)) { c->esp -= 4; ST32(c->esp, 0x54b388u); f_52dff0(c); RC_CHECKRET(0x54b388u, 0x52dff0u, 0x54b388u); } else rc_native(c, 0x52dff0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx);
+  /* 54b383 call 0x52dff0 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(8681)) { c->esp -= 4; ST32(c->esp, 0x54b388u); f_52dff0(c); RC_CHECKRET(0x54b388u, 0x52dff0u, 0x54b388u); } else rc_native(c, 0x52dff0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x52dff0u, _mt1 - _mt0); } }
   /* 54b388 mov ebp, eax */ ebp = eax;
   /* 54b38a cmp ebp, ebx */ { uint32_t a = ebp, b = ebx, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
   /* 54b38c je 0x54b3ad */ if (zf) { goto L_54b3ad; }
@@ -14187,7 +14187,7 @@ L_54b3f3:
   /* 54b3f4 push edi */ { uint32_t v = edi; esp -= 4; ST32(esp, v); }
   /* 54b3f5 mov edi, dword ptr [esp + 0x18] */ edi = LD32((uint32_t)(esp + 0x18u));
   /* 54b3f9 mov ecx, edi */ ecx = edi;
-  /* 54b3fb call 0x547000 */ SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->esi = esi, c->edi = edi, RC_POISON(eax), RC_POISON(ebp)); if (RC_ON(9088)) { c->esp -= 4; ST32(c->esp, 0x54b400u); f_547000(c); RC_CHECKRET(0x54b400u, 0x547000u, 0x54b400u); } else rc_native(c, 0x547000u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx);
+  /* 54b3fb call 0x547000 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->esi = esi, c->edi = edi, RC_POISON(eax), RC_POISON(ebp)); if (RC_ON(9088)) { c->esp -= 4; ST32(c->esp, 0x54b400u); f_547000(c); RC_CHECKRET(0x54b400u, 0x547000u, 0x54b400u); } else rc_native(c, 0x547000u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x547000u, _mt1 - _mt0); } }
   /* 54b400 push esi */ { uint32_t v = esi; esp -= 4; ST32(esp, v); }
   /* 54b401 mov ecx, edi */ ecx = edi;
   /* 54b403 call 0x53d560 */ SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, RC_POISON(eax), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(8952)) { c->esp -= 4; ST32(c->esp, 0x54b408u); f_53d560(c); RC_CHECKRET(0x54b408u, 0x53d560u, 0x54b408u); } else rc_native(c, 0x53d560u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx);
@@ -14205,8 +14205,8 @@ L_54b40e:
   /* 54b422 lea ecx, [edi + 0x30] */ ecx = (uint32_t)(edi + 0x30u);
   /* 54b425 push ecx */ { uint32_t v = ecx; esp -= 4; ST32(esp, v); }
   /* 54b426 mov ecx, edi */ ecx = edi;
-  /* 54b428 call 0x547250 */ SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi, RC_POISON(eax)); if (RC_ON(9089)) { c->esp -= 4; ST32(c->esp, 0x54b42du); f_547250(c); RC_CHECKRET(0x54b42du, 0x547250u, 0x54b42du); } else rc_native(c, 0x547250u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx);
-  /* 54b42d call 0x4ea9f0 */ SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->edx = edx, c->ebx = ebx, c->esi = esi, c->edi = edi, RC_POISON(ecx), RC_POISON(ebp)); if (RC_ON(6701)) { c->esp -= 4; ST32(c->esp, 0x54b432u); f_4ea9f0(c); RC_CHECKRET(0x54b432u, 0x4ea9f0u, 0x54b432u); } else rc_native(c, 0x4ea9f0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx);
+  /* 54b428 call 0x547250 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi, RC_POISON(eax)); if (RC_ON(9089)) { c->esp -= 4; ST32(c->esp, 0x54b42du); f_547250(c); RC_CHECKRET(0x54b42du, 0x547250u, 0x54b42du); } else rc_native(c, 0x547250u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x547250u, _mt1 - _mt0); } }
+  /* 54b42d call 0x4ea9f0 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->edx = edx, c->ebx = ebx, c->esi = esi, c->edi = edi, RC_POISON(ecx), RC_POISON(ebp)); if (RC_ON(6701)) { c->esp -= 4; ST32(c->esp, 0x54b432u); f_4ea9f0(c); RC_CHECKRET(0x54b432u, 0x4ea9f0u, 0x54b432u); } else rc_native(c, 0x4ea9f0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x4ea9f0u, _mt1 - _mt0); } }
   /* 54b432 cmp ebx, ebp */ { uint32_t a = ebx, b = ebp, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
   /* 54b434 je 0x54b43b */ if (zf) { goto L_54b43b; }
   /* 54b436 test byte ptr [ebx], 0x20 */ { uint32_t A = (uint32_t)(ebx); uint32_t a = LD8(A), b = 0x20u, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 7) & 1); pf = PARITY(r); }
@@ -14214,7 +14214,7 @@ L_54b40e:
 L_54b43b:
   /* 54b43b push 0x95fea0 */ { uint32_t v = 0x95fea0u; esp -= 4; ST32(esp, v); }
   /* 54b440 push esi */ { uint32_t v = esi; esp -= 4; ST32(esp, v); }
-  /* 54b441 call 0x4efb20 */ SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->edi = edi, RC_POISON(esi)); if (RC_ON(6771)) { c->esp -= 4; ST32(c->esp, 0x54b446u); f_4efb20(c); RC_CHECKRET(0x54b446u, 0x4efb20u, 0x54b446u); } else rc_native(c, 0x4efb20u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, edi = c->edi);
+  /* 54b441 call 0x4efb20 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->edi = edi, RC_POISON(esi)); if (RC_ON(6771)) { c->esp -= 4; ST32(c->esp, 0x54b446u); f_4efb20(c); RC_CHECKRET(0x54b446u, 0x4efb20u, 0x54b446u); } else rc_native(c, 0x4efb20u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, edi = c->edi); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x4efb20u, _mt1 - _mt0); } }
   /* 54b446 mov eax, dword ptr [0x95c770] */ eax = LD32((uint32_t)(0x95c770u));
   /* 54b44b add esp, 8 */ { uint32_t a = esp, b = 0x8u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
   /* 54b44e cmp eax, ebp */ { uint32_t a = eax, b = ebp, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
@@ -14222,7 +14222,7 @@ L_54b43b:
   /* 54b452 cmp dword ptr [eax + 0x230], ebp */ { uint32_t A = (uint32_t)(eax + 0x230u); uint32_t a = LD32(A), b = ebp, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
   /* 54b458 je 0x54b465 */ if (zf) { goto L_54b465; }
   /* 54b45a mov ecx, dword ptr [0x937b18] */ ecx = LD32((uint32_t)(0x937b18u));
-  /* 54b460 call 0x62f0a0 */ SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->edi = edi, RC_POISON(esi)); if (RC_ON(14423)) { c->esp -= 4; ST32(c->esp, 0x54b465u); f_62f0a0(c); RC_CHECKRET(0x54b465u, 0x62f0a0u, 0x54b465u); } else rc_native(c, 0x62f0a0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, edi = c->edi);
+  /* 54b460 call 0x62f0a0 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->edi = edi, RC_POISON(esi)); if (RC_ON(14423)) { c->esp -= 4; ST32(c->esp, 0x54b465u); f_62f0a0(c); RC_CHECKRET(0x54b465u, 0x62f0a0u, 0x54b465u); } else rc_native(c, 0x62f0a0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, edi = c->edi); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x62f0a0u, _mt1 - _mt0); } }
 L_54b465:
   /* 54b465 inc dword ptr [0x95a6e4] */ { uint32_t A = (uint32_t)(0x95a6e4u); uint32_t a = LD32(A), r; r = (a + 1) & 0xffffffffu; of = r == 0x80000000u; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ST32(A, r); }
 L_54b46b:
@@ -14231,7 +14231,7 @@ L_54b46b:
   /* 54b46f test byte ptr [ebx], 0x20 */ { uint32_t A = (uint32_t)(ebx); uint32_t a = LD8(A), b = 0x20u, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 7) & 1); pf = PARITY(r); }
   /* 54b472 je 0x54b47f */ if (zf) { goto L_54b47f; }
 L_54b474:
-  /* 54b474 call 0x59b220 */ SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->edi = edi, RC_POISON(eax), RC_POISON(esi)); if (RC_ON(10957)) { c->esp -= 4; ST32(c->esp, 0x54b479u); f_59b220(c); RC_CHECKRET(0x54b479u, 0x59b220u, 0x54b479u); } else rc_native(c, 0x59b220u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp);
+  /* 54b474 call 0x59b220 */ { uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->edi = edi, RC_POISON(eax), RC_POISON(esi)); if (RC_ON(10957)) { c->esp -= 4; ST32(c->esp, 0x54b479u); f_59b220(c); RC_CHECKRET(0x54b479u, 0x59b220u, 0x54b479u); } else rc_native(c, 0x59b220u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x59b220u, _mt1 - _mt0); } }
   /* 54b479 mov dword ptr [0x956350], ebp */ ST32((uint32_t)(0x956350u), ebp);
 L_54b47f:
   /* 54b47f pop edi */ { uint32_t v = LD32(esp); esp += 4; edi = v; }
@@ -18485,7 +18485,7 @@ L_54e279:
   /* 54e295 add esp, 8 */ { uint32_t a = esp, b = 0x8u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
   /* 54e298 call 0x5935d0 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, RC_POISON(eax), RC_POISON(ecx), RC_POISON(edx), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(10822)) { c->esp -= 4; ST32(c->esp, 0x54e29du); fi_5935d0(c); RC_CHECKRET(0x54e29du, 0x5935d0u, 0x54e29du); } else rc_native(c, 0x5935d0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax); RC_CHECKFPU(fd0 + 0, 0x54e298u); }
   /* 54e29d call 0x76a030 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, RC_POISON(eax), RC_POISON(ecx), RC_POISON(edx), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(23378)) { c->esp -= 4; ST32(c->esp, 0x54e2a2u); fi_76a030(c); RC_CHECKRET(0x54e2a2u, 0x76a030u, 0x54e2a2u); } else rc_native(c, 0x76a030u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx); RC_CHECKFPU(fd0 + 0, 0x54e29du); }
-  /* 54e2a2 call 0x738cb0 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebp = ebp, RC_POISON(eax), RC_POISON(ebx), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(21977)) { c->esp -= 4; ST32(c->esp, 0x54e2a7u); f_738cb0(c); RC_CHECKRET(0x54e2a7u, 0x738cb0u, 0x54e2a7u); } else rc_native(c, 0x738cb0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebp = c->ebp); RC_CHECKFPU(fd0 + 0, 0x54e2a2u); }
+  /* 54e2a2 call 0x738cb0 */ { unsigned fd0 = c->fdepth; uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, c->ebp = ebp, RC_POISON(eax), RC_POISON(ebx), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(21977)) { c->esp -= 4; ST32(c->esp, 0x54e2a7u); f_738cb0(c); RC_CHECKRET(0x54e2a7u, 0x738cb0u, 0x54e2a7u); } else rc_native(c, 0x738cb0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebp = c->ebp); RC_CHECKFPU(fd0 + 0, 0x54e2a2u); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x738cb0u, _mt1 - _mt0); } }
   /* 54e2a7 mov ebx, eax */ ebx = eax;
   /* 54e2a9 test ebx, ebx */ { uint32_t a = ebx, b = ebx, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
   /* 54e2ab je 0x54e2b6 */ if (zf) { goto L_54e2b6; }
@@ -18514,7 +18514,7 @@ L_54e2b6:
   /* 54e302 add esp, 0x1c */ { uint32_t a = esp, b = 0x1cu, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
   /* 54e305 push 0 */ { uint32_t v = 0x0u; esp -= 4; ST32(esp, v); }
   /* 54e307 mov ecx, ebp */ ecx = ebp;
-  /* 54e309 call dword ptr [edx + 0x298] */ { unsigned fd0 = c->fdepth; { uint32_t t = LD32((uint32_t)(edx + 0x298u)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); rc_call(c, t, 0x54e30fu); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); } RC_CHECKFPU(fd0 + 0, 0x54e309u); }
+  /* 54e309 call dword ptr [edx + 0x298] */ { unsigned fd0 = c->fdepth; { uint32_t t = LD32((uint32_t)(edx + 0x298u)); uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); rc_call(c, t, 0x54e30fu); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, t, _mt1 - _mt0); } } RC_CHECKFPU(fd0 + 0, 0x54e309u); }
   /* 54e30f push 0x463b8000 */ { uint32_t v = 0x463b8000u; esp -= 4; ST32(esp, v); }
   /* 54e314 call 0x5400b0 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(8995)) { c->esp -= 4; ST32(c->esp, 0x54e319u); f_5400b0(c); RC_CHECKRET(0x54e319u, 0x5400b0u, 0x54e319u); } else rc_native(c, 0x5400b0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); RC_CHECKFPU(fd0 + 0, 0x54e314u); }
   /* 54e319 push 0 */ { uint32_t v = 0x0u; esp -= 4; ST32(esp, v); }
@@ -18586,7 +18586,7 @@ L_54e3dd:
   /* 54e3dd mov edx, dword ptr [ebp] */ edx = LD32((uint32_t)(ebp));
   /* 54e3e0 push 0 */ { uint32_t v = 0x0u; esp -= 4; ST32(esp, v); }
   /* 54e3e2 mov ecx, ebp */ ecx = ebp;
-  /* 54e3e4 call dword ptr [edx + 0x298] */ { unsigned fd0 = c->fdepth; { uint32_t t = LD32((uint32_t)(edx + 0x298u)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); rc_call(c, t, 0x54e3eau); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); } RC_CHECKFPU(fd0 + 0, 0x54e3e4u); }
+  /* 54e3e4 call dword ptr [edx + 0x298] */ { unsigned fd0 = c->fdepth; { uint32_t t = LD32((uint32_t)(edx + 0x298u)); uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); rc_call(c, t, 0x54e3eau); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, t, _mt1 - _mt0); } } RC_CHECKFPU(fd0 + 0, 0x54e3e4u); }
   /* 54e3ea mov eax, dword ptr [0x937b18] */ eax = LD32((uint32_t)(0x937b18u));
   /* 54e3ef mov eax, dword ptr [eax + 0x44] */ eax = LD32((uint32_t)(eax + 0x44u));
   /* 54e3f2 mov cl, byte ptr [eax + 0x5c4] */ ecx = (ecx & 0xffffff00u) | (((uint32_t)(LD8((uint32_t)(eax + 0x5c4u))) & 0xffu) << 0);
@@ -18680,7 +18680,7 @@ L_54e521:
   /* 54e524 push 0 */ { uint32_t v = 0x0u; esp -= 4; ST32(esp, v); }
   /* 54e526 push ebp */ { uint32_t v = ebp; esp -= 4; ST32(esp, v); }
   /* 54e527 add ecx, 0xa0 */ { uint32_t a = ecx, b = 0xa0u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ecx = r; }
-  /* 54e52d call 0x54b250 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, RC_POISON(edi)); if (RC_ON(9132)) { c->esp -= 4; ST32(c->esp, 0x54e532u); f_54b250(c); RC_CHECKRET(0x54e532u, 0x54b250u, 0x54e532u); } else rc_native(c, 0x54b250u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); RC_CHECKFPU(fd0 + 0, 0x54e52du); }
+  /* 54e52d call 0x54b250 */ { unsigned fd0 = c->fdepth; uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, RC_POISON(edi)); if (RC_ON(9132)) { c->esp -= 4; ST32(c->esp, 0x54e532u); f_54b250(c); RC_CHECKRET(0x54e532u, 0x54b250u, 0x54e532u); } else rc_native(c, 0x54b250u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); RC_CHECKFPU(fd0 + 0, 0x54e52du); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x54b250u, _mt1 - _mt0); } }
   /* 54e532 test ebx, ebx */ { uint32_t a = ebx, b = ebx, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
   /* 54e534 mov dword ptr [0x95c7ac], esi */ ST32((uint32_t)(0x95c7acu), esi);
   /* 54e53a je 0x54e541 */ if (zf) { goto L_54e541; }
@@ -18696,7 +18696,7 @@ L_54e541:
   /* 54e553 je 0x54e55e */ if (zf) { goto L_54e55e; }
   /* 54e555 push 1 */ { uint32_t v = 0x1u; esp -= 4; ST32(esp, v); }
   /* 54e557 mov ecx, ebp */ ecx = ebp;
-  /* 54e559 call 0x4db590 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi); if (RC_ON(6504)) { c->esp -= 4; ST32(c->esp, 0x54e55eu); f_4db590(c); RC_CHECKRET(0x54e55eu, 0x4db590u, 0x54e55eu); } else rc_native(c, 0x4db590u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, esi = c->esi, edi = c->edi); RC_CHECKFPU(fd0 + 0, 0x54e559u); }
+  /* 54e559 call 0x4db590 */ { unsigned fd0 = c->fdepth; uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi); if (RC_ON(6504)) { c->esp -= 4; ST32(c->esp, 0x54e55eu); f_4db590(c); RC_CHECKRET(0x54e55eu, 0x4db590u, 0x54e55eu); } else rc_native(c, 0x4db590u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, esi = c->esi, edi = c->edi); RC_CHECKFPU(fd0 + 0, 0x54e559u); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x4db590u, _mt1 - _mt0); } }
 L_54e55e:
   /* 54e55e mov eax, dword ptr [ebp + 0x14] */ eax = LD32((uint32_t)(ebp + 0x14u));
   /* 54e561 add eax, 0x30 */ { uint32_t a = eax, b = 0x30u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); eax = r; }
@@ -18713,7 +18713,7 @@ L_54e57b:
   /* 54e57b mov ecx, dword ptr [edi + 0x50] */ ecx = LD32((uint32_t)(edi + 0x50u));
   /* 54e57e push ebp */ { uint32_t v = ebp; esp -= 4; ST32(esp, v); }
   /* 54e57f add ecx, 0xa0 */ { uint32_t a = ecx, b = 0xa0u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ecx = r; }
-  /* 54e585 call 0x53d5e0 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->edi = edi, RC_POISON(ebp), RC_POISON(esi)); if (RC_ON(8954)) { c->esp -= 4; ST32(c->esp, 0x54e58au); f_53d5e0(c); RC_CHECKRET(0x54e58au, 0x53d5e0u, 0x54e58au); } else rc_native(c, 0x53d5e0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); RC_CHECKFPU(fd0 + 0, 0x54e585u); }
+  /* 54e585 call 0x53d5e0 */ { unsigned fd0 = c->fdepth; uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->edi = edi, RC_POISON(ebp), RC_POISON(esi)); if (RC_ON(8954)) { c->esp -= 4; ST32(c->esp, 0x54e58au); f_53d5e0(c); RC_CHECKRET(0x54e58au, 0x53d5e0u, 0x54e58au); } else rc_native(c, 0x53d5e0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); RC_CHECKFPU(fd0 + 0, 0x54e585u); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x53d5e0u, _mt1 - _mt0); } }
 L_54e58a:
   /* 54e58a pop esi */ { uint32_t v = LD32(esp); esp += 4; esi = v; }
   /* 54e58b pop ebx */ { uint32_t v = LD32(esp); esp += 4; ebx = v; }
@@ -18792,7 +18792,7 @@ L_54e521:
   /* 54e524 push 0 */ { uint32_t v = 0x0u; esp -= 4; ST32(esp, v); }
   /* 54e526 push ebp */ { uint32_t v = ebp; esp -= 4; ST32(esp, v); }
   /* 54e527 add ecx, 0xa0 */ { uint32_t a = ecx, b = 0xa0u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ecx = r; }
-  /* 54e52d call 0x54b250 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, RC_POISON(edi)); if (RC_ON(9132)) { c->esp -= 4; ST32(c->esp, 0x54e532u); f_54b250(c); RC_CHECKRET(0x54e532u, 0x54b250u, 0x54e532u); } else rc_native(c, 0x54b250u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); RC_CHECKFPU(fd0 + 0, 0x54e52du); }
+  /* 54e52d call 0x54b250 */ { unsigned fd0 = c->fdepth; uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, RC_POISON(edi)); if (RC_ON(9132)) { c->esp -= 4; ST32(c->esp, 0x54e532u); f_54b250(c); RC_CHECKRET(0x54e532u, 0x54b250u, 0x54e532u); } else rc_native(c, 0x54b250u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); RC_CHECKFPU(fd0 + 0, 0x54e52du); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x54b250u, _mt1 - _mt0); } }
   /* 54e532 test ebx, ebx */ { uint32_t a = ebx, b = ebx, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
   /* 54e534 mov dword ptr [0x95c7ac], esi */ ST32((uint32_t)(0x95c7acu), esi);
   /* 54e53a je 0x54e541 */ if (zf) { goto L_54e541; }
@@ -18808,7 +18808,7 @@ L_54e541:
   /* 54e553 je 0x54e55e */ if (zf) { goto L_54e55e; }
   /* 54e555 push 1 */ { uint32_t v = 0x1u; esp -= 4; ST32(esp, v); }
   /* 54e557 mov ecx, ebp */ ecx = ebp;
-  /* 54e559 call 0x4db590 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi); if (RC_ON(6504)) { c->esp -= 4; ST32(c->esp, 0x54e55eu); f_4db590(c); RC_CHECKRET(0x54e55eu, 0x4db590u, 0x54e55eu); } else rc_native(c, 0x4db590u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, esi = c->esi, edi = c->edi); RC_CHECKFPU(fd0 + 0, 0x54e559u); }
+  /* 54e559 call 0x4db590 */ { unsigned fd0 = c->fdepth; uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi); if (RC_ON(6504)) { c->esp -= 4; ST32(c->esp, 0x54e55eu); f_4db590(c); RC_CHECKRET(0x54e55eu, 0x4db590u, 0x54e55eu); } else rc_native(c, 0x4db590u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, esi = c->esi, edi = c->edi); RC_CHECKFPU(fd0 + 0, 0x54e559u); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x4db590u, _mt1 - _mt0); } }
 L_54e55e:
   /* 54e55e mov eax, dword ptr [ebp + 0x14] */ eax = LD32((uint32_t)(ebp + 0x14u));
   /* 54e561 add eax, 0x30 */ { uint32_t a = eax, b = 0x30u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); eax = r; }
@@ -18825,7 +18825,7 @@ L_54e57b:
   /* 54e57b mov ecx, dword ptr [edi + 0x50] */ ecx = LD32((uint32_t)(edi + 0x50u));
   /* 54e57e push ebp */ { uint32_t v = ebp; esp -= 4; ST32(esp, v); }
   /* 54e57f add ecx, 0xa0 */ { uint32_t a = ecx, b = 0xa0u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ecx = r; }
-  /* 54e585 call 0x53d5e0 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->edi = edi, RC_POISON(ebp), RC_POISON(esi)); if (RC_ON(8954)) { c->esp -= 4; ST32(c->esp, 0x54e58au); f_53d5e0(c); RC_CHECKRET(0x54e58au, 0x53d5e0u, 0x54e58au); } else rc_native(c, 0x53d5e0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); RC_CHECKFPU(fd0 + 0, 0x54e585u); }
+  /* 54e585 call 0x53d5e0 */ { unsigned fd0 = c->fdepth; uint64_t _mt0; __asm__ volatile("mftb %0" : "=r"(_mt0)); SYNC_OUT_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->edi = edi, RC_POISON(ebp), RC_POISON(esi)); if (RC_ON(8954)) { c->esp -= 4; ST32(c->esp, 0x54e58au); f_53d5e0(c); RC_CHECKRET(0x54e58au, 0x53d5e0u, 0x54e58au); } else rc_native(c, 0x53d5e0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); RC_CHECKFPU(fd0 + 0, 0x54e585u); { extern void m10_prof_add(uint32_t,uint32_t,uint64_t); uint64_t _mt1; __asm__ volatile("mftb %0" : "=r"(_mt1)); m10_prof_add(0u, 0x53d5e0u, _mt1 - _mt0); } }
 L_54e58a:
   /* 54e58a pop esi */ { uint32_t v = LD32(esp); esp += 4; esi = v; }
   /* 54e58b pop ebx */ { uint32_t v = LD32(esp); esp += 4; ebx = v; }
