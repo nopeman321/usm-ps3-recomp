@@ -122,32 +122,23 @@ L_502ab3:
 }
 
 void __attribute__((hot)) f_502ac0(Ctx* restrict c) {
-  uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
-  uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
-  (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
-  RC_RETSAVE;
-  RC_HIT(7043);
-  /* 502ac0 mov edx, dword ptr [esp + 8] */ edx = LD32((uint32_t)(esp + 0x8u));
-  /* 502ac4 mov eax, ecx */ eax = ecx;
-  /* 502ac6 push ebx */ { uint32_t v = ebx; esp -= 4; ST32(esp, v); }
-  /* 502ac7 push esi */ { uint32_t v = esi; esp -= 4; ST32(esp, v); }
-  /* 502ac8 mov esi, dword ptr [esp + 0xc] */ esi = LD32((uint32_t)(esp + 0xcu));
-  /* 502acc push edi */ { uint32_t v = edi; esp -= 4; ST32(esp, v); }
-  /* 502acd mov edi, dword ptr [eax + 0x184] */ edi = LD32((uint32_t)(eax + 0x184u));
-  /* 502ad3 mov ecx, edx */ ecx = edx;
-  /* 502ad5 mov ebx, ecx */ ebx = ecx;
-  /* 502ad7 shr ecx, 2 */ { uint32_t a = ecx, n = 0x2u & 31, r; if (n) { r = n < 32 ? a >> n : 0; cf = (a >> (n - 1)) & 1; of = ((a >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ecx = r; } }
-  /* 502ada rep movsd dword ptr es:[edi], dword ptr [esi] */ while (ecx) { ST32(edi, LD32(esi)); esi += 4; edi += 4; ecx--; }
-  /* 502adc mov ecx, ebx */ ecx = ebx;
-  /* 502ade and ecx, 3 */ { uint32_t a = ecx, b = 0x3u, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ecx = r; }
-  /* 502ae1 rep movsb byte ptr es:[edi], byte ptr [esi] */ while (ecx) { ST8(edi, LD8(esi)); esi += 1; edi += 1; ecx--; }
-  /* 502ae3 mov ecx, dword ptr [eax + 0x184] */ ecx = LD32((uint32_t)(eax + 0x184u));
-  /* 502ae9 pop edi */ { uint32_t v = LD32(esp); esp += 4; edi = v; }
-  /* 502aea add ecx, edx */ { uint32_t a = ecx, b = edx, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ecx = r; }
-  /* 502aec pop esi */ { uint32_t v = LD32(esp); esp += 4; esi = v; }
-  /* 502aed mov dword ptr [eax + 0x184], ecx */ ST32((uint32_t)(eax + 0x184u), ecx);
-  /* 502af3 pop ebx */ { uint32_t v = LD32(esp); esp += 4; ebx = v; }
-  /* 502af4 ret 8 */ c->target = LD32(esp); esp += 12; RC_RETCHK(ebx, 0x502ac0u); RC_RETCHK(ebp, 0x502ac0u); RC_RETCHK(esi, 0x502ac0u); RC_RETCHK(edi, 0x502ac0u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->esi = esi, c->edi = edi); return;
+  uint32_t self = c->ecx;
+  uint32_t src = LD32(c->esp + 4u);
+  uint32_t len = LD32(c->esp + 8u);
+  uint32_t dst = LD32(self + 0x184u);
+  if (len == 4u) {
+    ST32(dst, LD32(src));
+  } else if (len != 0u) {
+    memcpy((void*)RC_P(dst), (const void*)RC_P(src), len);
+  }
+  uint32_t ndst = dst + len;
+  ST32(self + 0x184u, ndst);
+  c->eax = self;
+  c->ecx = ndst;
+  c->edx = len;
+  c->target = LD32(c->esp);
+  c->esp += 12u;
+  return;
 }
 
 void f_502b00(Ctx* restrict c) {
