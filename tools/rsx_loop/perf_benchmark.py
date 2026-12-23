@@ -154,15 +154,17 @@ def main() -> int:
     press("Z", 200, "dismiss COMBAT dialog")
     t_z = time.monotonic()
     wait_until(t_z + 2.5)
-    press("Z", 200, "dismiss SPIDER-SENSE dialog")
-    wait_until(t_z + 6.5)
-    capture(f"{tag}-03-gameplay.png", "gameplay +6.5s")
-    wait_until(t_z + 14.0)
-    capture(f"{tag}-04-gameplay-later.png", "gameplay +14s")
-    wait_until(t_z + 22.0)
-    capture(f"{tag}-05-gameplay-steady.png", "gameplay +22s")
-    wait_until(t_z + 32.0)
-    capture(f"{tag}-06-gameplay-30s.png", "gameplay +32s")
+    press("Z", 220, "dismiss SPIDER-SENSE dialog")
+    wait_until(t_z + 5.5)
+    press("Z", 220, "confirm SPIDER-SENSE dismissed")
+    wait_until(t_z + 8.5)
+    capture(f"{tag}-03-gameplay.png", "gameplay +8.5s")
+    wait_until(t_z + 15.0)
+    capture(f"{tag}-04-gameplay-later.png", "gameplay +15s")
+    wait_until(t_z + 23.0)
+    capture(f"{tag}-05-gameplay-steady.png", "gameplay +23s")
+    wait_until(t_z + 33.0)
+    capture(f"{tag}-06-gameplay-30s.png", "gameplay +33s")
 
     stop_res = w.stop_own(pid)
     print("STOP:", json.dumps(stop_res), flush=True)
@@ -183,6 +185,12 @@ def main() -> int:
     print(f"=== HEARTBEATS ({len(hbs)}) ===", flush=True)
     for ln in hbs[-15:]:
         print(ln, flush=True)
+    log_p = vdir / "usm_boot.log"
+    if log_p.exists():
+        m8s = [ln for ln in log_p.read_text(encoding="utf-8", errors="replace").splitlines() if "m8[" in ln]
+        print(f"=== M8 BREAKDOWN ({len(m8s)}) ===", flush=True)
+        for ln in m8s[-12:]:
+            print(ln, flush=True)
 
     print(f"RUN_DIR={run_dir}", flush=True)
     return 0

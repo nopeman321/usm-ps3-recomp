@@ -687,6 +687,12 @@ static uint32_t g_np_tk_x100 = 0u, g_np_bd_x100 = 0u, g_np_ex_x100 = 0u;
 static uint32_t g_np_pt_x100 = 0u, g_np_an_x100 = 0u, g_np_rc_x100 = 0u;
 static uint32_t g_np_pt_cnt  = 0u;
 
+/* M8 sub-phase counters (written from recomp_100.c / recomp_106.c / native.c) */
+uint64_t g_m8_tb[10] = { 0ull };
+uint32_t g_m8_cnt[3] = { 0u };
+static uint32_t g_np_m8_x100[10] = { 0u };
+static uint32_t g_np_m8_cnt[3]   = { 0u };
+
 void native_perf_on_present(void) {
     uint64_t bd = (s_tb_wf > s_tb_wf_ex) ? (s_tb_wf - s_tb_wf_ex) : 0ull;
     uint64_t w_ex = __atomic_exchange_n(&g_pipe_w_tb_acc, 0ull, __ATOMIC_RELAXED);
@@ -698,6 +704,14 @@ void native_perf_on_present(void) {
     __atomic_store_n(&g_np_an_x100, (uint32_t)((s_tb_an * 100ull) / 79800ull), __ATOMIC_RELAXED);
     __atomic_store_n(&g_np_rc_x100, (uint32_t)((s_tb_rc * 100ull) / 79800ull), __ATOMIC_RELAXED);
     __atomic_store_n(&g_np_pt_cnt,  s_cnt_pt,                                  __ATOMIC_RELAXED);
+    for (int i = 0; i < 10; i++) {
+        __atomic_store_n(&g_np_m8_x100[i], (uint32_t)((g_m8_tb[i] * 100ull) / 79800ull), __ATOMIC_RELAXED);
+        g_m8_tb[i] = 0ull;
+    }
+    for (int i = 0; i < 3; i++) {
+        __atomic_store_n(&g_np_m8_cnt[i], g_m8_cnt[i], __ATOMIC_RELAXED);
+        g_m8_cnt[i] = 0u;
+    }
     s_tb_tk = s_tb_wf = s_tb_wf_ex = s_tb_ex = s_tb_pt = s_tb_an = s_tb_rc = 0ull;
     s_cnt_pt = 0u;
 }
@@ -711,6 +725,19 @@ void native_perf_get_stats(UsmNativePerf* out) {
     out->anim_ms       = (float)__atomic_load_n(&g_np_an_x100, __ATOMIC_RELAXED) * 0.01f;
     out->ring_ms       = (float)__atomic_load_n(&g_np_rc_x100, __ATOMIC_RELAXED) * 0.01f;
     out->part_emitters = __atomic_load_n(&g_np_pt_cnt, __ATOMIC_RELAXED);
+    out->b_5218_ms     = (float)__atomic_load_n(&g_np_m8_x100[0], __ATOMIC_RELAXED) * 0.01f;
+    out->b_6750_ms     = (float)__atomic_load_n(&g_np_m8_x100[1], __ATOMIC_RELAXED) * 0.01f;
+    out->b_sort_ms     = (float)__atomic_load_n(&g_np_m8_x100[2], __ATOMIC_RELAXED) * 0.01f;
+    out->b_af0_ms      = (float)__atomic_load_n(&g_np_m8_x100[3], __ATOMIC_RELAXED) * 0.01f;
+    out->b_b50_1_ms    = (float)__atomic_load_n(&g_np_m8_x100[4], __ATOMIC_RELAXED) * 0.01f;
+    out->b_2b2_ms      = (float)__atomic_load_n(&g_np_m8_x100[5], __ATOMIC_RELAXED) * 0.01f;
+    out->b_b50_2_ms    = (float)__atomic_load_n(&g_np_m8_x100[6], __ATOMIC_RELAXED) * 0.01f;
+    out->b_ex0_ms      = (float)__atomic_load_n(&g_np_m8_x100[7], __ATOMIC_RELAXED) * 0.01f;
+    out->ex_77d0_ms    = (float)__atomic_load_n(&g_np_m8_x100[8], __ATOMIC_RELAXED) * 0.01f;
+    out->b_73e7_ms     = (float)__atomic_load_n(&g_np_m8_x100[9], __ATOMIC_RELAXED) * 0.01f;
+    out->c_af0         = __atomic_load_n(&g_np_m8_cnt[0], __ATOMIC_RELAXED);
+    out->c_b50         = __atomic_load_n(&g_np_m8_cnt[1], __ATOMIC_RELAXED);
+    out->c_ex0         = __atomic_load_n(&g_np_m8_cnt[2], __ATOMIC_RELAXED);
 }
 
 /* -------------------------------------------------------------------------
@@ -1055,7 +1082,9 @@ void f_52b250(Ctx* restrict c) {
         g_pipe_why = "52b250";
         pipe_fence();
     }
+    uint64_t t0 = native_read_tb();
     fo_52b250(c);
+    g_m8_tb[5] += (native_read_tb() - t0);
 }
 
 void f_55a680(Ctx* restrict c) {
@@ -1129,7 +1158,10 @@ void f_76ea10(Ctx* restrict c) {
             g_pipe_why = "76ea10 (other)";
             pipe_fence();
         }
+        uint64_t t0 = native_read_tb();
+        g_m8_cnt[2]++;
         fo_76ea10(c);
+        g_m8_tb[7] += (native_read_tb() - t0);
         return;
     }
     uint64_t t0 = native_read_tb();

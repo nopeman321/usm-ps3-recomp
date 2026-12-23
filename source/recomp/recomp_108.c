@@ -4691,6 +4691,9 @@ L_77df9b:
 }
 
 void __attribute__((hot)) f_77dfb0(Ctx* restrict c) {
+  extern void native_sort_render_opaque(Ctx* restrict c);
+  native_sort_render_opaque(c);
+  return;
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -4811,6 +4814,9 @@ L_77e087:
 }
 
 void __attribute__((hot)) f_77e0a0(Ctx* restrict c) {
+  extern void native_sort_render_trans(Ctx* restrict c);
+  native_sort_render_trans(c);
+  return;
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;

@@ -918,6 +918,13 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
         rsxd.fp_s0_draws, rsxd.fp_s1_draws, rsxd.fp_full_draws,
         (double)np.tick_ms, (double)np.build_ms, (double)np.exec_ms,
         (double)np.part_ms, np.part_emitters, (double)np.anim_ms, (double)np.ring_ms);
+    telemetry_log(
+        "m8[%u] bd=5218:%.2f 6750:%.2f srt:%.2f af0:%.2f/%u b1:%.2f 2b2:%.2f b2:%.2f/%u e0:%.2f/%u 73e7:%.2f ex77d:%.2f\n",
+        hb_idx,
+        (double)np.b_5218_ms, (double)np.b_6750_ms, (double)np.b_sort_ms,
+        (double)np.b_af0_ms, np.c_af0, (double)np.b_b50_1_ms, (double)np.b_2b2_ms,
+        (double)np.b_b50_2_ms, np.c_b50, (double)np.b_ex0_ms, np.c_ex0,
+        (double)np.b_73e7_ms, (double)np.ex_77d0_ms);
 
     telemetry_dump_snapshot(USM_DIAG_PATH, "HEARTBEAT");
     if (hb_idx == 20u) {

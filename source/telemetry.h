@@ -118,6 +118,19 @@ typedef struct UsmNativePerf {
     float    anim_ms;
     float    ring_ms;
     uint32_t part_emitters;
+    float    b_5218_ms;
+    float    b_6750_ms;
+    float    b_sort_ms;
+    float    b_af0_ms;
+    float    b_b50_1_ms;
+    float    b_2b2_ms;
+    float    b_b50_2_ms;
+    float    b_ex0_ms;
+    float    b_73e7_ms;
+    float    ex_77d0_ms;
+    uint32_t c_af0;
+    uint32_t c_b50;
+    uint32_t c_ex0;
 } UsmNativePerf;
 
 void native_perf_get_stats(UsmNativePerf* out);
