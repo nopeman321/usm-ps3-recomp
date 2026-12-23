@@ -1318,8 +1318,8 @@ volatile uint32_t g_m10_sk_dvtx_last  = 0u;
 
 /* M14 per-frame skinned (pos, nrm) dedup cache: cel-outline & multi-pass reuse.
  * Keeps pre-extrusion BE (pos3, nrm3) floats + exact used_mask bone snapshot. */
-#define M11_SKCACHE_ENTRIES 48u
-#define M11_SKCACHE_MAX_V   13000u /* 13000 * 24 B = 312,000 B (~305 KB) */
+#define M11_SKCACHE_ENTRIES 32u
+#define M11_SKCACHE_MAX_V   12000u /* 12000 * 24 B = 288,000 B (~281 KB) */
 typedef struct M11SkEntry {
     uint64_t stream_key;
     uint32_t vb0_id, vb0_off, vbase, num_verts, bone_base, do_norm;

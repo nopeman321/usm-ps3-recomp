@@ -1997,3 +1997,281 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
     }
     ST32(0x93ad40u, rng);
 }
+
+/* M16: Native -O2 BE-safe port of f_535450 (distant prop/tree/grass cluster emitter).
+ * Collapses the 12-deep x87-emulated call chain:
+ *   f_535450 -> f_5bd430 -> fi_588db0 -> f_5629b0 -> f_770360 -> f_770230
+ *   -> f_76ee90 -> f_771210 -> f_770fb0 -> f_414360 -> f_507130 -> f_76f3e0
+ *   -> f_755520 -> f_770190 -> native_411f30/native_411fc0
+ * into one hoisted loop with a 512-entry trig LUT and early frustum cull. */
+static float    s_m16_sin[512];
+static float    s_m16_cos[512];
+static uint32_t s_m16_ang_key = 0u;
+
+void __attribute__((hot)) native_535450(Ctx* restrict c) {
+    uint32_t esp     = c->esp;
+    uint32_t elem    = LD32(esp + 0u);
+    uint32_t cam_pos = LD32(esp + 4u);
+    uint8_t  flag    = LD8(esp + 8u);
+
+    int32_t count = (int32_t)LD16(elem + 8u);
+    if (count <= 0) return;
+
+    uint32_t items = LD32(elem + 4u);
+    uint32_t mesh  = LD32(0x95c1d8u);
+    if (!items || !mesh) return;
+
+    uint32_t view = LD32(c->tls[4]);
+    if (!view) return;
+
+    float k_d44   = LDF32(0x870d44u);
+    float k_s0    = LDF32(0x922440u);
+    float k_s1    = LDF32(0x922444u);
+    float k_s2    = LDF32(0x922448u);
+    float k_ang   = LDF32(0x870f14u);
+    float k_rgb2  = LDF32(0x871938u) * 2.0f;
+    float max_d2  = LDF32(0x8899e8u);
+    float cam_x   = LDF32(cam_pos + 0u);
+    float cam_z   = LDF32(cam_pos + 8u);
+
+    /* Cache sin/cos for the 512 possible integer angles (raw_ang in 0..511). */
+    uint32_t ang_bits;
+    memcpy(&ang_bits, &k_ang, 4);
+    if (__builtin_expect(s_m16_ang_key != ang_bits, 0)) {
+        for (uint32_t a = 0u; a < 512u; a++) {
+            float rad = (float)(int32_t)a * k_ang;
+            s_m16_sin[a] = sinf(rad);
+            s_m16_cos[a] = cosf(rad);
+        }
+        s_m16_ang_key = ang_bits;
+    }
+
+    /* Hoist mesh fields */
+    float    bs[4]       = { LDF32(mesh + 0x20u), LDF32(mesh + 0x24u), LDF32(mesh + 0x28u), LDF32(mesh + 0x2cu) };
+    float    mesh_r      = LDF32(mesh + 0x30u);
+    uint32_t mesh_18     = LD32(mesh + 0x18u);
+    uint32_t mesh_1c     = LD32(mesh + 0x1cu);
+    uint32_t mesh_sub_n  = LD32(mesh + 0x08u);
+    uint32_t mesh_sub_p  = LD32(mesh + 0x0cu);
+    uint32_t mesh_34     = LD32(mesh + 0x34u);
+    uint32_t mesh_3c     = LD32(mesh + 0x3cu);
+    uint32_t bit_cnt     = LD32(0x971e8cu);
+    uint32_t bit_idx     = LD32(0x971e94u);
+    uint32_t bit_mask    = 1u << (bit_idx & 31u);
+    uint32_t frame_cnt   = LD32(c->tls[5]);
+    int      bs_xz_zero  = (fabsf(bs[0]) < 1e-6f && fabsf(bs[2]) < 1e-6f);
+
+    /* Hoist 6 frustum planes from view + 0x2ac (plane i: +0x00 nx, +0x04 ny, +0x08 nz, +0x0c d). */
+    float pl[6][4];
+    for (uint32_t p = 0u; p < 6u; p++) {
+        uint32_t pa = view + 0x2acu + p * 0x10u;
+        pl[p][0] = LDF32(pa + 0x00u);
+        pl[p][1] = LDF32(pa + 0x04u);
+        pl[p][2] = LDF32(pa + 0x08u);
+        pl[p][3] = LDF32(pa + 0x0cu);
+    }
+
+    /* Hoist view-projection matrix (view + 0x18c) and LOD view matrix (view + 0x14c). */
+    float vp[16];
+    float vm[16];
+    ldv_n(vp, view + 0x18cu, 16);
+    if (mesh_18) ldv_n(vm, view + 0x14cu, 16);
+
+    uint32_t flags_dirty = 0u;
+    for (int32_t i = count - 1; i >= 0; i--) {
+        uint32_t esi = items + (uint32_t)i * 24u;
+        float pos_x = LDF32(esi + 0x00u);
+        float pos_z = LDF32(esi + 0x08u);
+        if (flag == 0u) {
+            float dx = cam_x - pos_x;
+            float dz = cam_z - pos_z;
+            if (dx * dx + dz * dz <= max_d2) continue;
+        }
+
+        float h     = (float)(int32_t)LD16(esi + 0x0eu) * k_d44;
+        float pos_y = h + LDF32(esi + 0x04u);
+        float sx    = h * k_s0;
+        float sy    = ((float)(int32_t)LD8(esi + 0x10u) * k_d44) * k_s1;
+        float sz    = ((float)(int32_t)LD8(esi + 0x11u) * k_d44) * k_s2;
+
+        float abs_x = fabsf(sx), abs_y = fabsf(sy), abs_z = fabsf(sz);
+        float max_s = (abs_y > abs_z) ? abs_y : abs_z;
+        if (abs_x > max_s) max_s = abs_x;
+        float s_rad = mesh_r * max_s;
+        flags_dirty = 1u;
+
+        /* Fast frustum cull before allocating scratch or computing matrix */
+        uint32_t raw_ang = (uint32_t)LD8(esi + 0x13u) + ((LD8(esi + 0x12u) & 0x10u) ? 256u : 0u);
+        float sn = 0.0f, cs = 1.0f;
+        float wx, wy, wz;
+        if (bs_xz_zero) {
+            wx = pos_x;
+            wy = pos_y + sy * bs[1];
+            wz = pos_z;
+        } else {
+            sn = s_m16_sin[raw_ang & 511u];
+            cs = s_m16_cos[raw_ang & 511u];
+            wx = pos_x + (cs * sx) * bs[0] + (-sn * sz) * bs[2];
+            wy = pos_y + sy * bs[1];
+            wz = pos_z + (sn * sx) * bs[0] + (cs * sz) * bs[2];
+        }
+
+        int culled = 0;
+        for (uint32_t p = 0u; p < 6u; p++) {
+            float d = wx * pl[p][0] + wy * pl[p][1] + wz * pl[p][2] - pl[p][3] + s_rad;
+            if (d < 0.0f) { culled = 1; break; }
+        }
+        if (culled) continue;
+
+        if (bs_xz_zero) {
+            sn = s_m16_sin[raw_ang & 511u];
+            cs = s_m16_cos[raw_ang & 511u];
+        }
+
+        /* Handle rare pending-state flush in f_76aba0(0) */
+        if (__builtin_expect(LD8(view + 0x3e4u) != 0u, 0)) {
+            extern void f_76aba0(Ctx*);
+            c->esp -= 4u; ST32(c->esp, 0u);
+            c->esp -= 4u; ST32(c->esp, 0x7703f6u);
+            f_76aba0(c);
+            c->esp += 4u;
+            /* Refresh view matrices/planes if f_76aba0 changed them */
+            ldv_n(vp, view + 0x18cu, 16);
+            if (mesh_18) ldv_n(vm, view + 0x14cu, 16);
+            for (uint32_t p = 0u; p < 6u; p++) {
+                uint32_t pa = view + 0x2acu + p * 0x10u;
+                pl[p][0] = LDF32(pa + 0x00u); pl[p][1] = LDF32(pa + 0x04u);
+                pl[p][2] = LDF32(pa + 0x08u); pl[p][3] = LDF32(pa + 0x0cu);
+            }
+        }
+
+        /* Scratch allocs matching f_535450 */
+        uint32_t tls0 = LD32(c->tls[0]);
+        uint32_t alloc_a = (tls0 + 7u) & 0xfffffff8u;
+        tls0 = alloc_a + bit_cnt * 4u + 8u;
+        uint32_t alloc_b = (tls0 + 0xfu) & 0xfffffff0u;
+        tls0 = alloc_b + 0x10u;
+        ST32(c->tls[0], tls0);
+
+        uint16_t col16 = LD16(esi + 0x0cu);
+        float cr = (float)((col16 & 0x1fu) << 3) * k_rgb2;
+        float cg = (float)((col16 >> 2) & 0xf8u) * k_rgb2;
+        float cb = (float)((col16 >> 7) & 0xf8u) * k_rgb2;
+        float ca = (float)((col16 >> 8) & 0x80u) * k_rgb2;
+        STF32(alloc_b + 0x00u, cr);
+        STF32(alloc_b + 0x04u, cg);
+        STF32(alloc_b + 0x08u, cb);
+        STF32(alloc_b + 0x0cu, ca);
+
+        ST32(alloc_a + 0x00u, bit_mask);
+        ST32(alloc_a + 0x04u, 0u);
+        ST32(alloc_a + 0x08u + bit_idx * 4u, alloc_b);
+
+        /* LOD selection (f_770190) */
+        uint32_t lod_mesh = mesh;
+        if (mesh_18) {
+            float vz = vm[14] + vm[2] * wx + vm[6] * wy + vm[10] * wz;
+            for (int32_t k = (int32_t)mesh_18 - 1; k >= 0; k--) {
+                if (vz > LDF32(mesh_1c + (uint32_t)k * 8u + 4u)) {
+                    lod_mesh = LD32(mesh_1c + (uint32_t)k * 8u);
+                    break;
+                }
+            }
+        }
+
+        /* Scaled world matrix (sparse Y-rotation * scale + translation) */
+        float s0x = cs * sx, s0z = sn * sx;
+        float s2x = -sn * sz, s2z = cs * sz;
+        float r0[4] = { s0x, 0.0f, s0z, 0.0f };
+        float r1[4] = { 0.0f, sy,  0.0f, 0.0f };
+        float r2[4] = { s2x, 0.0f, s2z, 0.0f };
+        float r3[4] = { pos_x, pos_y, pos_z, 1.0f };
+
+        /* mvp = transpose(smat * vp) matching f_507130 */
+        float mr[16];
+        dir3(mr + 0,  vp, vp + 4, vp + 8, r0);
+        dir3(mr + 4,  vp, vp + 4, vp + 8, r1);
+        dir3(mr + 8,  vp, vp + 4, vp + 8, r2);
+        pt3 (mr + 12, vp, vp + 4, vp + 8, vp + 12, r3);
+
+        /* Allocate draw node (64-byte aligned, 0x98 bytes) + params copy (0x20 bytes) */
+        uint32_t orig_tls0 = tls0;
+        uint32_t node = (orig_tls0 + 0x3fu) & 0xffffffc0u;
+        uint32_t pcpy = (node + 0x98u + 0xfu) & 0xfffffff0u;
+        ST32(c->tls[0], pcpy + 0x20u);
+
+        stv4(node + 0x00u, r0);
+        stv4(node + 0x10u, r1);
+        stv4(node + 0x20u, r2);
+        stv4(node + 0x30u, r3);
+
+        for (uint32_t j = 0u; j < 4u; j++) {
+            float tc[4] = { mr[j], mr[4u + j], mr[8u + j], mr[12u + j] };
+            stv4(node + 0x40u + j * 16u, tc);
+        }
+
+        ST32(node + 0x80u, 0u);
+        ST32(node + 0x84u, 0u);
+        ST32(node + 0x88u, lod_mesh);
+        ST32(node + 0x8cu, alloc_a);
+        ST32(node + 0x90u, pcpy);
+        ST32(node + 0x94u, orig_tls0);
+
+        ST32(pcpy + 0x00u, 2u);
+        ST32(pcpy + 0x04u, 0u);
+        ST32(pcpy + 0x08u, 0u);
+        ST32(pcpy + 0x0cu, 0u);
+        STF32(pcpy + 0x10u, sx);
+        STF32(pcpy + 0x14u, sy);
+        STF32(pcpy + 0x18u, sz);
+        ST32(pcpy + 0x1cu, 0x3f800000u);
+
+        /* Enqueue submeshes */
+        uint32_t cnt_sub = 0u;
+        for (uint32_t s = 0u; s < mesh_sub_n; s++) {
+            uint32_t sub = LD32(mesh_sub_p + s * 8u + 4u);
+            cnt_sub += LD32(sub + 0x38u);
+            uint32_t edx_p = LD32(sub + 0x04u);
+            uint32_t ecx_p = LD32(edx_p + 0x04u);
+            uint32_t vt    = LD32(ecx_p);
+            uint32_t fn    = LD32(vt + 0x08u);
+            if (__builtin_expect(fn == 0x411f30u || fn == 0x411fc0u, 1)) {
+                uint32_t en = (LD32(c->tls[0]) + 0xfu) & 0xfffffff0u;
+                ST32(c->tls[0], en + 0x18u);
+                if (fn == 0x411f30u) {
+                    ST32(en + 0x00u, 0x87193cu);
+                    ST32(en + 0x08u, 1u);
+                    ST32(en + 0x0cu, node);
+                    ST32(en + 0x10u, sub);
+                    ST32(en + 0x14u, edx_p);
+                } else {
+                    ST32(en + 0x00u, 0x871948u);
+                    ST32(en + 0x08u, 0u);
+                    ST32(en + 0x0cu, node);
+                    ST32(en + 0x10u, sub);
+                    ST32(en + 0x14u, edx_p ? (edx_p - 4u) : 0u);
+                }
+                uint32_t head = LD32(view + 0x340u);
+                ST32(en + 0x04u, head);
+                ST32(view + 0x340u, en);
+                ST32(view + 0x348u, LD32(view + 0x348u) + 1u);
+            } else {
+                uint32_t sv_esp = c->esp;
+                c->ecx = ecx_p;
+                c->edx = edx_p;
+                c->esp -= 4u; ST32(c->esp, edx_p);
+                c->esp -= 4u; ST32(c->esp, sub);
+                c->esp -= 4u; ST32(c->esp, node);
+                rc_call(c, fn, 0x77058eu);
+                c->esp = sv_esp;
+            }
+        }
+        ST32(c->tls[11] + 4u, LD32(c->tls[11] + 4u) + cnt_sub);
+        ST32(c->tls[11] + 0u, LD32(c->tls[11] + 0u) + mesh_3c);
+        if (mesh_34) ST32(mesh_34 + 0x144u, frame_cnt);
+    }
+
+    if (flags_dirty) {
+        ST32(0x9728f8u, LD32(0x9728f8u) | 1u);
+    }
+}
