@@ -12980,55 +12980,51 @@ L_771ab0:
 }
 
 void __attribute__((hot)) f_771af0(Ctx* restrict c) {
-  uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
-  uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
-  (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
-  RC_RETSAVE;
-  RC_HIT(23536);
-  /* 771af0 push esi */ { uint32_t v = esi; esp -= 4; ST32(esp, v); }
-  /* 771af1 mov esi, dword ptr [esp + 8] */ esi = LD32((uint32_t)(esp + 0x8u));
-  /* 771af5 mov ecx, dword ptr [esi + 0x48] */ ecx = LD32((uint32_t)(esi + 0x48u));
-  /* 771af8 mov eax, dword ptr [esi + 0x4c] */ eax = LD32((uint32_t)(esi + 0x4cu));
-  /* 771afb xor edx, edx */ { uint32_t a = edx, b = edx, r; r = a ^ b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); edx = r; }
-  /* 771afd div ecx */ { uint64_t n = ((uint64_t)edx << 32) | eax; uint32_t d = ecx; eax = (uint32_t)(n / d); edx = (uint32_t)(n % d); }
-  /* 771aff push ecx */ { uint32_t v = ecx; esp -= 4; ST32(esp, v); }
-  /* 771b00 push 0 */ { uint32_t v = 0x0u; esp -= 4; ST32(esp, v); }
-  /* 771b02 mov dword ptr [0x9729b0], eax */ ST32((uint32_t)(0x9729b0u), eax);
-  /* 771b07 mov ecx, dword ptr [esi + 0x44] */ ecx = LD32((uint32_t)(esi + 0x44u));
-  /* 771b0a mov eax, dword ptr [0x971f94] */ eax = LD32((uint32_t)(0x971f94u));
-  /* 771b0f mov edx, dword ptr [eax] */ edx = LD32((uint32_t)(eax));
-  /* 771b11 push ecx */ { uint32_t v = ecx; esp -= 4; ST32(esp, v); }
-  /* 771b12 push 0 */ { uint32_t v = 0x0u; esp -= 4; ST32(esp, v); }
-  /* 771b14 push eax */ { uint32_t v = eax; esp -= 4; ST32(esp, v); }
-  /* 771b15 call dword ptr [edx + 0x190] */ { uint32_t t = LD32((uint32_t)(edx + 0x190u)); SYNC_OUT_SEL(c->esp = esp, c->ecx = ecx, c->edx = edx, RC_POISON(eax), RC_POISON(ebx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); rc_call(c, t, 0x771b1bu); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx); }
-  /* 771b1b mov edx, dword ptr [esi + 0x44] */ edx = LD32((uint32_t)(esi + 0x44u));
-  /* 771b1e mov dword ptr [0x972964], edx */ ST32((uint32_t)(0x972964u), edx);
-  /* 771b24 mov eax, dword ptr [esi + 0x2c] */ eax = LD32((uint32_t)(esi + 0x2cu));
-  /* 771b27 test eax, eax */ { uint32_t a = eax, b = eax, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
-  /* 771b29 je 0x771b46 */ if (zf) { goto L_771b46; }
-  /* 771b2b mov ecx, dword ptr [esi + 0x38] */ ecx = LD32((uint32_t)(esi + 0x38u));
-  /* 771b2e mov edx, dword ptr [esi + 0x58] */ edx = LD32((uint32_t)(esi + 0x58u));
-  /* 771b31 push ecx */ { uint32_t v = ecx; esp -= 4; ST32(esp, v); }
-  /* 771b32 mov ecx, dword ptr [esi + 0x28] */ ecx = LD32((uint32_t)(esi + 0x28u));
-  /* 771b35 push eax */ { uint32_t v = eax; esp -= 4; ST32(esp, v); }
-  /* 771b36 mov eax, dword ptr [esi + 0x34] */ eax = LD32((uint32_t)(esi + 0x34u));
-  /* 771b39 push edx */ { uint32_t v = edx; esp -= 4; ST32(esp, v); }
-  /* 771b3a push eax */ { uint32_t v = eax; esp -= 4; ST32(esp, v); }
-  /* 771b3b push ecx */ { uint32_t v = ecx; esp -= 4; ST32(esp, v); }
-  /* 771b3c call 0x7719d0 */ SYNC_OUT_SEL(c->esp = esp, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->edi = edi, RC_POISON(eax), RC_POISON(ecx), RC_POISON(esi)); if (RC_ON(23534)) { c->esp -= 4; ST32(c->esp, 0x771b41u); f_7719d0(c); RC_CHECKRET(0x771b41u, 0x7719d0u, 0x771b41u); } else rc_native(c, 0x7719d0u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, edi = c->edi);
-  /* 771b41 add esp, 0x14 */ { uint32_t a = esp, b = 0x14u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
-  /* 771b44 pop esi */ { uint32_t v = LD32(esp); esp += 4; esi = v; }
-  /* 771b45 ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(esi, 0x771af0u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi); return;
-L_771b46:
-  /* 771b46 mov edx, dword ptr [esi + 0x38] */ edx = LD32((uint32_t)(esi + 0x38u));
-  /* 771b49 mov eax, dword ptr [esi + 0x28] */ eax = LD32((uint32_t)(esi + 0x28u));
-  /* 771b4c push edx */ { uint32_t v = edx; esp -= 4; ST32(esp, v); }
-  /* 771b4d push 0 */ { uint32_t v = 0x0u; esp -= 4; ST32(esp, v); }
-  /* 771b4f push eax */ { uint32_t v = eax; esp -= 4; ST32(esp, v); }
-  /* 771b50 call 0x771a70 */ SYNC_OUT_SEL(c->esp = esp, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi, RC_POISON(eax), RC_POISON(ecx)); if (RC_ON(23535)) { c->esp -= 4; ST32(c->esp, 0x771b55u); f_771a70(c); RC_CHECKRET(0x771b55u, 0x771a70u, 0x771b55u); } else rc_native(c, 0x771a70u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, ebp = c->ebp, esi = c->esi, edi = c->edi);
-  /* 771b55 add esp, 0xc */ { uint32_t a = esp, b = 0xcu, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
-  /* 771b58 pop esi */ { uint32_t v = LD32(esp); esp += 4; esi = v; }
-  /* 771b59 ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(esi, 0x771af0u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi); return;
+  uint32_t esp0 = c->esp;
+  uint32_t s_esi = c->esi;
+  uint32_t mesh = LD32(esp0 + 0x04u);
+  uint32_t stride = LD32(mesh + 0x48u);
+  uint32_t vb_sz  = LD32(mesh + 0x4cu);
+  uint32_t nv     = vb_sz / stride;
+  ST32(0x9729b0u, nv);
+  uint32_t vb = LD32(mesh + 0x44u);
+  uint32_t dev = LD32(0x971f94u);
+  uint32_t vt  = LD32(dev);
+  uint32_t call0 = esp0 - 0x18u;
+  /* rc_call pushes ret_addr internally: place args starting at call0 + 0u! */
+  ST32(call0 + 0x00u, dev);
+  ST32(call0 + 0x04u, 0u);
+  ST32(call0 + 0x08u, vb);
+  ST32(call0 + 0x0cu, 0u);
+  ST32(call0 + 0x10u, stride);
+  c->esp = call0;
+  c->ecx = vb;
+  c->edx = vt;
+  rc_call(c, LD32(vt + 0x190u), 0x771b1bu);
+  ST32(0x972964u, LD32(mesh + 0x44u));
+  uint32_t n_idx = LD32(mesh + 0x2cu);
+  if (n_idx) {
+    uint32_t cd = esp0 - 0x18u;
+    ST32(cd + 0x00u, LD32(mesh + 0x28u));
+    ST32(cd + 0x04u, LD32(mesh + 0x34u));
+    ST32(cd + 0x08u, LD32(mesh + 0x58u));
+    ST32(cd + 0x0cu, n_idx);
+    ST32(cd + 0x10u, LD32(mesh + 0x38u));
+    c->esp = cd - 4u;
+    ST32(c->esp, 0x771b41u);
+    f_7719d0(c);
+  } else {
+    uint32_t cd = esp0 - 0x10u;
+    ST32(cd + 0x00u, LD32(mesh + 0x28u));
+    ST32(cd + 0x04u, 0u);
+    ST32(cd + 0x08u, LD32(mesh + 0x38u));
+    c->esp = cd - 4u;
+    ST32(c->esp, 0x771b55u);
+    f_771a70(c);
+  }
+  c->esi = s_esi;
+  c->target = LD32(esp0);
+  c->esp = esp0 + 4u;
 }
 
 void f_771b60(Ctx* restrict c) {

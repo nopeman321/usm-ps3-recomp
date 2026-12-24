@@ -1701,6 +1701,16 @@ static inline void pt_lerp4(float out[4], uint32_t tb, float t,
     int32_t i = (int32_t)tl_f32(x);
     float f = x - (float)i;
     uint32_t a = tb + (uint32_t)i * 16u;
+    uintptr_t p = RC_P(a);
+    if (__builtin_expect((p & 3u) == 0u, 1)) {
+        const uint32_t* s = (const uint32_t*)p;
+        for (int k = 0; k < 4; k++) {
+            float v0 = bswap_u32_to_f32(s[k]);
+            float v1 = bswap_u32_to_f32(s[k + 4]);
+            out[k] = (v1 - v0) * f + v0;
+        }
+        return;
+    }
     for (int k = 0; k < 4; k++) {
         float v0 = LDF32(a + 4u * (uint32_t)k);
         float v1 = LDF32(a + 16u + 4u * (uint32_t)k);
@@ -1759,8 +1769,23 @@ static inline uint32_t pt_alloc_quad_slow(Ctx* restrict c, const float col[4],
     return ret;
 }
 
+static inline void pt_stf32_aligned(uint32_t* d, float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    *d = __builtin_bswap32(u);
+}
+
 static inline void pt_pack_comp_vert(uint32_t dst, const float v[3],
                                      uint32_t u, uint32_t fr) {
+    uintptr_t p = RC_P(dst);
+    if (__builtin_expect((p & 3u) == 0u, 1)) {
+        uint16_t* h = (uint16_t*)p;
+        h[0] = __builtin_bswap16((uint16_t)tl_f32(v[0]));
+        h[1] = __builtin_bswap16((uint16_t)tl_f32(v[1]));
+        h[2] = __builtin_bswap16((uint16_t)tl_f32(v[2]));
+        h[3] = __builtin_bswap16((uint16_t)((fr << 4) | (u & 15u)));
+        return;
+    }
     ST16(dst + 0u, (uint16_t)tl_f32(v[0]));
     ST16(dst + 2u, (uint16_t)tl_f32(v[1]));
     ST16(dst + 4u, (uint16_t)tl_f32(v[2]));
@@ -1769,6 +1794,16 @@ static inline void pt_pack_comp_vert(uint32_t dst, const float v[3],
 
 static inline void pt_pack_full_vert(uint32_t dst, const float v[3],
                                      float u, float vv) {
+    uintptr_t p = RC_P(dst);
+    if (__builtin_expect((p & 3u) == 0u, 1)) {
+        uint32_t* d = (uint32_t*)p;
+        pt_stf32_aligned(&d[0], v[0]);
+        pt_stf32_aligned(&d[1], v[1]);
+        pt_stf32_aligned(&d[2], v[2]);
+        pt_stf32_aligned(&d[4], u);
+        pt_stf32_aligned(&d[5], vv);
+        return;
+    }
     STF32(dst + 0u,  v[0]);
     STF32(dst + 4u,  v[1]);
     STF32(dst + 8u,  v[2]);
