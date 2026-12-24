@@ -1,6 +1,8 @@
 #include "recomp.h"
 
 __attribute__((weak)) void f_401110(Ctx* restrict c) { fo_401110(c); }
+__attribute__((weak)) void f_41f890(Ctx* restrict c) { fo_41f890(c); }
+__attribute__((weak)) void f_4209c0(Ctx* restrict c) { fo_4209c0(c); }
 __attribute__((weak)) void f_411a50(Ctx* restrict c) { fo_411a50(c); }
 __attribute__((weak)) void f_411ac0(Ctx* restrict c) { fo_411ac0(c); }
 __attribute__((weak)) void f_4126e0(Ctx* restrict c) { fo_4126e0(c); }
@@ -19,6 +21,9 @@ __attribute__((weak)) void f_507130(Ctx* restrict c) { fo_507130(c); }
 __attribute__((weak)) void f_509d70(Ctx* restrict c) { fo_509d70(c); }
 __attribute__((weak)) void f_52b250(Ctx* restrict c) { fo_52b250(c); }
 __attribute__((weak)) void f_55a680(Ctx* restrict c) { fo_55a680(c); }
+__attribute__((weak)) void f_5b87e0(Ctx* restrict c) { fo_5b87e0(c); }
+__attribute__((weak)) void f_5b87f0(Ctx* restrict c) { fo_5b87f0(c); }
+__attribute__((weak)) void f_5b8830(Ctx* restrict c) { fo_5b8830(c); }
 __attribute__((weak)) void f_55f6c0(Ctx* restrict c) { fo_55f6c0(c); }
 __attribute__((weak)) void f_55d780(Ctx* restrict c) { fo_55d780(c); }
 __attribute__((weak)) void f_59dca0(Ctx* restrict c) { fo_59dca0(c); }

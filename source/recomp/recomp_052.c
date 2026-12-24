@@ -3164,7 +3164,7 @@ void f_5b87d0(Ctx* restrict c) {
   /* 5b87dc ret 8 */ c->target = LD32(esp); esp += 12; RC_RETCHK(ecx, 0x5b87d0u); RC_RETCHK(ebx, 0x5b87d0u); RC_RETCHK(ebp, 0x5b87d0u); RC_RETCHK(esi, 0x5b87d0u); RC_RETCHK(edi, 0x5b87d0u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->edx = edx); return;
 }
 
-void __attribute__((hot)) f_5b87e0(Ctx* restrict c) {
+void __attribute__((hot)) fo_5b87e0(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -3175,7 +3175,7 @@ void __attribute__((hot)) f_5b87e0(Ctx* restrict c) {
   /* 5b87e8 ret 4 */ c->target = LD32(esp); esp += 8; RC_RETCHK(ecx, 0x5b87e0u); RC_RETCHK(edx, 0x5b87e0u); RC_RETCHK(ebx, 0x5b87e0u); RC_RETCHK(ebp, 0x5b87e0u); RC_RETCHK(esi, 0x5b87e0u); RC_RETCHK(edi, 0x5b87e0u); SYNC_RET_SEL(c->esp = esp, c->eax = eax); return;
 }
 
-void f_5b87f0(Ctx* restrict c) {
+void fo_5b87f0(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -3204,7 +3204,7 @@ void f_5b8810(Ctx* restrict c) {
   /* 5b881f ret 8 */ c->target = LD32(esp); esp += 12; RC_RETCHK(ecx, 0x5b8810u); RC_RETCHK(ebx, 0x5b8810u); RC_RETCHK(ebp, 0x5b8810u); RC_RETCHK(esi, 0x5b8810u); RC_RETCHK(edi, 0x5b8810u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->edx = edx); return;
 }
 
-void __attribute__((hot)) f_5b8830(Ctx* restrict c) {
+void __attribute__((hot)) fo_5b8830(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -9927,4 +9927,3 @@ L_5bc62d:
   /* 5bc62e pop esi */ { uint32_t v = LD32(esp); esp += 4; esi = v; }
   /* 5bc62f ret 4 */ c->target = LD32(esp); esp += 8; RC_RETCHK(ebx, 0x5bc600u); RC_RETCHK(ebp, 0x5bc600u); RC_RETCHK(esi, 0x5bc600u); RC_RETCHK(edi, 0x5bc600u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->esi = esi, c->edi = edi); return;
 }
-

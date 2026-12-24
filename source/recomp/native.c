@@ -39,6 +39,11 @@ extern void     fo_76dc70(Ctx* restrict c);
 extern void     fo_76dba0(Ctx* restrict c);
 extern void     fo_7754b0(Ctx* restrict c);
 extern void     fo_55f6c0(Ctx* restrict c);
+extern void     fo_41f890(Ctx* restrict c);
+extern void     fo_4209c0(Ctx* restrict c);
+extern void     fo_5b87e0(Ctx* restrict c);
+extern void     fo_5b87f0(Ctx* restrict c);
+extern void     fo_5b8830(Ctx* restrict c);
 
 /* =========================================================================
  * Mode 3 Parallel PPU EXEC Worker State (Big-Endian Safe, Guest-Arena Tables)
@@ -787,6 +792,47 @@ void __attribute__((hot)) f_55f6c0(Ctx* restrict c) {
     c->eax = out;
     c->ecx = B(r2);
     c->edx = B(r1);
+    ret_pop(c, 4u);
+}
+
+/* M32: native tiny helpers called repeatedly from f_552f50 / f_54e1b0. */
+void __attribute__((hot)) f_41f890(Ctx* restrict c) {
+    ret_pop(c, 4u);
+}
+
+void __attribute__((hot)) f_4209c0(Ctx* restrict c) {
+    uint32_t sp = c->esp;
+    c->esp = sp - 4u;
+    ST32(c->esp, 0x4209c5u);
+    f_41f970(c);
+    c->esp = sp;
+    ST32(0x957cecu, LD32(0x957cecu) - 1u);
+    c->target = LD32(sp);
+    c->esp = sp + 8u;
+}
+
+void __attribute__((hot)) f_5b87e0(Ctx* restrict c) {
+    uint32_t sp = c->esp;
+    uint32_t p = LD32(sp + 4u);
+    c->eax = (p & 0xffffff00u) | LD8(p + c->ecx + 4u);
+    ret_pop(c, 4u);
+}
+
+void __attribute__((hot)) f_5b87f0(Ctx* restrict c) {
+    uint32_t sp = c->esp;
+    uint32_t p = LD32(sp + 4u);
+    uint32_t b = LD8(p + c->ecx + 4u);
+    uint32_t d = (b == 1u) ? 0u : 1u;
+    ST8(p + c->ecx + 4u, d);
+    c->eax = p;
+    c->edx = d;
+    ret_pop(c, 4u);
+}
+
+void __attribute__((hot)) f_5b8830(Ctx* restrict c) {
+    uint32_t sp = c->esp;
+    uint32_t i = LD32(sp + 4u);
+    c->eax = LD32(c->ecx + i * 4u + 0x17cu);
     ret_pop(c, 4u);
 }
 

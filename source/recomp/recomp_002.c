@@ -16495,7 +16495,7 @@ void __attribute__((hot)) f_41f880(Ctx* restrict c) {
   /* 41f880 ret 8 */ c->target = LD32(esp); esp += 12; RC_RETCHK(eax, 0x41f880u); RC_RETCHK(ecx, 0x41f880u); RC_RETCHK(edx, 0x41f880u); RC_RETCHK(ebx, 0x41f880u); RC_RETCHK(ebp, 0x41f880u); RC_RETCHK(esi, 0x41f880u); RC_RETCHK(edi, 0x41f880u); SYNC_RET_SEL(c->esp = esp, c->eax = eax); return;
 }
 
-void __attribute__((hot)) f_41f890(Ctx* restrict c) {
+void __attribute__((hot)) fo_41f890(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -17794,4 +17794,3 @@ L_42019c:
   /* 4201b8 mov dword ptr [ebx], eax */ ST32((uint32_t)(ebx), eax);
   /* 4201ba jmp 0x42015b */ BARRIER; goto L_42015b;
 }
-
