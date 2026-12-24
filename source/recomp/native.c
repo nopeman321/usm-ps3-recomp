@@ -2188,18 +2188,21 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
     uint32_t q_head = LD32(0x97163cu + 0x10u);
     uint32_t q_tail = LD32(0x97163cu + 0x14u);
     uint32_t q_buf  = LD32(0x97163cu + 0x18u);
+    const int cache_lut = ((uint64_t)count * (uint32_t)n_sub_base) >= 16u;
     float col_lut[8][4], sz_lut[8][4];
-    for (uint32_t r = 0u; r < 8u; r++) {
-        for (uint32_t k = 0u; k < 4u; k++) {
-            col_lut[r][k] = LDF32(em + 0x60u + r * 16u + k * 4u);
-            sz_lut[r][k]  = LDF32(em + 0x210u + r * 16u + k * 4u);
-        }
-    }
     float cl_lut[17][4], sl_lut[17][4];
-    for (uint32_t r = 0u; r < 17u; r++) {
-        for (uint32_t k = 0u; k < 4u; k++) {
-            cl_lut[r][k] = LDF32(em + 0x0e0u + r * 16u + k * 4u);
-            sl_lut[r][k] = LDF32(em + 0x290u + r * 16u + k * 4u);
+    if (cache_lut) {
+        for (uint32_t r = 0u; r < 8u; r++) {
+            for (uint32_t k = 0u; k < 4u; k++) {
+                col_lut[r][k] = LDF32(em + 0x60u + r * 16u + k * 4u);
+                sz_lut[r][k]  = LDF32(em + 0x210u + r * 16u + k * 4u);
+            }
+        }
+        for (uint32_t r = 0u; r < 17u; r++) {
+            for (uint32_t k = 0u; k < 4u; k++) {
+                cl_lut[r][k] = LDF32(em + 0x0e0u + r * 16u + k * 4u);
+                sl_lut[r][k] = LDF32(em + 0x290u + r * 16u + k * 4u);
+            }
         }
     }
     float sin_mul[2], sin_c3[2], sin_c5[2], sin_c7[2];
@@ -2234,15 +2237,27 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
         float spin_v = p_spin ? LDF32(p_spin) : 0.0f;
 
         float c_lerp[4], s_lerp[4];
-        pt_lerp4_cached(c_lerp, cl_lut, em + 0x0e0u, age, lp_lo, lp_hi, lp_scale);
-        pt_lerp4_cached(s_lerp, sl_lut, em + 0x290u, age, lp_lo, lp_hi, lp_scale);
+        if (cache_lut) {
+            pt_lerp4_cached(c_lerp, cl_lut, em + 0x0e0u, age, lp_lo, lp_hi, lp_scale);
+            pt_lerp4_cached(s_lerp, sl_lut, em + 0x290u, age, lp_lo, lp_hi, lp_scale);
+        } else {
+            pt_lerp4(c_lerp, em + 0x0e0u, age, lp_lo, lp_hi, lp_scale);
+            pt_lerp4(s_lerp, em + 0x290u, age, lp_lo, lp_hi, lp_scale);
+        }
 
         for (int32_t sub = n_sub_base; sub > 0; sub--) {
             rng = rng * 0x41c64e6du + 0x3039u;
             uint32_t rc_row = rng >> 29;
             float col[4];
-            for (int k = 0; k < 4; k++) {
-                col[k] = v_col[k] * col_lut[rc_row][k] * c_lerp[k];
+            if (cache_lut) {
+                for (int k = 0; k < 4; k++) {
+                    col[k] = v_col[k] * col_lut[rc_row][k] * c_lerp[k];
+                }
+            } else {
+                uint32_t rc0 = rc_row << 4;
+                for (int k = 0; k < 4; k++) {
+                    col[k] = v_col[k] * LDF32(em + 0x60u + rc0 + (uint32_t)k * 4u) * c_lerp[k];
+                }
             }
             uint32_t cb0 = (uint32_t)(uint8_t)tl_f32(col[2] * k255);
             uint32_t cb1 = (uint32_t)(uint8_t)tl_f32(col[1] * k255);
@@ -2271,8 +2286,15 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
             rng = rng * 0x41c64e6du + 0x3039u;
             uint32_t rs_row = rng >> 29;
             float sz[4];
-            for (int k = 0; k < 4; k++) {
-                sz[k] = sz_lut[rs_row][k] * s_lerp[k] + sz_bias[k];
+            if (cache_lut) {
+                for (int k = 0; k < 4; k++) {
+                    sz[k] = sz_lut[rs_row][k] * s_lerp[k] + sz_bias[k];
+                }
+            } else {
+                uint32_t rs0 = rs_row << 4;
+                for (int k = 0; k < 4; k++) {
+                    sz[k] = LDF32(em + 0x210u + rs0 + (uint32_t)k * 4u) * s_lerp[k] + sz_bias[k];
+                }
             }
 
             float p[4] = { rel[0], rel[1], rel[2], rel[3] };
