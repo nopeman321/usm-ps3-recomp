@@ -1,6 +1,6 @@
 # Informe de Auditoría Goldfish (`goldfish_review_report.md`)
 
-**Documento auditado**: [usm-ps3-recomp.md](file:///e:/DSH/USM/docs/designs/usm-ps3-recomp.md)
+**Documento auditado**: [usm-ps3-recomp.md](file:///D:/DSH/USM/docs/designs/usm-ps3-recomp.md)
 
 | Etapa Goldfish | Severidad | Hallazgo concreto | Resolución (`egm-resolve`) | Estado |
 |---|---|---|---|---|

@@ -1,6 +1,6 @@
 # EGM Goldfish — RGB-PROBE — Ronda 2 — comprehension
 
-**Target + hash verificado:** `E:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas — SHA-256: `9BA2C4913A33FE822DABF7312DD4B0F69BBE0FDFFEC196B9977E4F376DBCF412`.
+**Target + hash verificado:** `D:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas — SHA-256: `9BA2C4913A33FE822DABF7312DD4B0F69BBE0FDFFEC196B9977E4F376DBCF412`.
 **Timeline:** tree=tree-2a7fb9219982abe7; task=egm-review. Modo REVIEW, solo lectura.
 
 ## Paráfrasis

@@ -6,7 +6,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$RepoRoot  = 'e:\DSH\USM'
+$RepoRoot  = 'D:\DSH\USM'
 $Rpcs3Root = 'C:\Users\Juanjo\.gemini\antigravity\scratch\ps3-monochrome\emulator\rpcs3'
 $GameFiles = 'C:\Users\Juanjo\Desktop\Ultimate_Spider_Man_Win_Preinstalled_EN\Game Files'
 

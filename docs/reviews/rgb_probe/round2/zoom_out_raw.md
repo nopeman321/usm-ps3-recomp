@@ -1,6 +1,6 @@
 # EGM Goldfish — RGB-PROBE — Ronda 2 — zoom_out
 
-- **Target:** `E:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas, 31 677 B.
+- **Target:** `D:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas, 31 677 B.
 - **SHA-256 verificado:** `9BA2C4913A33FE822DABF7312DD4B0F69BBE0FDFFEC196B9977E4F376DBCF412` (coincide con el hash de la ronda).
 - **Veredicto:** CLEAN
 - **Recuento:** Blocker 0 / Major 0 / Nit 0

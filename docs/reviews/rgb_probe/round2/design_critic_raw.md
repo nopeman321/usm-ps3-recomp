@@ -1,6 +1,6 @@
 # EGM Goldfish — RGB-PROBE — Ronda 2 — design_critic
 
-- **Target:** `E:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas, 31 677 B; archivo completo.
+- **Target:** `D:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas, 31 677 B; archivo completo.
 - **SHA-256 verificado del archivo actual:** `9BA2C4913A33FE822DABF7312DD4B0F69BBE0FDFEEC196B9977E4F376DBCF412`. **No coincide** con el hash entregado al inicio de la ronda: `9BA2C4913A33FE822DABF7312DD4B0F69BBE0FDFFEC196B9977E4F376DBCF412` (difieren en el carácter 41: actual `E`, informado `F`). Mtime UTC: 2026-12-17T17:03:11Z.
 - **Veredicto:** **NO CLEAN**
 - **Recuento:** Blocker 1 / Major 2 / Nit 2

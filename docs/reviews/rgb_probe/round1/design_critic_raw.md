@@ -1,6 +1,6 @@
 # EGM Goldfish — RGB-PROBE — Ronda 1 — design_critic
 
-- **Target:** `E:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` (131 líneas, archivo completo).
+- **Target:** `D:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` (131 líneas, archivo completo).
 - **SHA-256 verificado:** `8011B47B2E1A1877BC462839A80A2543B8FB59211390C0B6342E18CCF9D3AA42`.
 - **Veredicto:** **NO CLEAN**
 - **Recuento:** Blocker 0 / Major 5 / Nit 2

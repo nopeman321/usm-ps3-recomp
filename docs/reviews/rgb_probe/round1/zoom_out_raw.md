@@ -1,6 +1,6 @@
 # EGM Goldfish — RGB-PROBE — Ronda 1 — zoom_out
 
-- **Target:** `E:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 131 líneas, 24 757 B — SHA-256 `8011B47B2E1A1877BC462839A80A2543B8FB59211390C0B6342E18CCF9D3AA42`
+- **Target:** `D:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 131 líneas, 24 757 B — SHA-256 `8011B47B2E1A1877BC462839A80A2543B8FB59211390C0B6342E18CCF9D3AA42`
 - **Veredicto:** NO CLEAN
 - **Recuento:** Blocker 0 / Major 1 / Nit 0
 - **Timeline:** `tree=tree-2a7fb9219982abe7`; `task=egm-review`

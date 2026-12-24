@@ -90,7 +90,7 @@ El bloque queda dentro del pass Mode 0 (el `else` de `i.f_ctrl.x >0.5`), despué
 
 ### 3.2 Build aislado: una sola invocación, hard stop
 
-- Crear un directorio temporal **nuevo y vacío** `%TEMP%\usm_rgbchain_build` fuera de la evidencia. Copiar allí `source/` y `Makefile`, y la caché incremental `build/obj` y `build/shaders` (no copiar `build/diag`, `build/rsx_loop`, PKGs previos). Crear `build/pkg/USRDIR` vacío en la copia y no copiar EBOOT/PARAM/ICON previos. Esto conserva la caché pesada sin tocar `E:\DSH\USM\build`.
+- Crear un directorio temporal **nuevo y vacío** `%TEMP%\usm_rgbchain_build` fuera de la evidencia. Copiar allí `source/` y `Makefile`, y la caché incremental `build/obj` y `build/shaders` (no copiar `build/diag`, `build/rsx_loop`, PKGs previos). Crear `build/pkg/USRDIR` vacío en la copia y no copiar EBOOT/PARAM/ICON previos. Esto conserva la caché pesada sin tocar `D:\DSH\USM\build`.
 - En la copia temporal: editar solo `source/shaders/usm_fshader.fcg` pasando `USM_DIAG_RGB_CHAIN` a 1 (demás defines a 0, incluidos `USM_MODE0_SIMPLE` y `USM_DIAG_UNIFORM_FLAGS`); escribir `build/pkg/USRDIR/telemetry.cfg` con los 150 bytes LF de §2.2; borrar de la copia `build/shaders/usm_fshader.fpo`, `usm_fshader.fpo.asm`, `usm_fshader.fpo.o`, `usm_fshader_fpo.h`, `build/obj/shims/d3d9_rsx.o` y `build/obj/main.o` para forzar su regeneración. No tocar mtime/contenido de `source/main.c`. Verificar en la copia que el `.fcg` tiene hash distinto al de control y que el cfg mide 150 bytes.
 - Crear antes el nuevo run dir `build/rsx_loop/runs/RGB-chain-20261218-stage2/` (o timestamp real de ejecución) y redirigir allí el log. Ejecutar **una sola vez**:
 ```powershell

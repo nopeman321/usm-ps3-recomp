@@ -1,6 +1,6 @@
 # EGM Goldfish — RGB-PROBE — Ronda 3 — codebase_details
 
-**Target:** `E:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas, 33 827 B. **SHA-256 verificado:** `92A42E9399868B0883F74716244FB492346FE5B19C06503A021B8D9512C78FC6`; coincide con el pin de la ronda. **Modo:** REVIEW, solo lectura.
+**Target:** `D:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas, 33 827 B. **SHA-256 verificado:** `92A42E9399868B0883F74716244FB492346FE5B19C06503A021B8D9512C78FC6`; coincide con el pin de la ronda. **Modo:** REVIEW, solo lectura.
 **Timeline:** tree=tree-2a7fb9219982abe7; task=egm-review.
 **Veredicto:** NO CLEAN — Blocker 0 / Major 2 / Nit 3.
 

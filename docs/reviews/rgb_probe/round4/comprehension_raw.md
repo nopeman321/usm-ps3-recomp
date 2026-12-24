@@ -1,6 +1,6 @@
 # EGM Goldfish — RGB-PROBE — Ronda 4 — comprehension
 
-**Target:** `E:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas. **SHA-256 verificado:** `3A4065CFC859A2362A49FE6142891280DBB234F5B911A3EBE040E03B2A551C31`; coincide con el pin de esta ronda. **Timeline:** tree=`tree-2a7fb9219982abe7`; task=`egm-review`. **Modo:** REVIEW.
+**Target:** `D:\DSH\USM\docs\RGB_PROBE_RESULTADO.md` — 135 líneas. **SHA-256 verificado:** `3A4065CFC859A2362A49FE6142891280DBB234F5B911A3EBE040E03B2A551C31`; coincide con el pin de esta ronda. **Timeline:** tree=`tree-2a7fb9219982abe7`; task=`egm-review`. **Modo:** REVIEW.
 
 ## Paráfrasis
 

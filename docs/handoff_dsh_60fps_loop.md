@@ -1,0 +1,107 @@
+# Handoff: USM-PS3 60 FPS Optimization Loop (DeepSeek Harness)
+
+## 1. Goal & Rules (Strict Hardware Limits)
+Push **Ultimate Spider-Man PS3** (`D:\DSH\USM`, `TITLE_ID=USM000001`) to **60.0 FPS locked in populated gameplay at 720p on real PS3 hardware** (XMB output 720p, internal 1280x720) while strictly respecting original PS3 hardware limits:
+- **Cell PPU PPC64 Big-Endian** (1 in-order core, 2 SMT threads):
+  - Guest RAM (`g_mem_base`) is **Little-Endian**. Always use `LD8/16/32/LDF32` / `ST8/16/32/STF32` or `RC_P(addr)` with `(p & 3u) == 0u` / `(p & 1u) == 0u` alignment guard + `__builtin_bswap*` / `memcpy`.
+  - **NEVER** write `ret_addr` manually before `rc_call(c, fn, ret_addr)` — `rc_call` pushes `ret_addr` internally! (Only push `ret_addr` manually for direct C calls like `f_751770`, `f_751800`, `f_751ca0`, `f_4199d0`, `f_7719d0`, `f_771a70`.)
+- **RSX NV47**: Mode 0 FP40 shaders MUST have **0 H-registers** and **0 branches** (enforced by `Makefile` gate). M27 did not touch the shaders.
+- **Memory & Binary Hard Gates**:
+  - `.text <= 73,400,320 B` (70 MiB).
+  - Usable XDR RAM: `xdr av >= 4.0 MB`, `oom = 0`, `ev = 0`.
+- **Visual Parity**: `g_cfg_gamma = 0.4545f`, 1280x720 internal, zero diagnostic overrides.
+- **Build Hygiene**:
+  - **Do NOT touch `source/recomp/recomp.h`** (triggers ~6–7 min full rebuild; incremental builds take `~55s`).
+  - **PKG naming rule**: `<ABREVIATURA><NÚMERO_6_DÍGITOS>.pkg` (`USM000060.pkg` clean repack done; M27 is `USM000061.pkg`; next is `USM000062.pkg`).
+  - **Do NOT push** to remote unless explicitly requested.
+  - **Release rule**: if publishing a GitHub release, include `https://paypal.me/nopeman321` and `.github/FUNDING.yml`.
+
+## 2. Current Workspace State (`D:\DSH\USM`)
+- **Junction created**: `E:\DSH -> D:\DSH` (old `E:\DSH\*` paths still resolve transparently).
+- **Git HEAD (`main`)**:
+  - `911d50d` — `perf(m28): particle LUT/pack batching, native f_55f6c0, native_535450 tls cache`
+  - `08fe14a` — `perf(m27): native render-state/texture caches and particle emitter hoisting`
+  - `883e70b` — `perf(m26): native f_772810 (hoisted f_4199d0), f_771af0, f_752140 (rc_call fix), inline 18x floor in recomp_002, aligned pt_lerp4/pack`
+  - `0c0085f` — `perf(m25b): uv-table cache f_7638f0, fast ceil pt_sin_lane, f_401aa0..c80 & f_774a90 cache hits, native f_411970/f_412870, strip m24 probes`
+  - `abf7e25` — `perf(m24): native fast-path for f_502ac0 (inline 4B + memcpy)`
+- **Uncommitted files left untouched**: pre-existing `docs/*` changes and `tools/rpcs3_harness/deploy_and_run.ps1` (path update `e:\DSH\USM` -> `D:\DSH\USM`); this handoff is untracked.
+- **Disk move recovery / clean repackage (resolved 2026-12-24)**:
+  - `USM000060.pkg` was cleanly regenerated at 00:31 local from M26 (`883e70b`): 19,348,208 B, SHA-256 `099285020262D7A7F1EAEA53F4D0203DFC5AD481DB75823C68C0993C35C60424`.
+  - Lesson: deleting `build/usm_ps3.stripped.elf` while `usm_ps3.self` is still newer than `usm_ps3.elf` makes GNU make skip the self recipe, then `make_self_npdrm` segfaults on the missing input. Delete `usm_ps3.self` too (or force the self target) for a clean repackage.
+  - Docker Desktop must be running; `usm-ps3dev:cg` image is present. Build log history: `build/m26_repkg.log`, `build/m27_build3.log`.
+  - `USM000060.pkg` holds clean M26; `USM000061.pkg` holds verified M27; `USM000062.pkg` and `build/pkg/USRDIR/EBOOT.BIN` currently hold the verified M28 build.
+
+## 3. Verified Progress (`P5 -> M28`)
+| Milestone | Package | Commit | `.text` | XDR Free (`oom`) | Populated Gameplay FPS | Key Result |
+|---|---|---|---|---|---|---|
+| Baseline P5 | — | `0dcc35d` | `63.39 MB` | `5.3 MB` (`0`) | `5.3–9.2 fps` | RPCS3 baseline |
+| M16 | `USM000049.pkg` | `6579ce0` | `63,367,068 B` | `2.98 MB` (`0`) | `48.6–50.8 fps` | `native_535450()` |
+| M17 | `USM000050.pkg` | `9026793` | `63,366,908 B` | `4.0 MB` (`0`) | `47.7–53.9 fps` | `skcache` moved to `win32_perm_alloc()` |
+| M21 | `USM000054.pkg` | `dfb10e2` | `63,367,892 B` | `4.0 MB` (`0`) | `51.4–54.8 fps` | Native `f_601660`, `f_502b50`, `f_4c0760` |
+| M22 | `USM000055.pkg` | `3d6a9e7` | `63,366,516 B` | `4.0 MB` (`0`) | `50.2–54.8 fps` | Native `f_74b3c0` |
+| M24 | `USM000057.pkg` | `abf7e25` | `63,365,820 B` | `4.0 MB` (`0`) | `48.2–53.8 fps` | Native `f_502ac0` |
+| M25b | `USM000059.pkg` | `0c0085f` | `63,365,868 B` | `4.0 MB` (`0`) | `47.1–55.7 fps` (`drw=445..596`) | UV cache `f_7638f0`, `pt_sin_lane`, `f_401aa0..c80`, `f_774a90` |
+| M26 | `USM000060.pkg` (repacked clean 2026-12-24) | `883e70b` | `63,359,092 B` | `6.0 MB` (`0`) | `59.7–60.7 fps` @ `drw=409`, `45.5–51.3 fps` @ `drw=492–523` | `f_41c4c0`: `1.07–1.14 → 0.67–0.75 ms` (-36%), `f_41e4b0`: `0.88–0.94 → 0.50–0.51 ms` (-43%) |
+| **M27** | **`USM000061.pkg`** | **`08fe14a`** | **`63,358,700 B`** | **`4.0 MB` (`0`)** | **`60.7 fps @ drw=410`; `50.3–53.3 fps @ drw=443–488` (`avg 52.17 @ drw 444.5`, hb20–27)** | Native `f_76dc70`/`f_76dba0`/`f_7754b0`; particle hoisting/pack. Avg hb20+: `75b7a0 2.62→1.71 ms`, `4169e0 1.14→0.81`, `418870 0.72→0.36`, `407b30 0.46→0.32` |
+| **M28** | **`USM000062.pkg`** | **`911d50d`** | **`63,356,908 B`** | **`4.0 MB` (`0`)** | **`54.4–56.1 fps @ drw=421–502` steady (excl. transient hb22); `avg 54.92 @ drw 475.8` (hb20,21,23–25); one transient `33.7 fps` hb22** | Pre-swapped particle LUTs, batch 64-bit quad packing, fused LCG pair; native `f_55f6c0`; `native_535450` tls0 cache + 64-bit `stv4`. `75b7a0` `1.59→1.48 ms` avg (`1.25–1.55` steady), `55d650` ~`4.5–5.0 ms` |
+
+- **Verified M26 run dir**: `D:\DSH\USM\build\rsx_loop\runs\M26-perf-20261223-2349` (screenshots `M26-04-gameplay-later.png`, `M26-06-gameplay-30s.png`; clean visuals).
+- **Verified M27 run dir**: `D:\DSH\USM\build\rsx_loop\runs\M27-perf-20261224-0048`
+- **Verified M27 screenshots**: `M27-04-gameplay-later.png` (`52.5 FPS`, `DRW:484`, `TRI:81401`) and `M27-06-gameplay-30s.png` (`52.6 FPS`, `DRW:457`, `TRI:79927`) — scene, characters, HUD and dialog visually clean, no bone/HUD glitches.
+- **M27 gates**: `.text = 63,358,700 B` (<= 73,400,320 B); whole run `ev=0`, `oom=0`, `xdr av=4.0 MB` minimum (`xdr=205.0(av=4.0)`); 1280x720; FP40 artifacts unchanged, `Hregs=0` (pre-existing `usm_fshader` ARB mode-select IFs unchanged; Mode 0 path unchanged straight-line).
+- **M27 package**: `USM000061.pkg`, 19,348,208 B, SHA-256 `D403521CC367D8DD8C740B11EDBA3B2F2F5B38A25187EF35414B5EE75DB433D5`; `build/pkg/USRDIR/EBOOT.BIN` (19,332,576 B) SHA-256 `5e6333132c84a18038c57610d1ac627df2deed2f1b015439edf2fb2d797dbd71`.
+- **Verified M28 run dir**: `D:\DSH\USM\build\rsx_loop\runs\M28-perf-20261224-0116`
+- **Verified M28 screenshots**: `M28-04-gameplay-later.png` (title `51.54 FPS`, overlay `48.6 FPS`, `DRW:461`, `TRI:81298`) and `M28-06-gameplay-30s.png` (title `55.18 FPS`, overlay `54.4 FPS`, `DRW:502`, `TRI:82316`, particle sparks visible) — scene, characters, HUD, particles and dialog visually clean.
+- **M28 gates**: `.text = 63,356,908 B`; whole run `ev=0`, `oom=0`, min `xdr av=4.0 MB`; FP40 artifacts unchanged (`Hregs=0`).
+- **M28 package**: `USM000062.pkg`, 19,349,232 B, SHA-256 `E5127A401738CA8C80DB0E9BBFF82C2DCFABC84B8760434E877D39BD50D87289`; `build/pkg/USRDIR/EBOOT.BIN` SHA-256 `e22bf560532ce5b5947a7f6383f10cf72a75e978a4ef88fc4781ff05e6a3880d`.
+- **Hardware test (2026-12-24):** M28 `USM000062.pkg` uploaded to PS3 `192.168.18.103:/dev_hdd0/packages/USM000062.pkg` (remote hash matched local `E5127A40…D87289`), installed via webMAN MOD `install.ps3` into `/dev_hdd0/game/USM000001`, XMB refreshed. PS3 stayed in XMB at CPU 64 °C / RSX 63 °C awaiting user launch. Installed `EBOOT.BIN` is 19,333,616 B SHA-256 `0AEA417E2321CAFB700C8D8A4E629E399298B2D6F7FB6A49FB8DAE95D8B2CBE3` (installer output differs by 48 B from RPCS3-deployed EBOOT `e22b…`).
+- **M29 attempt (not committed):** tried native tiny helpers `f_41f890`, `f_4209c0`, `f_5b87e0`, `f_5b87f0`, `f_5b8830`; RPCS3 run `M29-perf-20261224-0137` landed in a different combat state (`drw=592–684`, `hb25 drw=115`) and hit `xdr av=3.9 MB`, so the run was rejected, source reverted to `911d50d`, and `USM000063.pkg` deleted. Do not reuse those M29 edits without re-verification.
+
+## 4. Exact Loop Commands
+1. **Clean repackage an existing milestone** (Docker Desktop running; also remove `usm_ps3.self` so strip/SPRX/SELF run):
+   ```powershell
+   Remove-Item -Force "D:\DSH\USM\build\pkg\USRDIR\EBOOT.BIN","D:\DSH\USM\USM000060.pkg","D:\DSH\USM\usm_ps3.fake.self","D:\DSH\USM\build\usm_ps3.stripped.elf","D:\DSH\USM\usm_ps3.self" -ErrorAction SilentlyContinue
+   docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg bash -c "make -j4 pkg PKG_OUT=/src/USM000060.pkg"
+   ```
+2. **Build next milestone (`USM000063.pkg`)**:
+   ```powershell
+   docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg bash -c "make -j4 pkg PKG_OUT=/src/USM000063.pkg"
+   ```
+3. **Run isolated RPCS3 populated benchmark** (detached from harness job lifetime if a harness restart is likely; M27 run took ~14 min total including ~12 min cold PPU compile, 1200 s boot timeout):
+   ```powershell
+   python D:\DSH\USM\tools\rsx_loop\perf_benchmark.py M29 1200
+   ```
+4. **Verify after every run**:
+   - Inspect `M29-04-gameplay-later.png` / `M29-06-gameplay-30s.png` for visual parity.
+   - Check `.text <= 73,400,320 B`, `xdr av >= 4.0 MB`, `oom = 0`, `ev = 0`.
+   - Record `hb`, `m8`, `m10b`, `m10e` (`fps`, `drw`, `tri`, `ex77d`, `b1`, `tk`, `75b7a0`, `4169e0`, `418870`, `41c4c0`, `41e4b0`, `407b30`, `547250`, `540380`, `55d650`, `7419c0`, `54e1b0`).
+   - Commit clean source changes before starting next round.
+
+## 5. Next Targets (`M29+`)
+From `M28-perf-20261224-0116` populated gameplay (`hb[20..25]`):
+0. **Investigate the hb22 transient** (`33.7 fps`, `qw=15.4 ms`, `rt=51.1 ms`, `lg=31.2 ms` at `drw=492`; neighbors 53–56 fps). It may be a one-frame queue/shader settle (similar outliers existed in M26/M27 runs), but check capture timing.
+0b. **Profile inside `f_552f50`** (`recomp_041.c:26334`, 2568 lines, called from `55d650`): M28 steady `55d650` is still ~4.5–5.0 ms. It calls `f_5d87c0` 34x, `f_4209c0` 29x, `f_41f890` 29x, `f_4015c0` 28x, `f_421100` 24x, native `f_4db590` 23x, `f_515eb0` 22x, `f_4214e0` 19x, `f_55dab0` 14x, `f_421330` 11x, `f_48c600` 10x, `f_5bd230` 10x, `f_5c6700` 6x, `f_5d86d0` 4x. Add lightweight timers around these direct calls (or a new m10 group) to find the dominant leaf before porting anything.
+1. **`f_547250`** (`source/recomp/recomp_041.c:8530`, `~1.0–1.3 ms/1` in `b1`) and **`f_540380`** (`recomp_040.c:18935`, `~1.1–1.24 ms/1`), now the largest fixed per-frame costs after `55d650/7419c0/54e1b0`. Prefer attacking via callees: `f_540380`'s loop calls `f_55f6c0`, `f_53a6e0`, and already-native `native_535450` (`native.c` ~2133); optimize `native_535450` inner loop/scratch per visible item rather than porting the wrapper. `f_547250` has a 571-line body + huge helper graph (`f_5cc030` 1061 ln, `f_51e8c0` 412 ln, `f_563eb0`, `f_5647f0`); only pursue via one measured callee.
+2. **`55d650`, `7419c0`, `54e1b0`** dominate `tk`/total (`~5–6.6`, `~3.5–4.1`, `~3.3–3.8 ms` each in M27). Build the immediate call tree from `m10b` and target shared leaf shims/native opportunities before touching large wrappers.
+3. **Particle emitter (`f_75b7a0`, `1.6–2.1 ms`)**: remaining safe wins: pre-swap color/size LUT rows (`em+0x60`, `em+0x210`) once per call; merge vertex/color stores and batch pack with one alignment check (comp 8 stores vs 12, full 12 vs 16); fuse pairs of LCG steps where no intermediate is consumed (`A2=0x41c64e6d²`, `C2=0x3039*(A+1)`); optional Horner sin polynomial only with identical operand order. `f_75bce0` at `recomp_104.c:9661` is the batch flush and its cost includes draw submission, so don't micro-port it.
+4. **`f_4169e0`/`f_418870`/`f_407b30`** still `0.62–0.81`, `0.29–0.60`, `0.25–0.32 ms` per frame; remaining cost is mostly virtual D3D calls + `f_418c70`/`f_4151f0`. A native port of the linear `f_4169e0`/`f_418870` pair or optimizing the hot `Device::SetRenderState` shim is the next step there. Note `f_76dba0` native currently restores entry `ecx`; original lifted code ends with `ecx=bits` (volatile register; callers don't appear to read it, but match if touching it).
+5. **`f_4a8a60`** (`recomp_021.c:13673`) & **`f_4b0860`** (`recomp_022.c:8103`) in `tk` if still visible after tree profiling.
+6. **Last-resort `g_pipe_enabled = 1`** (`native.c:58`): only after auditing non-TLS globals in `f_775ae0` (`recomp_107.c:6459`), `f_775650` (`recomp_107.c:5937`), and `f_771d10` (M6 froze on real PS3 hardware at `f=1750`).
+7. **XDR watch**: M27 runs at `xdr av=4.000 MB` (gate is `>=4.0`, passes with zero margin). Do not add XDR/static allocations without rechecking `xdr av`; `oom=0`, `ev=0`.
+8. **Diagnostic detail**: `f_76dc70` is native cache-hit fast path (fallback `fo_76dc70`), cache table `0x972240`, key `stage*0x21+sub`; `f_76dba0` native float cache for `0xc3/0xaf`; `f_7754b0` cache fast path preserving `f_401e00` state-refresh; all overridden via weak stubs in `recomp_table.c` and `fo_*` renames (do not edit `recomp.h`). `f_4169e0`/`f_418870` alternate five render-state slots, so many `f_76dc70` calls may fall back to `fo_76dc70` when render lists interleave.
+
+## 6. Hardware M28 results + M29 plan (goal reduced to 720p60 on real PS3)
+
+Hardware log saved at `build/hw_m28_logs/usm_boot.log` (`usm_diag.txt` alongside). PS3 output was **1920x1080** while game backbuffer was 1280x720.
+
+- Menu 60.3 fps (`hb11`); populated gameplay **15.1–35.9 fps**, usually **18–20 fps** (50–60 ms); final steady `hb31–35`: `18.2–19.7 fps`, `50.7–55.0 ms`, `drw=512`, `tri=75772`.
+- **XDR gate fails on hardware**: available fell to `2.9 MB` at `hb13` and **`0.9 MB` from `hb22`** (`xdr=208.1`, `heap=69.1/84.0`, `pk=77.6`, VRAM `85.0 MB` with `rt=32.9 MB` at 1080p). `oom=0`, `ev=0`. Only stub: `BinkOpen@8`. Clean PS/Home exit to XMB verified; temps after test CPU 60 °C / RSX 60 °C.
+- Hardware profile (`hb31–35`): `7419c0`/`54e1b0` 11.8–14.8/11.5–14.5 ms (includes `547250` 4.4–5.8 ms, `540380` 3.0–3.6 ms); `55d650` ~3.1 ms; `ex77d` 17.8–18.8 ms with `75b7a0` **6.0–6.5 ms**, `41e4b0` 3.1–3.4, `41c4c0` 2.0–2.4, `407b30` 1.3–1.4, `4169e0` 1.1–1.5. `perf=lg:40.7–55.5 ms`, `rt:17.5–78.1 ms`, `rsk:8.3–9.8 ms/50`. Real PPU is 3–7x slower than RPCS3 on the native/recompiled hot paths.
+- Traceability caveat: installed EBOOT was 19,333,616 B SHA-256 `0AEA417E…` vs RPCS3-deployed M28 EBOOT `e22b…` (19,333,568 B); log build stamp `2026-12-23 19:55:06 UTC` comes from `main.o` (not rebuilt in M28). Rebuild `main.o` (touch `source/main.c` or equivalent) for a truthful timestamp and verify installed EBOOT hash on next deployment.
+
+**M29 round plan (do in this order):**
+1. **Hardware 720p control**: set PS3 XMB display output to 720p (game internal stays 1280x720) and rerun the same M28 package; verify `rt_pool`/`vram rt` drops from 32.9 MB toward ~24 MB, check `xdr av >= 4.0 MB`, and record new fps/profile baseline. No code change required for this step.
+2. **XDR budget**: if 720p does not restore `xdr av >= 4.0 MB`, shrink `rt_pool`/staging or move the remaining large native tables/scratch out of XDR; target >=4 MB headroom with `oom=0`, `ev=0`.
+3. **Hardware PPU hotspot M29**: optimize in descending hardware measured cost: `75b7a0` (6.0–6.5 ms; continue particle inner-loop reductions / avoid redundant emitter work), `41e4b0` (3.1–3.4 ms), `41c4c0` (2.0–2.4 ms), `547250` (4.4–5.8 ms), `540380` (3.0–3.6 ms). `55d650` already ~3.1 ms on hardware, `7419c0`/`54e1b0` sum is mostly the two callees above.
+4. **Input/visual verification on real PS3** after each install: 720p HUD/scene, particle sparks, clean PS/Home exit, final XDR/oom/ev and temperatures.
+5. Re-verify every code round in RPCS3 (`perf_benchmark.py M29 ...`) and real PS3 hardware before commit; keep `.text`, XDR, FP40 gates and clean commits.
