@@ -13931,7 +13931,7 @@ void __attribute__((hot)) f_55f640(Ctx* restrict c) {
   /* 55f6b0 ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(ebx, 0x55f640u); RC_RETCHK(ebp, 0x55f640u); RC_RETCHK(esi, 0x55f640u); RC_RETCHK(edi, 0x55f640u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->esi = esi, c->edi = edi); return;
 }
 
-void __attribute__((hot)) f_55f6c0(Ctx* restrict c) {
+void __attribute__((hot)) fo_55f6c0(Ctx* restrict c) {
   rc_ff s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0; /* static x87 stack, takes 0 leaves 0 */ 
   (void)s0; (void)s1; (void)s2; (void)s3; (void)s4; (void)s5; (void)s6; (void)s7;
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
@@ -17020,4 +17020,3 @@ L_78d4c0:
   /* 78d4c0 xor eax, eax */ { uint32_t a = eax, b = eax, r; r = a ^ b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); eax = r; }
   /* 78d4c2 ret 4 */ c->target = LD32(esp); esp += 8; RC_RETCHK(ecx, 0x560830u); RC_RETCHK(edx, 0x560830u); RC_RETCHK(ebx, 0x560830u); RC_RETCHK(ebp, 0x560830u); RC_RETCHK(esi, 0x560830u); RC_RETCHK(edi, 0x560830u); SYNC_RET_SEL(c->esp = esp, c->eax = eax); return;
 }
-

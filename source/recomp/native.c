@@ -38,6 +38,7 @@ extern uint32_t win32_guest_call(uint32_t fn, int nargs, const uint32_t* args);
 extern void     fo_76dc70(Ctx* restrict c);
 extern void     fo_76dba0(Ctx* restrict c);
 extern void     fo_7754b0(Ctx* restrict c);
+extern void     fo_55f6c0(Ctx* restrict c);
 
 /* =========================================================================
  * Mode 3 Parallel PPU EXEC Worker State (Big-Endian Safe, Guest-Arena Tables)
@@ -194,6 +195,13 @@ static inline void ldv4(float* d, uint32_t a) {
 }
 
 static inline void stv4(uint32_t a, const float* s) {
+    uintptr_t p = RC_P(a);
+    if (__builtin_expect((p & 7u) == 0u, 1)) {
+        uint64_t* q = (uint64_t*)p;
+        q[0] = ((uint64_t)__builtin_bswap32(B(s[0])) << 32) | __builtin_bswap32(B(s[1]));
+        q[1] = ((uint64_t)__builtin_bswap32(B(s[2])) << 32) | __builtin_bswap32(B(s[3]));
+        return;
+    }
     STF32(a, s[0]);
     STF32(a + 4u, s[1]);
     STF32(a + 8u, s[2]);
@@ -758,6 +766,28 @@ void __attribute__((hot)) f_7754b0(Ctx* restrict c) {
         }
     }
     fo_7754b0(c);
+}
+
+/* M28: Native 4x3 matrix sum used per visible item by f_540380. */
+void __attribute__((hot)) f_55f6c0(Ctx* restrict c) {
+    uint32_t sp  = c->esp;
+    uint32_t src = c->ecx;
+    uint32_t out = LD32(sp + 4u);
+    float q = LDF32(0x87e6f0u);
+    float x0 = LDF32(src + 0x00u), x1 = LDF32(src + 0x04u), x2 = LDF32(src + 0x08u);
+    float y0 = LDF32(src + 0x0cu), y1 = LDF32(src + 0x10u), y2 = LDF32(src + 0x14u);
+    float z0 = LDF32(src + 0x18u), z1 = LDF32(src + 0x1cu), z2 = LDF32(src + 0x20u);
+    float w0 = LDF32(src + 0x24u), w1 = LDF32(src + 0x28u), w2 = LDF32(src + 0x2cu);
+    float r0 = (x0 + y0 + z0 + w0) * q;
+    float r1 = (x1 + y1 + z1 + w1) * q;
+    float r2 = (x2 + y2 + z2 + w2) * q;
+    STF32(out + 0u, r0);
+    STF32(out + 4u, r1);
+    STF32(out + 8u, r2);
+    c->eax = out;
+    c->ecx = B(r2);
+    c->edx = B(r1);
+    ret_pop(c, 4u);
 }
 
 void __attribute__((hot)) f_772250(Ctx* restrict c) {
@@ -1837,6 +1867,24 @@ static inline void pt_lerp4(float out[4], uint32_t tb, float t,
     }
 }
 
+static inline void pt_lerp4_cached(float out[4], const float lut[17][4],
+                                   uint32_t tb, float t,
+                                   float lo, float hi, float scale) {
+    float x = (hi < t) ? hi : (lo > t ? lo : t);
+    x *= scale;
+    int32_t i = (int32_t)tl_f32(x);
+    if (__builtin_expect((uint32_t)i < 16u, 1)) {
+        float f = x - (float)i;
+        const float* r0 = lut[i];
+        const float* r1 = lut[i + 1];
+        for (int k = 0; k < 4; k++) {
+            out[k] = (r1[k] - r0[k]) * f + r0[k];
+        }
+        return;
+    }
+    pt_lerp4(out, tb, t, lo, hi, scale);
+}
+
 static inline void pt_rand_prepare(void) {
     if (__builtin_expect((LD32(0x971638u) & 3u) != 3u, 0)) {
         uint32_t fl = LD32(0x971638u);
@@ -1945,6 +1993,81 @@ static inline void pt_pack_full_vert(uint32_t dst, const float v[3],
     STF32(dst + 20u, vv);
 }
 
+static inline uint64_t pt_pack64(uint32_t lo_word, uint32_t hi_word) {
+    return ((uint64_t)__builtin_bswap32(lo_word) << 32) | __builtin_bswap32(hi_word);
+}
+
+static inline uint32_t pt_comp_word0(const float v[3]) {
+    return ((uint32_t)tl_f32(v[0]) & 0xffffu) |
+           (((uint32_t)tl_f32(v[1]) & 0xffffu) << 16);
+}
+
+static inline uint32_t pt_comp_word1(const float v[3], uint32_t u, uint32_t fr) {
+    return ((uint32_t)tl_f32(v[2]) & 0xffffu) |
+           ((((fr << 4) | (u & 15u)) & 0xffffu) << 16);
+}
+
+static inline void pt_pack_quad_comp(uint32_t qptr,
+                                     const float v0[3], const float v1[3],
+                                     const float v2[3], const float v3[3],
+                                     uint32_t fr, uint32_t packed_c) {
+    uintptr_t p = RC_P(qptr);
+    if (__builtin_expect((p & 7u) == 0u, 1)) {
+        uint64_t* q = (uint64_t*)p;
+        uint32_t w00 = pt_comp_word0(v0), w01 = pt_comp_word1(v0, 0u, fr);
+        uint32_t w10 = pt_comp_word0(v1), w11 = pt_comp_word1(v1, 0u, fr + 1u);
+        uint32_t w20 = pt_comp_word0(v2), w21 = pt_comp_word1(v2, 1u, fr + 1u);
+        uint32_t w30 = pt_comp_word0(v3), w31 = pt_comp_word1(v3, 1u, fr);
+        q[0] = pt_pack64(w00, w01);
+        q[1] = pt_pack64(packed_c, w10);
+        q[2] = pt_pack64(w11, packed_c);
+        q[3] = pt_pack64(w20, w21);
+        q[4] = pt_pack64(packed_c, w30);
+        q[5] = pt_pack64(w31, packed_c);
+        return;
+    }
+    pt_pack_comp_vert(qptr + 0x00u, v0, 0u, fr);
+    pt_pack_comp_vert(qptr + 0x0cu, v1, 0u, fr + 1u);
+    pt_pack_comp_vert(qptr + 0x18u, v2, 1u, fr + 1u);
+    pt_pack_comp_vert(qptr + 0x24u, v3, 1u, fr);
+    ST32(qptr + 0x08u, packed_c);
+    ST32(qptr + 0x14u, packed_c);
+    ST32(qptr + 0x20u, packed_c);
+    ST32(qptr + 0x2cu, packed_c);
+}
+
+static inline void pt_pack_quad_full(uint32_t qptr,
+                                     const float v0[3], const float v1[3],
+                                     const float v2[3], const float v3[3],
+                                     uint32_t fr, uint32_t packed_c) {
+    uint32_t uv0 = 0x9716b8u + ((fr & 0xffffu) << 4);
+    uint32_t uv1 = 0x9716b8u + (((fr + 1u) & 0xffffu) << 4);
+    uint32_t uv2 = 0x9716b8u + (((fr + 0x11u) & 0xffffu) << 4);
+    uint32_t uv3 = 0x9716b8u + (((fr + 0x10u) & 0xffffu) << 4);
+    uintptr_t p = RC_P(qptr);
+    if (__builtin_expect((p & 7u) == 0u, 1)) {
+        uint64_t* q = (uint64_t*)p;
+        const float* vs[4] = { v0, v1, v2, v3 };
+        const uint32_t uvs[4] = { uv0, uv1, uv2, uv3 };
+        for (int i = 0; i < 4; i++) {
+            const float* v = vs[i];
+            uint32_t ua = uvs[i];
+            q[i * 3 + 0] = pt_pack64(B(v[0]), B(v[1]));
+            q[i * 3 + 1] = pt_pack64(B(v[2]), packed_c);
+            q[i * 3 + 2] = pt_pack64(B(LDF32(ua)), B(LDF32(ua + 4u)));
+        }
+        return;
+    }
+    pt_pack_full_vert(qptr + 0x00u, v0, LDF32(uv0), LDF32(uv0 + 4u));
+    pt_pack_full_vert(qptr + 0x18u, v1, LDF32(uv1), LDF32(uv1 + 4u));
+    pt_pack_full_vert(qptr + 0x30u, v2, LDF32(uv2), LDF32(uv2 + 4u));
+    pt_pack_full_vert(qptr + 0x48u, v3, LDF32(uv3), LDF32(uv3 + 4u));
+    ST32(qptr + 0x0cu, packed_c);
+    ST32(qptr + 0x24u, packed_c);
+    ST32(qptr + 0x3cu, packed_c);
+    ST32(qptr + 0x54u, packed_c);
+}
+
 void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
                                                 uint32_t inst, uint32_t flags) {
     const uint32_t count = LD32(inst + 0x74u);
@@ -2019,6 +2142,20 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
     uint32_t q_head = LD32(0x97163cu + 0x10u);
     uint32_t q_tail = LD32(0x97163cu + 0x14u);
     uint32_t q_buf  = LD32(0x97163cu + 0x18u);
+    float col_lut[8][4], sz_lut[8][4];
+    for (uint32_t r = 0u; r < 8u; r++) {
+        for (uint32_t k = 0u; k < 4u; k++) {
+            col_lut[r][k] = LDF32(em + 0x60u + r * 16u + k * 4u);
+            sz_lut[r][k]  = LDF32(em + 0x210u + r * 16u + k * 4u);
+        }
+    }
+    float cl_lut[17][4], sl_lut[17][4];
+    for (uint32_t r = 0u; r < 17u; r++) {
+        for (uint32_t k = 0u; k < 4u; k++) {
+            cl_lut[r][k] = LDF32(em + 0x0e0u + r * 16u + k * 4u);
+            sl_lut[r][k] = LDF32(em + 0x290u + r * 16u + k * 4u);
+        }
+    }
     float sin_mul[2], sin_c3[2], sin_c5[2], sin_c7[2];
     if (do_rot) {
         for (uint32_t l = 0u; l < 2u; l++) {
@@ -2051,38 +2188,27 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
         float spin_v = p_spin ? LDF32(p_spin) : 0.0f;
 
         float c_lerp[4], s_lerp[4];
-        pt_lerp4(c_lerp, em + 0x0e0u, age, lp_lo, lp_hi, lp_scale);
-        pt_lerp4(s_lerp, em + 0x290u, age, lp_lo, lp_hi, lp_scale);
+        pt_lerp4_cached(c_lerp, cl_lut, em + 0x0e0u, age, lp_lo, lp_hi, lp_scale);
+        pt_lerp4_cached(s_lerp, sl_lut, em + 0x290u, age, lp_lo, lp_hi, lp_scale);
 
         for (int32_t sub = n_sub_base; sub > 0; sub--) {
             rng = rng * 0x41c64e6du + 0x3039u;
-            uint32_t rc0 = (rng >> 29) << 4;
+            uint32_t rc_row = rng >> 29;
             float col[4];
             for (int k = 0; k < 4; k++) {
-                col[k] = v_col[k] * LDF32(em + 0x60u + rc0 + (uint32_t)k * 4u) * c_lerp[k];
+                col[k] = v_col[k] * col_lut[rc_row][k] * c_lerp[k];
             }
+            uint32_t cb0 = (uint32_t)(uint8_t)tl_f32(col[2] * k255);
+            uint32_t cb1 = (uint32_t)(uint8_t)tl_f32(col[1] * k255);
+            uint32_t cb2 = (uint32_t)(uint8_t)tl_f32(col[0] * k255);
+            uint32_t cb3 = (uint32_t)(uint8_t)tl_f32(col[3] * k255);
+            uint32_t packed_c = cb0 | (cb1 << 8) | (cb2 << 16) | (cb3 << 24);
 
             uint32_t qptr;
             if (__builtin_expect(q_tail < 0x2580u && q_tail != q_head, 1)) {
                 uint32_t qi = q_tail - q_head;
                 qptr = q_buf + (use_comp ? (qi * 48u) : (qi * 96u));
                 q_tail++;
-                uint32_t cb0 = (uint32_t)(uint8_t)tl_f32(col[2] * k255);
-                uint32_t cb1 = (uint32_t)(uint8_t)tl_f32(col[1] * k255);
-                uint32_t cb2 = (uint32_t)(uint8_t)tl_f32(col[0] * k255);
-                uint32_t cb3 = (uint32_t)(uint8_t)tl_f32(col[3] * k255);
-                uint32_t packed_c = cb0 | (cb1 << 8) | (cb2 << 16) | (cb3 << 24);
-                if (use_comp) {
-                    ST32(qptr + 0x08u, packed_c);
-                    ST32(qptr + 0x14u, packed_c);
-                    ST32(qptr + 0x20u, packed_c);
-                    ST32(qptr + 0x2cu, packed_c);
-                } else {
-                    ST32(qptr + 0x0cu, packed_c);
-                    ST32(qptr + 0x24u, packed_c);
-                    ST32(qptr + 0x3cu, packed_c);
-                    ST32(qptr + 0x54u, packed_c);
-                }
             } else {
                 ST32(0x97163cu + 0x14u, q_tail);
                 qptr = pt_alloc_quad_slow(c, col, use_comp, rng);
@@ -2097,10 +2223,10 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
             }
 
             rng = rng * 0x41c64e6du + 0x3039u;
-            uint32_t rs0 = (rng >> 29) << 4;
+            uint32_t rs_row = rng >> 29;
             float sz[4];
             for (int k = 0; k < 4; k++) {
-                sz[k] = LDF32(em + 0x210u + rs0 + (uint32_t)k * 4u) * s_lerp[k] + sz_bias[k];
+                sz[k] = sz_lut[rs_row][k] * s_lerp[k] + sz_bias[k];
             }
 
             float p[4] = { rel[0], rel[1], rel[2], rel[3] };
@@ -2128,8 +2254,7 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
 
             float rt[4], up[4];
             if (do_rot) {
-                rng = rng * 0x41c64e6du + 0x3039u;
-                rng = rng * 0x41c64e6du + 0x3039u;
+                rng = rng * 0xc2a29a69u + 0xd3dc167eu;
                 uint32_t ri = (rng >> 29) << 4;
                 float ang = (t_norm * LDF32(em + 0x3c4u + ri) + LDF32(em + 0x3c0u + ri)) * k_rad;
                 if (p_spin) ang += spin_mul * spin_v;
@@ -2155,8 +2280,7 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
 
             uint32_t fr = 0u;
             if (do_frame && nfr) {
-                rng = rng * 0x41c64e6du + 0x3039u;
-                rng = rng * 0x41c64e6du + 0x3039u;
+                rng = rng * 0xc2a29a69u + 0xd3dc167eu;
                 uint32_t rf = (rng >> 29) << 4;
                 int32_t fi = (int32_t)tl_f32(t_norm * LDF32(em + 0x444u + rf) + LDF32(em + 0x440u + rf));
                 fr = ((nfr << 16) + (uint32_t)fi) % nfr;
@@ -2172,19 +2296,9 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
             float v3[3] = { v0[0] + up[0], v0[1] + up[1], v0[2] + up[2] };
 
             if (use_comp) {
-                pt_pack_comp_vert(qptr + 0x00u, v0, 0u, fr);
-                pt_pack_comp_vert(qptr + 0x0cu, v1, 0u, fr + 1u);
-                pt_pack_comp_vert(qptr + 0x18u, v2, 1u, fr + 1u);
-                pt_pack_comp_vert(qptr + 0x24u, v3, 1u, fr);
+                pt_pack_quad_comp(qptr, v0, v1, v2, v3, fr, packed_c);
             } else {
-                uint32_t uv0 = 0x9716b8u + ((fr & 0xffffu) << 4);
-                uint32_t uv1 = 0x9716b8u + (((fr + 1u) & 0xffffu) << 4);
-                uint32_t uv2 = 0x9716b8u + (((fr + 0x11u) & 0xffffu) << 4);
-                uint32_t uv3 = 0x9716b8u + (((fr + 0x10u) & 0xffffu) << 4);
-                pt_pack_full_vert(qptr + 0x00u, v0, LDF32(uv0), LDF32(uv0 + 4u));
-                pt_pack_full_vert(qptr + 0x18u, v1, LDF32(uv1), LDF32(uv1 + 4u));
-                pt_pack_full_vert(qptr + 0x30u, v2, LDF32(uv2), LDF32(uv2 + 4u));
-                pt_pack_full_vert(qptr + 0x48u, v3, LDF32(uv3), LDF32(uv3 + 4u));
+                pt_pack_quad_full(qptr, v0, v1, v2, v3, fr, packed_c);
             }
         }
 
@@ -2278,6 +2392,7 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
     if (mesh_18) ldv_n(vm, view + 0x14cu, 16);
 
     uint32_t flags_dirty = 0u;
+    uint32_t tls0_cur = LD32(c->tls[0]);
     for (int32_t i = count - 1; i >= 0; i--) {
         uint32_t esi = items + (uint32_t)i * 24u;
         float pos_x = LDF32(esi + 0x00u);
@@ -2331,10 +2446,12 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
         /* Handle rare pending-state flush in f_76aba0(0) */
         if (__builtin_expect(LD8(view + 0x3e4u) != 0u, 0)) {
             extern void f_76aba0(Ctx*);
+            ST32(c->tls[0], tls0_cur);
             c->esp -= 4u; ST32(c->esp, 0u);
             c->esp -= 4u; ST32(c->esp, 0x7703f6u);
             f_76aba0(c);
             c->esp += 4u;
+            tls0_cur = LD32(c->tls[0]);
             /* Refresh view matrices/planes if f_76aba0 changed them */
             ldv_n(vp, view + 0x18cu, 16);
             if (mesh_18) ldv_n(vm, view + 0x14cu, 16);
@@ -2346,12 +2463,11 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
         }
 
         /* Scratch allocs matching f_535450 */
-        uint32_t tls0 = LD32(c->tls[0]);
+        uint32_t tls0 = tls0_cur;
         uint32_t alloc_a = (tls0 + 7u) & 0xfffffff8u;
         tls0 = alloc_a + bit_cnt * 4u + 8u;
         uint32_t alloc_b = (tls0 + 0xfu) & 0xfffffff0u;
         tls0 = alloc_b + 0x10u;
-        ST32(c->tls[0], tls0);
 
         uint16_t col16 = LD16(esi + 0x0cu);
         float cr = (float)((col16 & 0x1fu) << 3) * k_rgb2;
@@ -2398,7 +2514,7 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
         uint32_t orig_tls0 = tls0;
         uint32_t node = (orig_tls0 + 0x3fu) & 0xffffffc0u;
         uint32_t pcpy = (node + 0x98u + 0xfu) & 0xfffffff0u;
-        ST32(c->tls[0], pcpy + 0x20u);
+        tls0_cur = pcpy + 0x20u;
 
         stv4(node + 0x00u, r0);
         stv4(node + 0x10u, r1);
@@ -2436,8 +2552,8 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
             uint32_t vt    = LD32(ecx_p);
             uint32_t fn    = LD32(vt + 0x08u);
             if (__builtin_expect(fn == 0x411f30u || fn == 0x411fc0u, 1)) {
-                uint32_t en = (LD32(c->tls[0]) + 0xfu) & 0xfffffff0u;
-                ST32(c->tls[0], en + 0x18u);
+                uint32_t en = (tls0_cur + 0xfu) & 0xfffffff0u;
+                tls0_cur = en + 0x18u;
                 if (fn == 0x411f30u) {
                     ST32(en + 0x00u, 0x87193cu);
                     ST32(en + 0x08u, 1u);
@@ -2457,6 +2573,7 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
                 ST32(view + 0x348u, LD32(view + 0x348u) + 1u);
             } else {
                 uint32_t sv_esp = c->esp;
+                ST32(c->tls[0], tls0_cur);
                 c->ecx = ecx_p;
                 c->edx = edx_p;
                 c->esp -= 4u; ST32(c->esp, edx_p);
@@ -2464,12 +2581,14 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
                 c->esp -= 4u; ST32(c->esp, node);
                 rc_call(c, fn, 0x77058eu);
                 c->esp = sv_esp;
+                tls0_cur = LD32(c->tls[0]);
             }
         }
         ST32(c->tls[11] + 4u, LD32(c->tls[11] + 4u) + cnt_sub);
         ST32(c->tls[11] + 0u, LD32(c->tls[11] + 0u) + mesh_3c);
         if (mesh_34) ST32(mesh_34 + 0x144u, frame_cnt);
     }
+    ST32(c->tls[0], tls0_cur);
 
     if (flags_dirty) {
         ST32(0x9728f8u, LD32(0x9728f8u) | 1u);
