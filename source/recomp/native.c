@@ -1678,7 +1678,8 @@ static inline float pt_sin_lane(float a, uint32_t lane,
                                 float half, float quarter, float k1, float k9) {
     uint32_t off = lane * 4u;
     float m  = (-fabsf(a)) * LDF32(0x882518u + off);
-    float f  = ceilf(m) - m;
+    float cm = (m <= 0.0f && m >= -2147483648.0f) ? (float)(int32_t)m : ceilf(m);
+    float f  = cm - m;
     float y  = fabsf(f - half) - quarter;
     float y2 = y * y;
     float y3 = y2 * y;

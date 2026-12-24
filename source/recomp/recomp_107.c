@@ -4920,6 +4920,14 @@ void f_774610(Ctx* restrict c) {
 }
 
 void __attribute__((hot)) f_774a90(Ctx* restrict c) {
+  {
+    uint32_t _self = c->ecx, _m = LD32(c->esp + 4u), _a = LD32(c->esp + 8u);
+    if (LD32(_self + 0xccu) == _m && LD32(_self + 0xd0u) == _a && _m != 1u) {
+      c->target = LD32(c->esp);
+      c->esp += 16u;
+      return;
+    }
+  }
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;

@@ -19040,50 +19040,27 @@ L_76393a:
   /* 763990 call 0x76dc70 */ { unsigned fd0 = c->fdepth; SYNC_OUT_SEL(c->esp = esp, c->ebx = ebx, RC_POISON(eax), RC_POISON(ecx), RC_POISON(edx), RC_POISON(ebp), RC_POISON(esi), RC_POISON(edi)); if (RC_ON(23432)) { c->esp -= 4; ST32(c->esp, 0x763995u); f_76dc70(c); RC_CHECKRET(0x763995u, 0x76dc70u, 0x763995u); } else rc_native(c, 0x76dc70u); SYNC_IN_SEL(esp = c->esp, eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx); RC_CHECKFPU(fd0 + 0, 0x763990u); }
   /* 763995 add esp, 0x18 */ { uint32_t a = esp, b = 0x18u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
 L_763998:
-  /* 763998 mov eax, dword ptr [ebp + 0x90] */ eax = LD32((uint32_t)(ebp + 0x90u));
-  /* 76399e mov ecx, dword ptr [eax + 0x1c] */ ecx = LD32((uint32_t)(eax + 0x1cu));
-  /* 7639a1 fild dword ptr [eax + 0x1c] */ s0 = ((rc_ff)(int32_t)LD32((uint32_t)(eax + 0x1cu)));
-  /* 7639a4 test ecx, ecx */ { uint32_t a = ecx, b = ecx, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
-  /* 7639a6 jge 0x7639ae */ if ((sf==of)) { goto L_7639ae; }
-  /* 7639a8 fadd dword ptr [0x86f860] */ s0 = s0 + (rc_ff)LDF32((uint32_t)(0x86f860u));
-L_7639ae:
-  /* 7639ae fdivr dword ptr [0x86f840] */ s0 = (rc_ff)LDF32((uint32_t)(0x86f840u)) / s0;
-  /* 7639b4 mov dword ptr [esp + 0x20], 0x3f800000 */ ST32((uint32_t)(esp + 0x20u), 0x3f800000u);
-  /* 7639bc mov ecx, dword ptr [esp + 0x20] */ ecx = LD32((uint32_t)(esp + 0x20u));
-  /* 7639c0 mov dword ptr [esp + 0x24], 0x3f800000 */ ST32((uint32_t)(esp + 0x24u), 0x3f800000u);
-  /* 7639c8 mov edx, dword ptr [esp + 0x24] */ edx = LD32((uint32_t)(esp + 0x24u));
-  /* 7639cc mov dword ptr [esp + 0x6c], 0 */ ST32((uint32_t)(esp + 0x6cu), 0x0u);
-  /* 7639d4 mov eax, 0x9717b8 */ eax = 0x9717b8u;
-  /* 7639d9 lea esp, [esp] */ esp = (uint32_t)(esp);
-L_7639e0:
-  /* 7639e0 fild dword ptr [esp + 0x6c] */ s1 = ((rc_ff)(int32_t)LD32((uint32_t)(esp + 0x6cu)));
-  /* 7639e4 lea esi, [eax - 0x100] */ esi = (uint32_t)(eax + 0xffffff00u);
-  /* 7639ea mov dword ptr [esp + 0x1c], 0 */ ST32((uint32_t)(esp + 0x1cu), 0x0u);
-  /* 7639f2 fmul st(1) */ s1 = s1 * s0;
-  /* 7639f4 fst dword ptr [esp + 0x18] */ STF32((uint32_t)(esp + 0x18u), s1);
-  /* 7639f8 mov edi, dword ptr [esp + 0x18] */ edi = LD32((uint32_t)(esp + 0x18u));
-  /* 7639fc mov dword ptr [esi], edi */ ST32((uint32_t)(esi), edi);
-  /* 7639fe fstp dword ptr [esp + 0x18] */ STF32((uint32_t)(esp + 0x18u), s1); ;
-  /* 763a02 mov edi, dword ptr [esp + 0x1c] */ edi = LD32((uint32_t)(esp + 0x1cu));
-  /* 763a06 mov dword ptr [esi + 4], edi */ ST32((uint32_t)(esi + 0x4u), edi);
-  /* 763a09 mov edi, dword ptr [esp + 0x18] */ edi = LD32((uint32_t)(esp + 0x18u));
-  /* 763a0d mov dword ptr [esi + 8], ecx */ ST32((uint32_t)(esi + 0x8u), ecx);
-  /* 763a10 mov dword ptr [esi + 0xc], edx */ ST32((uint32_t)(esi + 0xcu), edx);
-  /* 763a13 mov esi, eax */ esi = eax;
-  /* 763a15 mov dword ptr [esi], edi */ ST32((uint32_t)(esi), edi);
-  /* 763a17 mov dword ptr [esp + 0x1c], 0x3f800000 */ ST32((uint32_t)(esp + 0x1cu), 0x3f800000u);
-  /* 763a1f mov edi, dword ptr [esp + 0x1c] */ edi = LD32((uint32_t)(esp + 0x1cu));
-  /* 763a23 mov dword ptr [esi + 4], edi */ ST32((uint32_t)(esi + 0x4u), edi);
-  /* 763a26 mov dword ptr [esi + 8], ecx */ ST32((uint32_t)(esi + 0x8u), ecx);
-  /* 763a29 mov dword ptr [esi + 0xc], edx */ ST32((uint32_t)(esi + 0xcu), edx);
-  /* 763a2c mov esi, dword ptr [esp + 0x6c] */ esi = LD32((uint32_t)(esp + 0x6cu));
-  /* 763a30 inc esi */ { uint32_t a = esi, r; r = (a + 1) & 0xffffffffu; of = r == 0x80000000u; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esi = r; }
-  /* 763a31 add eax, 0x10 */ { uint32_t a = eax, b = 0x10u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); eax = r; }
-  /* 763a34 cmp eax, 0x9718b8 */ { uint32_t a = eax, b = 0x9718b8u, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
-  /* 763a39 mov dword ptr [esp + 0x6c], esi */ ST32((uint32_t)(esp + 0x6cu), esi);
-  /* 763a3d jl 0x7639e0 */ if ((sf!=of)) { BARRIER; goto L_7639e0; }
-  /* 763a3f mov al, byte ptr [0x972ab0] */ eax = (eax & 0xffffff00u) | (((uint32_t)(LD8((uint32_t)(0x972ab0u))) & 0xffu) << 0);
-  /* 763a44 fstp st(0) */ s0 = s0; ;
+  {
+    static uint32_t s_uv_last_n = 0xffffffffu;
+    uint32_t _em2 = LD32(ebp + 0x90u);
+    uint32_t _n   = LD32(_em2 + 0x1cu);
+    if (_n != s_uv_last_n) {
+      s_uv_last_n = _n;
+      float _inv = 1.0f / (float)_n;
+      for (uint32_t _i = 0u; _i < 16u; _i++) {
+        float _u = (float)_i * _inv;
+        uint32_t _a = 0x9717b8u + _i * 16u;
+        uint32_t _s = _a - 0x100u;
+        STF32(_s, _u); STF32(_s + 4u, 0.0f); STF32(_s + 8u, _u); STF32(_s + 12u, 1.0f);
+        STF32(_a, _u); STF32(_a + 4u, 1.0f); STF32(_a + 8u, _u); STF32(_a + 12u, 1.0f);
+      }
+    }
+    eax = (0x9718b8u & 0xffffff00u) | ((uint32_t)LD8(0x972ab0u) & 0xffu);
+    ecx = 0x3f800000u;
+    edx = 0x3f800000u;
+    esi = 16u;
+    ST32(esp + 0x6cu, 16u);
+  }
   /* 763a46 test al, al */ { uint32_t a = (eax & 0xffu), b = (eax & 0xffu), r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 7) & 1); pf = PARITY(r); }
   /* 763a48 je 0x763a97 */ if (zf) { goto L_763a97; }
   /* 763a4a mov edx, dword ptr [0x971f00] */ edx = LD32((uint32_t)(c->tls[4] + 0x0u));

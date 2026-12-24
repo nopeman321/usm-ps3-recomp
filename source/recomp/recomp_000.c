@@ -1367,6 +1367,7 @@ L_401a91:
 }
 
 void __attribute__((hot)) f_401aa0(Ctx* restrict c) {
+  { uint32_t _self = c->ecx, _val = LD32(c->esp + 4u); if (LD32(_self + 8u) == _val) { c->target = LD32(c->esp); c->esp += 8u; return; } }
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -1392,6 +1393,7 @@ L_401ac1:
 }
 
 void __attribute__((hot)) f_401ad0(Ctx* restrict c) {
+  { uint32_t _self = c->ecx, _val = LD32(c->esp + 4u); if (LD32(_self + 0xcu) == _val) { c->target = LD32(c->esp); c->esp += 8u; return; } }
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -1467,6 +1469,7 @@ L_401b51:
 }
 
 void __attribute__((hot)) f_401b60(Ctx* restrict c) {
+  { uint32_t _self = c->ecx, _val = LD32(c->esp + 4u); if (LD32(_self + 0x18u) == _val) { c->target = LD32(c->esp); c->esp += 8u; return; } }
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -1492,6 +1495,7 @@ L_401b81:
 }
 
 void __attribute__((hot)) f_401b90(Ctx* restrict c) {
+  { uint32_t _self = c->ecx, _val = LD32(c->esp + 4u); if (LD32(_self + 0x1cu) == _val) { c->target = LD32(c->esp); c->esp += 8u; return; } }
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -1543,6 +1547,7 @@ L_401be4:
 }
 
 void __attribute__((hot)) f_401bf0(Ctx* restrict c) {
+  { uint32_t _self = c->ecx, _val = LD32(c->esp + 4u); if (LD32(_self + 0x48u) == _val) { c->target = LD32(c->esp); c->esp += 8u; return; } }
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -1568,6 +1573,7 @@ L_401c11:
 }
 
 void __attribute__((hot)) f_401c20(Ctx* restrict c) {
+  { uint32_t _self = c->ecx, _val = LD32(c->esp + 4u); if (LD32(_self + 0x4cu) == _val) { c->target = LD32(c->esp); c->esp += 8u; return; } }
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -1619,6 +1625,7 @@ L_401c74:
 }
 
 void __attribute__((hot)) f_401c80(Ctx* restrict c) {
+  { uint32_t _self = c->ecx, _val = LD32(c->esp + 4u); if (LD32(_self + 0x60u) == _val) { c->target = LD32(c->esp); c->esp += 8u; return; } }
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;

@@ -3235,33 +3235,18 @@ void __attribute__((hot)) f_4118f0(Ctx* restrict c) {
 }
 
 void __attribute__((hot)) f_411970(Ctx* restrict c) {
-  uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
-  uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
-  (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
-  RC_RETSAVE;
-  RC_HIT(336);
-  /* 411970 push esi */ { uint32_t v = esi; esp -= 4; ST32(esp, v); }
-  /* 411971 mov esi, ecx */ esi = ecx;
-  /* 411973 mov ecx, dword ptr [esp + 8] */ ecx = LD32((uint32_t)(esp + 0x8u));
-  /* 411977 mov esi, dword ptr [esi] */ esi = LD32((uint32_t)(esi));
-  /* 411979 mov eax, 1 */ eax = 0x1u;
-  /* 41197e shl eax, cl */ { uint32_t a = eax, n = (ecx & 0xffu) & 31, r; if (n) { r = (uint32_t)(((uint64_t)a << n) & 0xffffffffu); cf = n <= 32 ? (a >> (32 - n)) & 1 : 0; of = ((r >> 31) & 1) ^ cf; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); eax = r; } }
-  /* 411980 mov ecx, dword ptr [esi] */ ecx = LD32((uint32_t)(esi));
-  /* 411982 mov esi, dword ptr [esi + 4] */ esi = LD32((uint32_t)(esi + 0x4u));
-  /* 411985 cdq  */ edx = (int32_t)eax < 0 ? 0xffffffffu : 0;
-  /* 411986 and ecx, eax */ { uint32_t a = ecx, b = eax, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); ecx = r; }
-  /* 411988 and esi, edx */ { uint32_t a = esi, b = edx, r; r = a & b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esi = r; }
-  /* 41198a cmp ecx, eax */ { uint32_t a = ecx, b = eax, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
-  /* 41198c jne 0x41199b */ if (!zf) { goto L_41199b; }
-  /* 41198e cmp esi, edx */ { uint32_t a = esi, b = edx, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); }
-  /* 411990 jne 0x41199b */ if (!zf) { goto L_41199b; }
-  /* 411992 mov eax, 1 */ eax = 0x1u;
-  /* 411997 pop esi */ { uint32_t v = LD32(esp); esp += 4; esi = v; }
-  /* 411998 ret 4 */ c->target = LD32(esp); esp += 8; RC_RETCHK(ebx, 0x411970u); RC_RETCHK(ebp, 0x411970u); RC_RETCHK(esi, 0x411970u); RC_RETCHK(edi, 0x411970u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->esi = esi); return;
-L_41199b:
-  /* 41199b xor eax, eax */ { uint32_t a = eax, b = eax, r; r = a ^ b; cf = 0; of = 0; zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); eax = r; }
-  /* 41199d pop esi */ { uint32_t v = LD32(esp); esp += 4; esi = v; }
-  /* 41199e ret 4 */ c->target = LD32(esp); esp += 8; RC_RETCHK(ebx, 0x411970u); RC_RETCHK(ebp, 0x411970u); RC_RETCHK(esi, 0x411970u); RC_RETCHK(edi, 0x411970u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->esi = esi); return;
+  uint32_t tbl = LD32(c->ecx);
+  uint32_t bit = LD32(c->esp + 4u) & 31u;
+  uint32_t m_lo = 1u << bit;
+  uint32_t m_hi = ((int32_t)m_lo < 0) ? 0xffffffffu : 0u;
+  uint32_t lo = LD32(tbl) & m_lo;
+  uint32_t hi = LD32(tbl + 4u) & m_hi;
+  c->eax = (lo == m_lo && hi == m_hi) ? 1u : 0u;
+  c->ecx = lo;
+  c->edx = m_hi;
+  c->target = LD32(c->esp);
+  c->esp += 8u;
+  return;
 }
 
 void __attribute__((hot)) f_4119b0(Ctx* restrict c) {
@@ -4985,40 +4970,23 @@ void __attribute__((hot)) f_4127a0(Ctx* restrict c) {
 }
 
 void __attribute__((hot)) f_412870(Ctx* restrict c) {
-  rc_ff s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0; /* static x87 stack, takes 0 leaves 0 */ 
-  (void)s0; (void)s1; (void)s2; (void)s3; (void)s4; (void)s5; (void)s6; (void)s7;
-  uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
-  uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
-  (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
-  RC_RETSAVE;
-  RC_HIT(401);
-  /* 412870 sub esp, 0x10 */ { uint32_t a = esp, b = 0x10u, r; r = (a - b) & 0xffffffffu; cf = a < b; of = ((((a ^ b) & (a ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
-  /* 412873 mov eax, dword ptr [esp + 0x18] */ eax = LD32((uint32_t)(esp + 0x18u));
-  /* 412877 fld dword ptr [eax] */ s0 = ((rc_ff)LDF32((uint32_t)(eax)));
-  /* 412879 mov ecx, dword ptr [esp + 0x1c] */ ecx = LD32((uint32_t)(esp + 0x1cu));
-  /* 41287d fmul dword ptr [ecx] */ s0 = s0 * (rc_ff)LDF32((uint32_t)(ecx));
-  /* 41287f fstp dword ptr [esp] */ STF32((uint32_t)(esp), s0); ;
-  /* 412882 mov edx, dword ptr [esp] */ edx = LD32((uint32_t)(esp));
-  /* 412885 fld dword ptr [eax + 4] */ s0 = ((rc_ff)LDF32((uint32_t)(eax + 0x4u)));
-  /* 412888 fmul dword ptr [ecx + 4] */ s0 = s0 * (rc_ff)LDF32((uint32_t)(ecx + 0x4u));
-  /* 41288b fstp dword ptr [esp + 4] */ STF32((uint32_t)(esp + 0x4u), s0); ;
-  /* 41288f fld dword ptr [eax + 8] */ s0 = ((rc_ff)LDF32((uint32_t)(eax + 0x8u)));
-  /* 412892 fmul dword ptr [ecx + 8] */ s0 = s0 * (rc_ff)LDF32((uint32_t)(ecx + 0x8u));
-  /* 412895 fstp dword ptr [esp + 8] */ STF32((uint32_t)(esp + 0x8u), s0); ;
-  /* 412899 fld dword ptr [eax + 0xc] */ s0 = ((rc_ff)LDF32((uint32_t)(eax + 0xcu)));
-  /* 41289c mov eax, dword ptr [esp + 0x14] */ eax = LD32((uint32_t)(esp + 0x14u));
-  /* 4128a0 fmul dword ptr [ecx + 0xc] */ s0 = s0 * (rc_ff)LDF32((uint32_t)(ecx + 0xcu));
-  /* 4128a3 mov ecx, eax */ ecx = eax;
-  /* 4128a5 mov dword ptr [ecx], edx */ ST32((uint32_t)(ecx), edx);
-  /* 4128a7 mov edx, dword ptr [esp + 4] */ edx = LD32((uint32_t)(esp + 0x4u));
-  /* 4128ab mov dword ptr [ecx + 4], edx */ ST32((uint32_t)(ecx + 0x4u), edx);
-  /* 4128ae fstp dword ptr [esp + 0xc] */ STF32((uint32_t)(esp + 0xcu), s0); ;
-  /* 4128b2 mov edx, dword ptr [esp + 8] */ edx = LD32((uint32_t)(esp + 0x8u));
-  /* 4128b6 mov dword ptr [ecx + 8], edx */ ST32((uint32_t)(ecx + 0x8u), edx);
-  /* 4128b9 mov edx, dword ptr [esp + 0xc] */ edx = LD32((uint32_t)(esp + 0xcu));
-  /* 4128bd mov dword ptr [ecx + 0xc], edx */ ST32((uint32_t)(ecx + 0xcu), edx);
-  /* 4128c0 add esp, 0x10 */ { uint32_t a = esp, b = 0x10u, r; r = (a + b) & 0xffffffffu; cf = r < a; of = ((((a ^ r) & (b ^ r)) >> 31) & 1); zf = r == 0; sf = ((r >> 31) & 1); pf = PARITY(r); esp = r; }
-  /* 4128c3 ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(ebx, 0x412870u); RC_RETCHK(ebp, 0x412870u); RC_RETCHK(esi, 0x412870u); RC_RETCHK(edi, 0x412870u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx); return;
+  uint32_t out = LD32(c->esp + 4u);
+  uint32_t a   = LD32(c->esp + 8u);
+  uint32_t b   = LD32(c->esp + 12u);
+  float r0 = LDF32(a)       * LDF32(b);
+  float r1 = LDF32(a + 4u)  * LDF32(b + 4u);
+  float r2 = LDF32(a + 8u)  * LDF32(b + 8u);
+  float r3 = LDF32(a + 12u) * LDF32(b + 12u);
+  STF32(out,       r0);
+  STF32(out + 4u,  r1);
+  STF32(out + 8u,  r2);
+  STF32(out + 12u, r3);
+  c->eax = out;
+  c->ecx = out;
+  c->edx = LD32(out + 12u);
+  c->target = LD32(c->esp);
+  c->esp += 4u;
+  return;
 }
 
 void f_4128d0(Ctx* restrict c) {
