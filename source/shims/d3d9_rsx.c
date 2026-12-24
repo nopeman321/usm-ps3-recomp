@@ -2136,17 +2136,12 @@ static void rsx_bind_display_surface(uint32_t buf_idx) {
 
 static void rsx_hw_init(void) {
     videoState vstate;
-    videoResolution vres;
     memset(&vstate, 0, sizeof(vstate));
-    memset(&vres, 0, sizeof(vres));
-    if (videoGetState(0, 0, &vstate) == 0 &&
-        videoGetResolution(vstate.displayMode.resolution, &vres) == 0) {
-        g_disp_w = (vres.width > 0u && vres.width <= 1920u) ? vres.width : 1280u;
-        g_disp_h = (vres.height > 0u && vres.height <= 1080u) ? vres.height : 720u;
-    } else {
-        g_disp_w = 1280u;
-        g_disp_h = 720u;
-    }
+    (void)videoGetState(0, 0, &vstate);
+    /* M29 720p target: always present at 1280x720 regardless of the XMB output mode.
+     * This keeps the display/scene buffers and fill-rate cost bounded on real PS3. */
+    g_disp_w = 1280u;
+    g_disp_h = 720u;
 
     g_io_buf = memalign(1u << 20, RSX_IO_SIZE);
     if (!g_io_buf) {
@@ -2165,7 +2160,7 @@ static void rsx_hw_init(void) {
 
     videoConfiguration vcfg;
     memset(&vcfg, 0, sizeof(vcfg));
-    vcfg.resolution = vstate.displayMode.resolution ? vstate.displayMode.resolution : VIDEO_RESOLUTION_720;
+    vcfg.resolution = VIDEO_RESOLUTION_720;
     vcfg.format     = VIDEO_BUFFER_FORMAT_XRGB;
     vcfg.pitch      = ALIGN_UP(g_disp_w * 4u, 64u);
     videoConfigure(0, &vcfg, NULL, 0);
@@ -2187,8 +2182,8 @@ static void rsx_hw_init(void) {
         g_vram_rt_total += disp_bytes;
     }
 
-    /* Scene Color + Depth fixed for up to 1920x1080 without reallocating */
-    uint32_t max_rt_bytes = ALIGN_UP(1920u * 4u, 64u) * 1080u; /* 8,294,400 B (~7.91 MB) */
+    /* Scene Color + Depth sized for the 1280x720 target (no 1080p realloc needed). */
+    uint32_t max_rt_bytes = ALIGN_UP(1280u * 4u, 64u) * 720u; /* 3,686,400 B (~3.52 MiB) */
     g_scene_color_bytes = max_rt_bytes;
     g_scene_depth_bytes = max_rt_bytes;
     g_scene_color_ptr   = (uint8_t*)rsxMemalign(128u, g_scene_color_bytes);

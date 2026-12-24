@@ -105,3 +105,12 @@ Hardware log saved at `build/hw_m28_logs/usm_boot.log` (`usm_diag.txt` alongside
 3. **Hardware PPU hotspot M29**: optimize in descending hardware measured cost: `75b7a0` (6.0–6.5 ms; continue particle inner-loop reductions / avoid redundant emitter work), `41e4b0` (3.1–3.4 ms), `41c4c0` (2.0–2.4 ms), `547250` (4.4–5.8 ms), `540380` (3.0–3.6 ms). `55d650` already ~3.1 ms on hardware, `7419c0`/`54e1b0` sum is mostly the two callees above.
 4. **Input/visual verification on real PS3** after each install: 720p HUD/scene, particle sparks, clean PS/Home exit, final XDR/oom/ev and temperatures.
 5. Re-verify every code round in RPCS3 (`perf_benchmark.py M29 ...`) and real PS3 hardware before commit; keep `.text`, XDR, FP40 gates and clean commits.
+
+## 7. M29 (720p output + XDR headroom) — RPCS3 verified, hardware pending
+
+Changes: `rsx_hw_init` now always configures `VIDEO_RESOLUTION_720` and 1280x720 display buffers (independent of XMB 1080p); scene color/depth buffers sized for 720p; guest arena cap reduced 98 MB -> 94 MB (heap 80 MB, staging 4 MB) to restore XDR headroom.
+
+- Build `USM000063.pkg`: `.text = 63,356,748 B`; EBOOT `d1358379…dceb37`.
+- RPCS3 run `M29b-perf-20261224-1419`: confirmed **`1280x720->1280x720`**, `RSX Ready: disp=1280x720, rt_pool=15712 KB` (was 33,712 KB), **`xdr av=9.0 MB`** (was 4.0 MB), `oom=0`, `ev=0`. `heap=80.0 MB` (used ~72 MB peak in run).
+- FPS in this RPCS3 run: menu `60.7 @ drw=410`; populated `45.5–50.5` (`avg 48.09 @ drw=425`, low `35.5` transient). This is below M28's `54.9 @ drw 475.8`; all hotspots were uniformly ~20–40% slower, suggesting host contention/run variance, but it must be rechecked (rerun RPCS3 and hardware). Visual captures `M29b-04/06` clean at 1280x720.
+- Hardware PS3 was unreachable during M29 (off/offline); next round first verify M29 on hardware when reachable: expect `disp=1280x720`, `rt_pool≈15712 KB`, `xdr av` increase from 0.9 to ~4.9 MB, and measure FPS impact. If FPS still ~18–20 at 720p, continue hardware PPU targets (`75b7a0`, `41e4b0`, `41c4c0`, `547250`, `540380`).

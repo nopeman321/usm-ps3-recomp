@@ -194,10 +194,10 @@ static int reserve_guest_arena(void) {
                  (unsigned)(mem_info.avail >> 10), (double)mem_info.avail / (double)ONE_MIB);
     }
 
-    /* Step down from 98 MB (84 MB Win32 heap + 4 MB staging, keeps >= 17 MB XDR headroom)
-     * to 64 MB floor; prefer 1M pages, fall back to 64K on fragmentation. */
+    /* Step down from 94 MB (80 MB Win32 heap + 4 MB staging; keeps >= 4 MB XDR
+     * headroom on PS3HEN) to 64 MB floor; prefer 1M pages, fall back to 64K. */
     uint32_t max_mb = GUEST_ARENA_MAX / ONE_MIB;
-    if (max_mb > 98u) max_mb = 98u;
+    if (max_mb > 94u) max_mb = 94u;
     for (uint32_t mb = max_mb; mb >= GUEST_ARENA_MIN / ONE_MIB; mb--) {
         uint32_t sz = mb * ONE_MIB;
         if (try_alloc_mmapper(sz, SYS_MEMORY_PAGE_SIZE_1M, "1M") == 0) {
