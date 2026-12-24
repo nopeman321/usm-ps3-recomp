@@ -5770,7 +5770,7 @@ L_775493:
   /* 7754a8 ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(esi, 0x7753c0u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx, c->ebx = ebx, c->ebp = ebp, c->esi = esi, c->edi = edi); return;
 }
 
-void __attribute__((hot)) f_7754b0(Ctx* restrict c) {
+void __attribute__((hot)) fo_7754b0(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -14077,4 +14077,3 @@ void f_77ad10(Ctx* restrict c) {
   /* 77ad21 mov dword ptr [ecx + 0x4c], eax */ ST32((uint32_t)(ecx + 0x4cu), eax);
   /* 77ad24 ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(edx, 0x77ad10u); RC_RETCHK(ebx, 0x77ad10u); RC_RETCHK(ebp, 0x77ad10u); RC_RETCHK(esi, 0x77ad10u); RC_RETCHK(edi, 0x77ad10u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx); return;
 }
-

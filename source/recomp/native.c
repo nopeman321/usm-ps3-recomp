@@ -35,6 +35,9 @@ extern uint32_t win32_arena_alloc(uint32_t size);
 extern void     win32_arena_free(uint32_t guest_ptr);
 extern uint32_t win32_perm_alloc(uint32_t size);
 extern uint32_t win32_guest_call(uint32_t fn, int nargs, const uint32_t* args);
+extern void     fo_76dc70(Ctx* restrict c);
+extern void     fo_76dba0(Ctx* restrict c);
+extern void     fo_7754b0(Ctx* restrict c);
 
 /* =========================================================================
  * Mode 3 Parallel PPU EXEC Worker State (Big-Endian Safe, Guest-Arena Tables)
@@ -639,6 +642,122 @@ void __attribute__((hot)) f_76dc30(Ctx* restrict c) {
     c->ecx = s;
     c->edx = t;
     ret_pop(c, 0u);
+}
+
+/* M27: Native render-state cache hit fast path (f_76dc70, ~2.7k calls/frame).
+ * Cache key/value table stays byte-identical to the guest layout at 0x972240. */
+void __attribute__((hot)) f_76dc70(Ctx* restrict c) {
+    uint32_t sp = c->esp;
+    uint32_t st  = LD32(sp + 4u);
+    uint32_t sub = LD32(sp + 8u);
+    uint32_t val = LD32(sp + 12u);
+    uint32_t idx = st * 0x21u + sub;
+    uint32_t slot = 0x972240u + idx * 4u;
+    if (__builtin_expect(LD32(slot) != val, 0)) {
+        fo_76dc70(c);
+        return;
+    }
+    c->eax = idx;
+    c->ecx = st;
+    c->edx = sub;
+    ret_pop(c, 0u);
+}
+
+/* M27: Native float-state cache for f_76dba0 (~500 calls/frame).
+ * Keeps the two device state slots (0xc3/0xaf) and their float bit cache
+ * byte-identical, falling through to the virtual setter only on change. */
+void __attribute__((hot)) f_76dba0(Ctx* restrict c) {
+    uint32_t sp = c->esp;
+    float v = LDF32(sp + 4u) * LDF32(0x93af20u);
+    uint32_t bits = B(v);
+    uint32_t saved_ecx = c->ecx;
+    uint32_t saved_ebx = c->ebx, saved_ebp = c->ebp;
+    uint32_t saved_esi = c->esi, saved_edi = c->edi;
+    if (__builtin_expect(LDF32(0x973a20u) != v, 1)) {
+        uint32_t dev = LD32(0x971f94u);
+        uint32_t vt  = LD32(dev);
+        uint32_t callsp = sp - 16u;
+        ST32(callsp + 0u, dev);
+        ST32(callsp + 4u, 0xc3u);
+        ST32(callsp + 8u, bits);
+        c->ecx = vt;
+        c->edx = bits;
+        c->esp = callsp;
+        rc_call(c, LD32(vt + 0xe4u), 0x76dbe0u);
+        ST32(0x973a20u, bits);
+    }
+    if (__builtin_expect(LDF32(0x973a24u) != v, 1)) {
+        uint32_t dev = LD32(0x971f94u);
+        uint32_t vt  = LD32(dev);
+        uint32_t callsp = sp - 16u;
+        ST32(callsp + 0u, dev);
+        ST32(callsp + 4u, 0xafu);
+        ST32(callsp + 8u, bits);
+        c->ecx = vt;
+        c->edx = bits;
+        c->esp = callsp;
+        rc_call(c, LD32(vt + 0xe4u), 0x76dc17u);
+        ST32(0x973a24u, bits);
+    }
+    c->ecx = saved_ecx;
+    c->ebx = saved_ebx;
+    c->ebp = saved_ebp;
+    c->esi = saved_esi;
+    c->edi = saved_edi;
+    c->target = LD32(sp);
+    c->esp = sp + 4u;
+}
+
+/* M27: Native SetTexture cache fast path (f_7754b0, ~400 calls/frame).
+ * Mirrors type 0x10/0x11 aliasing, refreshes the TLS device tag, and skips the
+ * guest body only when the stage already binds the same D3D texture and the
+ * dirty flag is clear. The remaining f_401e00 state-refresh call is preserved. */
+void __attribute__((hot)) f_7754b0(Ctx* restrict c) {
+    uint32_t sp    = c->esp;
+    uint32_t stage = LD32(sp + 4u);
+    uint32_t obj   = LD32(sp + 8u);
+    uint32_t type  = LD8(obj + 0xcu);
+    if (__builtin_expect(type == 0x10u || type == 0x11u, 1)) {
+        uint32_t node = obj;
+        if (type == 0x10u) {
+            uint32_t cnt = LD32(obj + 0x58u);
+            if (__builtin_expect(cnt == 0u, 0)) {
+                fo_7754b0(c);
+                return;
+            }
+            uint32_t off = LD32(0x97383cu);
+            uint32_t idx = (off < cnt) ? off : (off % cnt);
+            node = LD32(LD32(obj + 0x5cu) + idx * 4u);
+        }
+        uint32_t dirty = LD32(node + 0x48u);
+        uint32_t tex = node;
+        if (LD8(node + 0xcu) == 0x11u) {
+            tex = LD32(node + 0x58u);
+        }
+        uint32_t d3dtex = LD32(tex + 0x3cu);
+        if (__builtin_expect(dirty == 0u && LD32(0x93bd50u + stage * 4u) == d3dtex, 1)) {
+            ST32(tex + 0x38u, LD32(c->tls[5]));
+            uint32_t flags = LD32(sp + 12u);
+            uint32_t val   = LD32(sp + 16u);
+            uint32_t callsp = sp - 16u;
+            ST32(callsp + 0u, 0x775641u);
+            ST32(callsp + 4u, stage);
+            ST32(callsp + 8u, flags);
+            ST32(callsp + 12u, val);
+            uint32_t saved_ebp = c->ebp;
+            c->eax = flags;
+            c->ecx = 0x93bd50u;
+            c->edx = val;
+            c->ebp = stage;
+            c->esp = callsp;
+            f_401e00(c);
+            c->ebp = saved_ebp;
+            c->target = LD32(sp);
+            c->esp = sp + 4u;
+            return;
+        }
+    }
+    fo_7754b0(c);
 }
 
 void __attribute__((hot)) f_772250(Ctx* restrict c) {
@@ -1674,10 +1793,10 @@ void f_81e320(Ctx* restrict c) {
 extern void f_75bb40(Ctx* restrict c);
 extern void f_75bc10(Ctx* restrict c);
 
-static inline float pt_sin_lane(float a, uint32_t lane,
-                                float half, float quarter, float k1, float k9) {
-    uint32_t off = lane * 4u;
-    float m  = (-fabsf(a)) * LDF32(0x882518u + off);
+static inline float pt_sin_lane(float a, float half, float quarter,
+                                float m_k, float k3, float k5,
+                                float k7, float k1, float k9) {
+    float m  = (-fabsf(a)) * m_k;
     float cm = (m <= 0.0f && m >= -2147483648.0f) ? (float)(int32_t)m : ceilf(m);
     float f  = cm - m;
     float y  = fabsf(f - half) - quarter;
@@ -1688,9 +1807,9 @@ static inline float pt_sin_lane(float a, uint32_t lane,
     float y7 = y3 * y4;
     float y9 = y5 * y4;
     float q  = y9 * k9;
-    q += y7 * LDF32(0x882578u + off);
-    q += y5 * LDF32(0x882568u + off);
-    q += y3 * LDF32(0x882558u + off);
+    q += y7 * k7;
+    q += y5 * k5;
+    q += y3 * k3;
     return y * k1 + q;
 }
 
@@ -1718,8 +1837,7 @@ static inline void pt_lerp4(float out[4], uint32_t tb, float t,
     }
 }
 
-static inline void pt_rand_vec4(float out[4], uint32_t p, float t_arg,
-                                uint32_t* io_rng, float rk) {
+static inline void pt_rand_prepare(void) {
     if (__builtin_expect((LD32(0x971638u) & 3u) != 3u, 0)) {
         uint32_t fl = LD32(0x971638u);
         if (!(fl & 1u)) {
@@ -1735,6 +1853,11 @@ static inline void pt_rand_vec4(float out[4], uint32_t p, float t_arg,
             ST32(0x971620u, 0x40000000u); ST32(0x971624u, 0x40000000u);
         }
     }
+}
+
+static inline void pt_rand_vec4_cached(float out[4], uint32_t p, float t_arg,
+                                       uint32_t* io_rng, float rk,
+                                       const float rm[4], const float ra[4]) {
     uint32_t r = *io_rng;
     uint32_t v[3];
     for (int i = 0; i < 3; i++) {
@@ -1745,10 +1868,10 @@ static inline void pt_rand_vec4(float out[4], uint32_t p, float t_arg,
     float x = (float)(int32_t)v[0] * rk;
     float y = (float)(int32_t)v[1] * rk;
     float z = (float)(int32_t)v[2] * rk;
-    out[0] = (LDF32(0x971618u) * x - LDF32(0x971628u)) * LDF32(p);
-    out[1] = (LDF32(0x97161cu) * y - LDF32(0x97162cu)) * LDF32(p + 4u);
-    out[2] = (LDF32(0x971620u) * z - LDF32(0x971630u)) * LDF32(p + 8u);
-    out[3] = (t_arg * LDF32(0x971624u) - LDF32(0x971634u)) * LDF32(p + 12u);
+    out[0] = (rm[0] * x - ra[0]) * LDF32(p);
+    out[1] = (rm[1] * y - ra[1]) * LDF32(p + 4u);
+    out[2] = (rm[2] * z - ra[2]) * LDF32(p + 8u);
+    out[3] = (t_arg * rm[3] - ra[3]) * LDF32(p + 12u);
 }
 
 static inline uint32_t pt_alloc_quad_slow(Ctx* restrict c, const float col[4],
@@ -1779,11 +1902,13 @@ static inline void pt_pack_comp_vert(uint32_t dst, const float v[3],
                                      uint32_t u, uint32_t fr) {
     uintptr_t p = RC_P(dst);
     if (__builtin_expect((p & 3u) == 0u, 1)) {
-        uint16_t* h = (uint16_t*)p;
-        h[0] = __builtin_bswap16((uint16_t)tl_f32(v[0]));
-        h[1] = __builtin_bswap16((uint16_t)tl_f32(v[1]));
-        h[2] = __builtin_bswap16((uint16_t)tl_f32(v[2]));
-        h[3] = __builtin_bswap16((uint16_t)((fr << 4) | (u & 15u)));
+        uint32_t* d = (uint32_t*)p;
+        uint32_t x = (uint32_t)tl_f32(v[0]) & 0xffffu;
+        uint32_t y = (uint32_t)tl_f32(v[1]) & 0xffffu;
+        uint32_t z = (uint32_t)tl_f32(v[2]) & 0xffffu;
+        uint32_t w = (uint32_t)((fr << 4) | (u & 15u)) & 0xffffu;
+        d[0] = __builtin_bswap32(x | (y << 16));
+        d[1] = __builtin_bswap32(z | (w << 16));
         return;
     }
     ST16(dst + 0u, (uint16_t)tl_f32(v[0]));
@@ -1797,11 +1922,20 @@ static inline void pt_pack_full_vert(uint32_t dst, const float v[3],
     uintptr_t p = RC_P(dst);
     if (__builtin_expect((p & 3u) == 0u, 1)) {
         uint32_t* d = (uint32_t*)p;
-        pt_stf32_aligned(&d[0], v[0]);
-        pt_stf32_aligned(&d[1], v[1]);
-        pt_stf32_aligned(&d[2], v[2]);
-        pt_stf32_aligned(&d[4], u);
-        pt_stf32_aligned(&d[5], vv);
+        uint32_t xy = B(v[0]), yz = B(v[1]);
+        uint32_t uv = B(u), vw = B(vv);
+        if (__builtin_expect((p & 7u) == 0u, 1)) {
+            uint64_t* q = (uint64_t*)p;
+            q[0] = ((uint64_t)__builtin_bswap32(xy) << 32) | __builtin_bswap32(yz);
+            d[2] = __builtin_bswap32(B(v[2]));
+            q[2] = ((uint64_t)__builtin_bswap32(uv) << 32) | __builtin_bswap32(vw);
+            return;
+        }
+        d[0] = __builtin_bswap32(xy);
+        d[1] = __builtin_bswap32(yz);
+        d[2] = __builtin_bswap32(B(v[2]));
+        d[4] = __builtin_bswap32(uv);
+        d[5] = __builtin_bswap32(vw);
         return;
     }
     STF32(dst + 0u,  v[0]);
@@ -1882,6 +2016,22 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
     const uint32_t nfr   = do_frame ? LD32(em + 0x1cu) : 1u;
 
     uint32_t rng = LD32(0x93ad40u);
+    uint32_t q_head = LD32(0x97163cu + 0x10u);
+    uint32_t q_tail = LD32(0x97163cu + 0x14u);
+    uint32_t q_buf  = LD32(0x97163cu + 0x18u);
+    float sin_mul[2], sin_c3[2], sin_c5[2], sin_c7[2];
+    if (do_rot) {
+        for (uint32_t l = 0u; l < 2u; l++) {
+            uint32_t off = l * 4u;
+            sin_mul[l] = LDF32(0x882518u + off);
+            sin_c3[l]  = LDF32(0x882558u + off);
+            sin_c5[l]  = LDF32(0x882568u + off);
+            sin_c7[l]  = LDF32(0x882578u + off);
+        }
+    }
+    float rand_m[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float rand_a[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    int rand_cached = 0;
     for (uint32_t idx = 0u; idx < count; idx++) {
         float rel[4] = {
             LDF32(p_pos)      - v_orig[0],
@@ -1912,14 +2062,11 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
                 col[k] = v_col[k] * LDF32(em + 0x60u + rc0 + (uint32_t)k * 4u) * c_lerp[k];
             }
 
-            uint32_t head = LD32(0x97163cu + 0x10u);
-            uint32_t tail = LD32(0x97163cu + 0x14u);
             uint32_t qptr;
-            if (__builtin_expect(tail < 0x2580u && tail != head, 1)) {
-                uint32_t qi = tail - head;
-                uint32_t base_vb = LD32(0x97163cu + 0x18u);
-                qptr = base_vb + (use_comp ? (qi * 48u) : (qi * 96u));
-                ST32(0x97163cu + 0x14u, tail + 1u);
+            if (__builtin_expect(q_tail < 0x2580u && q_tail != q_head, 1)) {
+                uint32_t qi = q_tail - q_head;
+                qptr = q_buf + (use_comp ? (qi * 48u) : (qi * 96u));
+                q_tail++;
                 uint32_t cb0 = (uint32_t)(uint8_t)tl_f32(col[2] * k255);
                 uint32_t cb1 = (uint32_t)(uint8_t)tl_f32(col[1] * k255);
                 uint32_t cb2 = (uint32_t)(uint8_t)tl_f32(col[0] * k255);
@@ -1937,11 +2084,16 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
                     ST32(qptr + 0x54u, packed_c);
                 }
             } else {
+                ST32(0x97163cu + 0x14u, q_tail);
                 qptr = pt_alloc_quad_slow(c, col, use_comp, rng);
                 if (!qptr) {
                     ST32(0x93ad40u, rng);
                     return;
                 }
+                q_head = LD32(0x97163cu + 0x10u);
+                q_tail = LD32(0x97163cu + 0x14u);
+                q_buf  = LD32(0x97163cu + 0x18u);
+                rand_cached = 0;
             }
 
             rng = rng * 0x41c64e6du + 0x3039u;
@@ -1954,8 +2106,14 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
             float p[4] = { rel[0], rel[1], rel[2], rel[3] };
             if (do_jitter) {
                 float jr0[4], jr1[4];
-                pt_rand_vec4(jr0, em + 0x4c0u, 0.0f, &rng, rk);
-                pt_rand_vec4(jr1, em + 0x4e0u, t_norm, &rng, rk);
+                if (__builtin_expect(!rand_cached, 0)) {
+                    pt_rand_prepare();
+                    ldv4(rand_m, 0x971618u);
+                    ldv4(rand_a, 0x971628u);
+                    rand_cached = 1;
+                }
+                pt_rand_vec4_cached(jr0, em + 0x4c0u, 0.0f, &rng, rk, rand_m, rand_a);
+                pt_rand_vec4_cached(jr1, em + 0x4e0u, t_norm, &rng, rk, rand_m, rand_a);
                 float t2 = t_norm * t_norm;
                 for (int k = 0; k < 4; k++) {
                     float v = p[k] + jr0[k] + (j_d[k] + jr1[k]) * t_norm + j_acc[k] * t2;
@@ -1975,9 +2133,13 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
                 uint32_t ri = (rng >> 29) << 4;
                 float ang = (t_norm * LDF32(em + 0x3c4u + ri) + LDF32(em + 0x3c0u + ri)) * k_rad;
                 if (p_spin) ang += spin_mul * spin_v;
-                float sc0 = pt_sin_lane(ang + k_hpi, 0u, k_half, k_qtr, k_s1, k_s9);
-                float sc1 = pt_sin_lane(ang,         1u, k_half, k_qtr, k_s1, k_s9);
-                for (int k = 0; k < 4; k++) {
+                float sc0 = pt_sin_lane(ang + k_hpi, k_half, k_qtr,
+                                        sin_mul[0], sin_c3[0], sin_c5[0], sin_c7[0],
+                                        k_s1, k_s9);
+                float sc1 = pt_sin_lane(ang, k_half, k_qtr,
+                                        sin_mul[1], sin_c3[1], sin_c5[1], sin_c7[1],
+                                        k_s1, k_s9);
+                for (int k = 0; k < 3; k++) {
                     rt[k] = rb0[k] * sc1 - ub0[k] * sc0;
                     up[k] = ub0[k] * sc1 + rb0[k] * sc0;
                 }
@@ -2032,6 +2194,7 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
         p_invl += stride;
         if (p_spin) p_spin += stride;
     }
+    ST32(0x97163cu + 0x14u, q_tail);
     ST32(0x93ad40u, rng);
 }
 

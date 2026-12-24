@@ -31,12 +31,15 @@ __attribute__((weak)) void f_75b950(Ctx* restrict c) { fo_75b950(c); }
 __attribute__((weak)) void f_75b9e0(Ctx* restrict c) { fo_75b9e0(c); }
 __attribute__((weak)) void f_75bf10(Ctx* restrict c) { fo_75bf10(c); }
 __attribute__((weak)) void f_76dc30(Ctx* restrict c) { fo_76dc30(c); }
+__attribute__((weak)) void f_76dc70(Ctx* restrict c) { fo_76dc70(c); }
+__attribute__((weak)) void f_76dba0(Ctx* restrict c) { fo_76dba0(c); }
 __attribute__((weak)) void f_76e050(Ctx* restrict c) { fo_76e050(c); }
 __attribute__((weak)) void f_76ea10(Ctx* restrict c) { fo_76ea10(c); }
 __attribute__((weak)) void f_771e40(Ctx* restrict c) { fo_771e40(c); }
 __attribute__((weak)) void f_772250(Ctx* restrict c) { fo_772250(c); }
 __attribute__((weak)) void f_772270(Ctx* restrict c) { fo_772270(c); }
 __attribute__((weak)) void f_775170(Ctx* restrict c) { fo_775170(c); }
+__attribute__((weak)) void f_7754b0(Ctx* restrict c) { fo_7754b0(c); }
 __attribute__((weak)) void f_7791a0(Ctx* restrict c) { fo_7791a0(c); }
 __attribute__((weak)) void f_779570(Ctx* restrict c) { fo_779570(c); }
 __attribute__((weak)) void f_7d36f3(Ctx* restrict c) { fo_7d36f3(c); }
