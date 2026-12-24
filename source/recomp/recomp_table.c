@@ -37,6 +37,11 @@ __attribute__((weak)) void f_75b950(Ctx* restrict c) { fo_75b950(c); }
 __attribute__((weak)) void f_75b9e0(Ctx* restrict c) { fo_75b9e0(c); }
 __attribute__((weak)) void f_75bf10(Ctx* restrict c) { fo_75bf10(c); }
 __attribute__((weak)) void f_76dc30(Ctx* restrict c) { fo_76dc30(c); }
+__attribute__((weak)) void f_769db0(Ctx* restrict c) { fo_769db0(c); }
+__attribute__((weak)) void f_769de0(Ctx* restrict c) { fo_769de0(c); }
+__attribute__((weak)) void f_769e00(Ctx* restrict c) { fo_769e00(c); }
+__attribute__((weak)) void f_769e20(Ctx* restrict c) { fo_769e20(c); }
+__attribute__((weak)) void f_76a030(Ctx* restrict c) { fo_76a030(c); }
 __attribute__((weak)) void f_76dc70(Ctx* restrict c) { fo_76dc70(c); }
 __attribute__((weak)) void f_76dba0(Ctx* restrict c) { fo_76dba0(c); }
 __attribute__((weak)) void f_76e050(Ctx* restrict c) { fo_76e050(c); }

@@ -2062,7 +2062,7 @@ void f_769da0(Ctx* restrict c) {
   /* 769da0 ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(eax, 0x769da0u); RC_RETCHK(ecx, 0x769da0u); RC_RETCHK(edx, 0x769da0u); RC_RETCHK(ebx, 0x769da0u); RC_RETCHK(ebp, 0x769da0u); RC_RETCHK(esi, 0x769da0u); RC_RETCHK(edi, 0x769da0u); SYNC_RET_SEL(c->esp = esp, c->eax = eax); return;
 }
 
-void __attribute__((hot)) f_769db0(Ctx* restrict c) {
+void __attribute__((hot)) fo_769db0(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -2088,7 +2088,7 @@ void f_769dd0(Ctx* restrict c) {
   /* 769ddf ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(ecx, 0x769dd0u); RC_RETCHK(edx, 0x769dd0u); RC_RETCHK(ebx, 0x769dd0u); RC_RETCHK(ebp, 0x769dd0u); RC_RETCHK(esi, 0x769dd0u); RC_RETCHK(edi, 0x769dd0u); SYNC_RET_SEL(c->esp = esp, c->eax = eax); return;
 }
 
-void __attribute__((hot)) f_769de0(Ctx* restrict c) {
+void __attribute__((hot)) fo_769de0(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -2100,7 +2100,7 @@ void __attribute__((hot)) f_769de0(Ctx* restrict c) {
   /* 769df0 ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(edx, 0x769de0u); RC_RETCHK(ebx, 0x769de0u); RC_RETCHK(ebp, 0x769de0u); RC_RETCHK(esi, 0x769de0u); RC_RETCHK(edi, 0x769de0u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx); return;
 }
 
-void f_769e00(Ctx* restrict c) {
+void fo_769e00(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -2112,7 +2112,7 @@ void f_769e00(Ctx* restrict c) {
   /* 769e10 ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(edx, 0x769e00u); RC_RETCHK(ebx, 0x769e00u); RC_RETCHK(ebp, 0x769e00u); RC_RETCHK(esi, 0x769e00u); RC_RETCHK(edi, 0x769e00u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx); return;
 }
 
-void __attribute__((hot)) f_769e20(Ctx* restrict c) {
+void __attribute__((hot)) fo_769e20(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;
@@ -2278,7 +2278,7 @@ L_769fbf:
   /* 769fbf ret  */ c->target = LD32(esp); esp += 4; RC_RETCHK(ebx, 0x769f50u); RC_RETCHK(ebp, 0x769f50u); RC_RETCHK(esi, 0x769f50u); RC_RETCHK(edi, 0x769f50u); SYNC_RET_SEL(c->esp = esp, c->eax = eax, c->ecx = ecx, c->edx = edx); return;
 }
 
-void __attribute__((hot)) f_76a030(Ctx* restrict c) {
+void __attribute__((hot)) fo_76a030(Ctx* restrict c) {
   uint32_t eax = c->eax, ecx = c->ecx, edx = c->edx, ebx = c->ebx, esp = c->esp, ebp = c->ebp, esi = c->esi, edi = c->edi;
   uint32_t cf = 0, zf = 0, sf = 0, of = 0, pf = 0, fcc = 0;
   (void)cf; (void)zf; (void)sf; (void)of; (void)pf; (void)fcc;

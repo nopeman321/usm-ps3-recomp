@@ -44,6 +44,11 @@ extern void     fo_4209c0(Ctx* restrict c);
 extern void     fo_5b87e0(Ctx* restrict c);
 extern void     fo_5b87f0(Ctx* restrict c);
 extern void     fo_5b8830(Ctx* restrict c);
+extern void     fo_769db0(Ctx* restrict c);
+extern void     fo_769de0(Ctx* restrict c);
+extern void     fo_769e00(Ctx* restrict c);
+extern void     fo_769e20(Ctx* restrict c);
+extern void     fo_76a030(Ctx* restrict c);
 
 /* =========================================================================
  * Mode 3 Parallel PPU EXEC Worker State (Big-Endian Safe, Guest-Arena Tables)
@@ -834,6 +839,52 @@ void __attribute__((hot)) f_5b8830(Ctx* restrict c) {
     uint32_t i = LD32(sp + 4u);
     c->eax = LD32(c->ecx + i * 4u + 0x17cu);
     ret_pop(c, 4u);
+}
+
+/* M34: native tiny TLS-state setters called from logic/render setup. */
+void __attribute__((hot)) f_769db0(Ctx* restrict c) {
+    uint32_t v = LD32(c->esp + 4u);
+    uint32_t d = LD32(c->tls[4]);
+    ST32(d + 0x39cu, v);
+    c->eax = v;
+    c->ecx = d;
+    ret_pop(c, 0u);
+}
+
+void __attribute__((hot)) f_769de0(Ctx* restrict c) {
+    uint32_t v = LD32(c->esp + 4u);
+    uint32_t d = LD32(c->tls[4]);
+    ST32(d + 0x3b4u, v);
+    c->eax = v;
+    c->ecx = d;
+    ret_pop(c, 0u);
+}
+
+void __attribute__((hot)) f_769e00(Ctx* restrict c) {
+    uint32_t b = LD8(c->esp + 4u) & 0xffu;
+    uint32_t d = LD32(c->tls[4]);
+    ST8(d + 0x3b8u, b);
+    c->eax = (c->eax & 0xffffff00u) | b;
+    c->ecx = d;
+    ret_pop(c, 0u);
+}
+
+void __attribute__((hot)) f_769e20(Ctx* restrict c) {
+    uint32_t b = LD8(c->esp + 4u) & 0xffu;
+    uint32_t d = LD32(c->tls[4]);
+    ST8(d + 0x3b9u, b);
+    c->eax = (c->eax & 0xffffff00u) | b;
+    c->ecx = d;
+    ret_pop(c, 0u);
+}
+
+void __attribute__((hot)) f_76a030(Ctx* restrict c) {
+    uint32_t old = LD32(c->tls[4]);
+    uint32_t nw  = LD32(old + 0x30cu);
+    ST32(c->tls[4], nw);
+    c->eax = old;
+    c->ecx = nw;
+    ret_pop(c, 0u);
 }
 
 void __attribute__((hot)) f_772250(Ctx* restrict c) {
