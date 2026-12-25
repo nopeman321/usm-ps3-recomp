@@ -11,7 +11,8 @@ Push **Ultimate Spider-Man PS3** (`D:\DSH\USM`, `TITLE_ID=USM000001`) to **60.0 
   - Usable XDR RAM: `xdr av >= 4.0 MB`, `oom = 0`, `ev = 0`.
 - **Visual Parity**: `g_cfg_gamma = 0.4545f`, 1280x720 internal, zero diagnostic overrides.
 - **Build Hygiene**:
-  - **Do NOT touch `source/recomp/recomp.h`** (triggers ~6–7 min full rebuild; incremental builds take `~55s`).
+  - **Do NOT touch `source/recomp/recomp.h`** (triggers a full rebuild of the 195 recomp TUs; still use `make -j$(nproc)` — the Makefile now defaults to all cores when no `-j` is passed; incremental builds take `~55s`).
+  - **RPCS3 PPU/shader cache is auto-seeded:** `rpcs3_worker.deploy_artifacts()` hardlinks the previous two builds' content-addressed PPU `.obj.gz` blocks and `shaders_cache/` into the new EBOOT cache directory (computed from `build/usm_ps3.stripped.elf` with RPCS3's base57 SHA-1). Verified on a controlled M35→M35+1-byte-`.rodata` EBOOT: 616/616 PPU modules reused, 0 blocks compiled (`PPU: Loading 616 modules` → `Leaving ppu_initialize` in ~8 s; menu in ~25 s) vs ~10.7 min cold PPU compile for M35. No extra commands needed.
   - **PKG naming rule**: `<ABREVIATURA><NÚMERO_6_DÍGITOS>.pkg` (`USM000060.pkg` clean repack done; M27 is `USM000061.pkg`; next is `USM000062.pkg`).
   - **Do NOT push** to remote unless explicitly requested.
   - **Release rule**: if publishing a GitHub release, include `https://paypal.me/nopeman321` and `.github/FUNDING.yml`.
@@ -61,11 +62,11 @@ Push **Ultimate Spider-Man PS3** (`D:\DSH\USM`, `TITLE_ID=USM000001`) to **60.0 
 1. **Clean repackage an existing milestone** (Docker Desktop running; also remove `usm_ps3.self` so strip/SPRX/SELF run):
    ```powershell
    Remove-Item -Force "D:\DSH\USM\build\pkg\USRDIR\EBOOT.BIN","D:\DSH\USM\USM000060.pkg","D:\DSH\USM\usm_ps3.fake.self","D:\DSH\USM\build\usm_ps3.stripped.elf","D:\DSH\USM\usm_ps3.self" -ErrorAction SilentlyContinue
-   docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg bash -c "make -j4 pkg PKG_OUT=/src/USM000060.pkg"
+   docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg bash -c 'make -j$(nproc) pkg PKG_OUT=/src/USM000060.pkg'
    ```
 2. **Build next milestone (`USM000063.pkg`)**:
    ```powershell
-   docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg bash -c "make -j4 pkg PKG_OUT=/src/USM000063.pkg"
+   docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg bash -c 'make -j$(nproc) pkg PKG_OUT=/src/USM000063.pkg'
    ```
 3. **Run isolated RPCS3 populated benchmark** (detached from harness job lifetime if a harness restart is likely; M27 run took ~14 min total including ~12 min cold PPU compile, 1200 s boot timeout):
    ```powershell

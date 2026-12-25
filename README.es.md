@@ -29,11 +29,18 @@ Proyecto experimental que traduce el ejecutable original a C PPC64 big-endian y 
 Requisitos: Docker con la imagen `usm-ps3dev:cg`, archivos del juego original preparados fuera de git.
 
 ```powershell
+# nproc dentro del contenedor = todos los hilos del host (12 aquí)
 docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg `
-  bash -c "make -j4 pkg PKG_OUT=/src/USM000068.pkg"
+  bash -c 'make -j$(nproc) pkg PKG_OUT=/src/USM000068.pkg'
 ```
 
 El número de paquete es secuencial de 6 dígitos. No subas `.pkg`, `.elf`, `.self` ni `build/` al repositorio.
+
+### Compilación rápida (PPU y shaders)
+
+- **Build PSL1GHT:** usa `-j$(nproc)` (12 hilos en este host; el `Makefile` ya lo aplica por defecto si no pasas `-j`). Rebuild completo medido en este host: ~4 min 17 s con `-j12` (195 TUs de `source/recomp`, ~192 MB de C) frente a ~6–7 min con `-j4`; los builds incrementales rondan ~55 s (dominados por enlace/empaquetado). `build/shaders/*.fpo/.vpo` y sus headers se conservan entre builds; `cgc`/`cgcomp` solo se ejecutan si cambia el `.fcg`/`.vcg` o se borra `build/`.
+- **RPCS3 (benchmark):** `tools/rsx_loop/rpcs3_worker.py:deploy_artifacts()` siembra automáticamente la caché del nuevo EBOOT con los `.obj.gz` de PPU y `shaders_cache/` de los dos builds anteriores (hardlinks por hash de bloque). En la prueba M35→M35+1 byte en `.rodata` se reutilizaron 616/616 módulos y se compilaron 0 bloques: la fase de compilación PPU de RPCS3 (~10–12 min en frío) desaparece; la carga de 616 módulos tarda ~8 s y el arranque hasta menú ~25 s. No requiere cambiar hábitos de benchmark.
+- No requiere flags extra: si `deploy_artifacts()` no encuentra `build/usm_ps3.stripped.elf`, simplemente omite la siembra sin bloquear el run.
 
 ## Benchmark RPCS3
 

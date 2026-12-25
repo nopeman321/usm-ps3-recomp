@@ -5,6 +5,12 @@
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 
+# Use every available core unless the caller already chose a -j value.
+ifeq ($(filter -j%,$(MAKEFLAGS)),)
+NUM_JOBS := $(shell nproc 2>/dev/null || echo 4)
+MAKEFLAGS += -j$(NUM_JOBS)
+endif
+
 ifeq ($(strip $(PS3DEV)),)
 export PS3DEV := /usr/local/ps3dev
 endif
@@ -82,7 +88,7 @@ INCLUDES     := -I$(CURDIR)/$(SRC_ROOT) \
                 $(LIBPSL1GHT_INC)
 
 COMMON_MACH  := -mcpu=cell -mhard-float -ffunction-sections -fdata-sections \
-                -mminimal-toc
+                -mminimal-toc -pipe
 # Every non-release build carries its UTC build timestamp (also logged at boot).
 BUILD_TIMESTAMP ?= $(shell date -u '+%Y-%m-%d %H:%M:%S UTC')
 COMMON_DEFS  := -D__PSL1GHT__ -D__PS3__ -DRC_PORTABLE -DRC_RELEASE \

@@ -12,9 +12,9 @@ Projeto experimental que traduz o executável original para C PPC64 big-endian e
 
 - Último commit de código: **M34** (`47248d7`), empacotado como `USM000067.pkg` (não versionado no git).
 - **RPCS3:** verificado em `1280x720 → 1280x720`, `xdr av=8.0 MB`, `oom=0`, `ev=0`; menu ~60 FPS e gameplay populado ~46–49 FPS no host de testes.
-- **PS3 real (M34, 720p):** saída forçada `1280x720`, `rt_pool=15,712 KB`, XDR disponível **6.7–6.9 MB**, `oom=0`, `ev=0`; ~18–23 FPS em gameplay populado (contra 18–20 FPS do M28 em 1080p com XDR de 0.9 MB). O gargalo principal no hardware agora é o envio RSX (`rt_draw≈20 ms`, 416 stalls).
-- **Objetivo ativo:** 60 FPS estáveis em gameplay populado a **720p no PS3 real**, respeitando os hard gates.
-- M29+ força saída `1280x720`, reduz `rt_pool` para ~15.7 MB e recupera XDR (94 MB de arena); validado no PS3 real com o M34 (ver handoff).
+- **PS3 real (M34, 720p):** saída forçada `1280x720`, `rt_pool=15,712 KB`, XDR disponível **6.7–6.9 MB**, `oom=0`, `ev=0`; ~18–23 FPS em gameplay populado (contra 18–20 FPS do M28 a 1080p com 0.9 MB de XDR). O principal gargalo em hardware agora é a submissão RSX (`rt_draw≈20 ms`, 416 stalls).
+- **Objetivo ativo:** 60 FPS estáveis em gameplay populado a **720p em PS3 real**, respeitando os hard gates.
+- M29+ força saída `1280x720`, reduz `rt_pool` para ~15.7 MB e recupera XDR (arena de 94 MB); validado em PS3 real com M34 (ver handoff).
 
 ## Hard gates do PS3
 
@@ -26,14 +26,21 @@ Projeto experimental que traduz o executável original para C PPC64 big-endian e
 
 ## Compilar
 
-Requisitos: Docker com a imagem `usm-ps3dev:cg`, arquivos do jogo original preparados fora do git.
+Requisitos: Docker com a imagem `usm-ps3dev:cg`, arquivos originais do jogo preparados fora do git.
 
 ```powershell
+# nproc dentro do contêiner = todas as threads do host (12 aqui)
 docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg `
-  bash -c "make -j4 pkg PKG_OUT=/src/USM000068.pkg"
+  bash -c 'make -j$(nproc) pkg PKG_OUT=/src/USM000068.pkg'
 ```
 
-O número do pacote é sequencial de 6 dígitos. Não envie `.pkg`, `.elf`, `.self` nem `build/` para o repositório.
+O número do pacote é um contador sequencial de 6 dígitos. Não envie `.pkg`, `.elf`, `.self` nem `build/` ao repositório.
+
+### Compilação rápida (PPU e shaders)
+
+- **Build PSL1GHT:** use `-j$(nproc)` (12 threads neste host; o `Makefile` já aplica por padrão quando nenhum `-j` é passado). Rebuild completo medido neste host: ~4 min 17 s com `-j12` (195 TUs em `source/recomp`, ~192 MB de C) contra ~6–7 min com `-j4`; builds incrementais levam ~55 s (dominados por link/empacotamento). `build/shaders/*.fpo/.vpo` e seus headers são preservados entre builds; `cgc`/`cgcomp` só são executados se o `.fcg`/`.vcg` mudar ou `build/` for apagado.
+- **RPCS3 (benchmark):** `tools/rsx_loop/rpcs3_worker.py:deploy_artifacts()` semeia automaticamente o cache do novo EBOOT com os `.obj.gz` de PPU e `shaders_cache/` dos dois builds anteriores (hardlinks por hash de bloco). No teste M35→M35+1 byte em `.rodata`, 616/616 módulos foram reutilizados e 0 blocos foram compilados: a fase de compilação PPU do RPCS3 (~10–12 min a frio) desaparece; carregar 616 módulos leva ~8 s e o boot até o menu leva ~25 s. Não exige mudar hábitos de benchmark.
+- Não exige flags extras: se `deploy_artifacts()` não encontrar `build/usm_ps3.stripped.elf`, ele simplesmente ignora a semeadura sem bloquear a execução.
 
 ## Benchmark RPCS3
 
@@ -53,4 +60,4 @@ python tools/rsx_loop/perf_benchmark.py M35 1200
 
 ## Apoie o projeto
 
-Se este projeto for útil para você, você pode apoiar o seu desenvolvimento aqui: https://paypal.me/nopeman321
+Se este projeto for útil para você, pode apoiar seu desenvolvimento aqui: https://paypal.me/nopeman321

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import time
 from ctypes import wintypes
@@ -258,6 +259,121 @@ def _remove_existing_link(path: Path) -> None:
         raise RuntimeError(f"Se esperaba un enlace y hay un directorio real: {path}")
 
 
+# --- RPCS3 PPU / shader cache reuse -----------------------------------------
+# RPCS3 names the per-executable cache directory after a SHA-1 of the ELF
+# program headers + PT_LOAD contents (ppu_load_exec in RPCS3's PPUModule.cpp),
+# encoded with fmt::base57. Inside it, every compiled PPU block is stored under
+# a content-addressed name (v9-kusa-<hash>-<...>-<cpu>.obj.gz) and compiled RSX
+# shaders live under shaders_cache/. Because a rebuilt EBOOT has a new SHA-1,
+# RPCS3 would otherwise compile all ~616 PPU blocks from scratch (10+ min on
+# this machine) even though only a few blocks changed. We pre-create the new
+# directory and hardlink/copy the previous builds' cached blocks and shaders
+# into it; RPCS3 then only compiles genuine misses.
+_BASE57_ALPHABET = "0123456789ACEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_BASE57_TAIL = (0, 2, 3, 5, 6, 7, 9, 10)
+
+
+def _base57(data: bytes) -> str:
+    """RPCS3 fmt::base57 (Utilities/StrFmt.cpp)."""
+    out_size = len(data) // 8 * 11 + _BASE57_TAIL[len(data) % 8]
+    out = bytearray(out_size)
+    for i in range(0, len(data), 8):
+        value = int.from_bytes(data[i : i + 8].ljust(8, b"\0"), "big")
+        p = i // 8 * 11
+        for j in range(10, -1, -1):
+            if p + j < out_size:
+                out[p + j] = ord(_BASE57_ALPHABET[value % 57])
+            value //= 57
+    return out.decode("ascii")
+
+
+def ppu_module_sha1(elf_path: Path) -> bytes:
+    """Replicate RPCS3's PPU executable hash (ppu_load_exec, SELF already unwrapped)."""
+    data = elf_path.read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2:
+        raise ValueError(f"No es un ELF64: {elf_path}")
+    endian = ">" if data[5] == 2 else "<"
+    e_phoff = struct.unpack_from(endian + "Q", data, 0x20)[0]
+    e_phentsize = struct.unpack_from(endian + "H", data, 0x36)[0]
+    e_phnum = struct.unpack_from(endian + "H", data, 0x38)[0]
+    h = hashlib.sha1()
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = (
+            struct.unpack_from(endian + "IIQQQQQQ", data, off)
+        )
+        h.update(struct.pack(endian + "II", 1 if p_type == 1 else p_type, p_flags))
+        if p_type == 1 and p_memsz:
+            h.update(struct.pack(endian + "QQ", p_vaddr, p_memsz))
+            h.update(data[p_offset : p_offset + p_filesz])
+    return h.digest()
+
+
+def ppu_cache_dir_name(elf_path: Path) -> str:
+    return f"ppu-{_base57(ppu_module_sha1(elf_path))}-EBOOT.BIN"
+
+
+def _link_or_copy(src: Path, dst: Path, stats: dict) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        stats["existing"] += 1
+        return
+    try:
+        os.link(src, dst)
+        stats["linked"] += 1
+    except OSError:
+        shutil.copy2(src, dst)
+        stats["copied"] += 1
+
+
+def seed_rpcs3_cache(elf_path: Path | None = None, source_dirs: int = 2) -> dict:
+    """Reuse content-addressed PPU objects and shaders from recent RPCS3 caches.
+
+    `elf_path` defaults to build/usm_ps3.stripped.elf, the exact input used by
+    make_self_npdrm to produce EBOOT.BIN. Only the newest `source_dirs` cache
+    directories are consulted (adjacent builds share virtually all blocks).
+    """
+    ensure_clone()
+    elf = elf_path or (ROOT / "build" / "usm_ps3.stripped.elf")
+    if not elf.exists():
+        return {"skipped": f"missing {elf}"}
+    cache_root = RUNTIME / "cache" / APP_ID
+    target_name = ppu_cache_dir_name(elf)
+    target = cache_root / target_name
+    cache_root.mkdir(parents=True, exist_ok=True)
+
+    candidates = [
+        d
+        for d in cache_root.iterdir()
+        if d.is_dir() and d.name.startswith("ppu-") and d.name != target_name
+    ]
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    existing_objs = sum(1 for _ in target.glob("*.obj.gz")) if target.exists() else 0
+    # New EBOOT: merge the two most recent builds. Existing/partial directory
+    # (retry or aborted compile): top up only from the newest other build so
+    # repeated launches never accumulate stale objects from older builds.
+    candidates = candidates[: (source_dirs if existing_objs == 0 else 1)]
+    target.mkdir(parents=True, exist_ok=True)
+
+    stats = {"linked": 0, "copied": 0, "existing": 0}
+    for src_dir in candidates:
+        for obj in sorted(src_dir.glob("*.obj.gz")):
+            _link_or_copy(obj, target / obj.name, stats)
+        for dat in sorted(src_dir.glob("*.dat")):
+            _link_or_copy(dat, target / dat.name, stats)
+        shader_src = src_dir / "shaders_cache"
+        if shader_src.is_dir():
+            for f in sorted(shader_src.rglob("*")):
+                if f.is_file():
+                    _link_or_copy(f, target / "shaders_cache" / f.relative_to(shader_src), stats)
+
+    return {
+        "cache_dir": str(target),
+        "source_dirs": [d.name for d in candidates],
+        **stats,
+    }
+
+
 def deploy_artifacts(pkg_dir: Path | None = None) -> dict:
     """Copy the candidate game into the private hd0 and wire read-only PC data."""
     ensure_clone()
@@ -292,6 +408,10 @@ def deploy_artifacts(pkg_dir: Path | None = None) -> dict:
             capture_output=True,
             text=True,
         )
+    try:
+        copied["_ppu_cache"] = seed_rpcs3_cache()
+    except Exception as exc:  # cache reuse is an optimization, never block a run
+        copied["_ppu_cache"] = {"error": str(exc)}
     return copied
 
 
