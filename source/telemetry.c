@@ -238,7 +238,9 @@ static void load_cfg_file(const char* path) {
     if (sysLv2FsOpen(path, SYS_O_RDONLY, &fd, 0, NULL, 0) != 0 || fd < 0) {
         return;
     }
-    char buf[1024];
+    /* The game accepts configs up to 8192 bytes; parse the whole file rather
+     * than silently ignoring keys past the first 1023 bytes. */
+    char buf[8193];
     size_t to_read = (size_t)st.st_size;
     if (to_read >= sizeof(buf)) to_read = sizeof(buf) - 1u;
     u64 got = 0;
@@ -471,8 +473,10 @@ int  telemetry_get_fps_cap_override(void) { return __atomic_load_n(&g_cfg.fps_ca
 
 void telemetry_log_vprintf(const char* fmt, va_list ap) {
     if (!fmt) return;
-    char msg[512];
-    char line[620];
+    /* Heartbeat lines expand to ~600+ chars (61 conversions); 512 truncated
+     * the tail (np=... and part of perf=) on every emit. */
+    char msg[1024];
+    char line[1152];
     int mlen = vsnprintf(msg, sizeof(msg), fmt, ap);
     if (mlen <= 0) return;
 

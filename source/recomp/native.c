@@ -1502,78 +1502,24 @@ void __attribute__((hot)) f_771e40(Ctx* restrict c) {
 }
 
 void f_6bc150(Ctx* restrict c) {
-    static uint32_t s_tick = ~0u, s_gen = 0u, s_r[3] = { 0u, 0u, 0u };
-    if (s_tick == g_logic_tick && s_gen == g_pool_free_gen) {
-        c->eax = s_r[0];
-        c->ecx = s_r[1];
-        c->edx = s_r[2];
-        ret_pop(c, 0u);
-        return;
-    }
+    /* No whole-function result cache: the lifted body has world-matrix,
+     * allocator and visibility-query side effects that depend on far more
+     * state than (logic_tick, pool_free_gen). Always run the original. */
     fo_6bc150(c);
-    s_tick = g_logic_tick;
-    s_gen  = g_pool_free_gen;
-    s_r[0] = c->eax;
-    s_r[1] = c->ecx;
-    s_r[2] = c->edx;
 }
 
 void f_6c2e10(Ctx* restrict c) {
-    float cap = d3d9_rsx_get_density_cap();
-    if (cap < 1.0f) {
-        uint32_t a = c->esp + 4u;
-        float d = LDF32(a);
-        if (d > cap) STF32(a, cap);
-        if (LDF32(0x937ff8u) > cap) STF32(0x937ff8u, cap);
-    }
+    /* The density-cap experiment mutated caller args and the wrong global
+     * (0x937ff8 instead of 0x937ff0). It had no callers; keep the original. */
     fo_6c2e10(c);
 }
 
 void f_4a6110(Ctx* restrict c) {
-    static struct { uint32_t key; float acc; } s_anim_slots[512];
-    uint64_t t0 = native_read_tb();
-    const float far_d = 14.0f;
-    const float far2  = far_d * far_d;
-    uint32_t self  = c->ecx;
-    uint32_t ent   = LD32(self + 4u);
-    uint32_t world = LD32(0x95c770u);
-    uint32_t hero  = world ? LD32(world + 0x230u) : 0u;
-    if (ent && hero && ent != hero) {
-        uint32_t m  = LD32(ent + 0x14u);
-        uint32_t hm = LD32(hero + 0x14u);
-        if (m && hm) {
-            float dx = LDF32(m + 0x30u) - LDF32(hm + 0x30u);
-            float dy = LDF32(m + 0x34u) - LDF32(hm + 0x34u);
-            float dz = LDF32(m + 0x38u) - LDF32(hm + 0x38u);
-            float d2 = dx * dx + dy * dy + dz * dz;
-            int busy = (g_slow >= 8);
-            uint32_t mask = (busy && d2 > far2) ? 3u : 1u;
-            if (busy ? (d2 > (far2 * (1.0f / 9.0f))) : (d2 > far2)) {
-                uint32_t i = ((self >> 4) * 2654435761u) >> 23; /* 0..511 */
-                float dt = LDF32(c->esp + 4u);
-                if (s_anim_slots[i].key != self) {
-                    s_anim_slots[i].key = self;
-                    s_anim_slots[i].acc = 0.0f;
-                    fo_4a6110(c);
-                    s_tb_an += (native_read_tb() - t0);
-                    return;
-                }
-                if ((((self >> 4) + g_logic_tick) & mask) != 0u) {
-                    s_anim_slots[i].acc += dt;
-                    uint8_t was = LD8(self + 0x50u);
-                    ST8(self + 0x50u, 1u);
-                    fo_4a6110(c);
-                    ST8(self + 0x50u, was);
-                    s_tb_an += (native_read_tb() - t0);
-                    return;
-                }
-                STF32(c->esp + 4u, dt + s_anim_slots[i].acc);
-                s_anim_slots[i].acc = 0.0f;
-            }
-        }
-    }
+    /* Previous "LOD" hack set [self+0x50]=1 so the lifted body returned before
+     * the real per-entity animation update, and accumulated dt into a stack
+     * slot the original never reads. That changed gameplay/animation parity
+     * for distant entities; run the lifted original unchanged. */
     fo_4a6110(c);
-    s_tb_an += (native_read_tb() - t0);
 }
 
 /* -------------------------------------------------------------------------
@@ -1715,8 +1661,9 @@ void __attribute__((hot)) native_sort_render_opaque(Ctx* restrict c) {
             for (uint32_t i = gap; i < n; i++) {
                 RenderSortEntry v = tmp[i];
                 uint32_t j = i;
-                while (j >= gap && (tmp[j - gap].key > v.key ||
-                       (tmp[j - gap].key == v.key && tmp[j - gap].ptr > v.ptr))) {
+                /* Lifted f_77d520 compares the unsigned key only: equal keys
+                 * keep their original relative order (stable insertion sort). */
+                while (j >= gap && tmp[j - gap].key > v.key) {
                     tmp[j] = tmp[j - gap];
                     j -= gap;
                 }
@@ -1739,7 +1686,7 @@ void __attribute__((hot)) native_sort_render_opaque(Ctx* restrict c) {
                 while (j >= gap) {
                     uint32_t pk = LD32(begin + ((j - gap) << 3) + 4u);
                     uint32_t pp = LD32(begin + ((j - gap) << 3));
-                    if (pk < vk || (pk == vk && pp <= vp)) break;
+                    if (pk <= vk) break;
                     ST32(begin + (j << 3), pp);
                     ST32(begin + (j << 3) + 4u, pk);
                     j -= gap;

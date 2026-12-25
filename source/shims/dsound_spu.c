@@ -184,8 +184,11 @@ static void ds_mixer_thread(void* unused) {
     if (audioInit() != 0) {
         g_init_errors++;
         rc_log("[DSOUND-SPU] audioInit failed; running silent cursor fallback\n");
+        /* Leave the mixer marked inactive and end the LV2 thread correctly
+         * (a plain return from a joinable thread entry is not a clean exit). */
+        __atomic_store_n(&g_mixer_started, 0, __ATOMIC_RELEASE);
         telemetry_thread_unregister(my_tid);
-        return;
+        sysThreadExit(0);
     }
 
     audioPortParam param;
@@ -200,8 +203,11 @@ static void ds_mixer_thread(void* unused) {
         g_init_errors++;
         rc_log("[DSOUND-SPU] audioPortOpen failed\n");
         audioQuit();
+        /* Leave the mixer marked inactive and end the LV2 thread correctly
+         * (a plain return from a joinable thread entry is not a clean exit). */
+        __atomic_store_n(&g_mixer_started, 0, __ATOMIC_RELEASE);
         telemetry_thread_unregister(my_tid);
-        return;
+        sysThreadExit(0);
     }
 
     audioPortConfig cfg;
@@ -211,8 +217,11 @@ static void ds_mixer_thread(void* unused) {
         rc_log("[DSOUND-SPU] audioGetPortConfig failed\n");
         audioPortClose(port);
         audioQuit();
+        /* Leave the mixer marked inactive and end the LV2 thread correctly
+         * (a plain return from a joinable thread entry is not a clean exit). */
+        __atomic_store_n(&g_mixer_started, 0, __ATOMIC_RELEASE);
         telemetry_thread_unregister(my_tid);
-        return;
+        sysThreadExit(0);
     }
 
     sys_event_queue_t evq = 0;
@@ -222,8 +231,11 @@ static void ds_mixer_thread(void* unused) {
         rc_log("[DSOUND-SPU] audioCreateNotifyEventQueue failed\n");
         audioPortClose(port);
         audioQuit();
+        /* Leave the mixer marked inactive and end the LV2 thread correctly
+         * (a plain return from a joinable thread entry is not a clean exit). */
+        __atomic_store_n(&g_mixer_started, 0, __ATOMIC_RELEASE);
         telemetry_thread_unregister(my_tid);
-        return;
+        sysThreadExit(0);
     }
     audioSetNotifyEventQueue(key);
     g_mixer_evq = evq;
@@ -238,8 +250,11 @@ static void ds_mixer_thread(void* unused) {
         sysEventQueueDestroy(evq, 0);
         audioPortClose(port);
         audioQuit();
+        /* Leave the mixer marked inactive and end the LV2 thread correctly
+         * (a plain return from a joinable thread entry is not a clean exit). */
+        __atomic_store_n(&g_mixer_started, 0, __ATOMIC_RELEASE);
         telemetry_thread_unregister(my_tid);
-        return;
+        sysThreadExit(0);
     }
 
     rc_log("[DSOUND-SPU] Mixer active: 48000 Hz stereo f32, blocks=%llu, start=0x%08x\n",

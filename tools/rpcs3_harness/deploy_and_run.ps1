@@ -6,9 +6,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$RepoRoot  = 'D:\DSH\USM'
-$Rpcs3Root = 'C:\Users\Juanjo\.gemini\antigravity\scratch\ps3-monochrome\emulator\rpcs3'
-$GameFiles = 'C:\Users\Juanjo\Desktop\Ultimate_Spider_Man_Win_Preinstalled_EN\Game Files'
+$RepoRoot  = if ($env:USM_REPO_ROOT) { $env:USM_REPO_ROOT } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
+$Rpcs3Root = if ($env:USM_RPCS3_ROOT) { $env:USM_RPCS3_ROOT } else { 'C:\Users\Juanjo\.gemini\antigravity\scratch\ps3-monochrome\emulator\rpcs3' }
+$GameFiles = if ($env:USM_GAME_FILES) { $env:USM_GAME_FILES } else { 'C:\Users\Juanjo\Desktop\Ultimate_Spider_Man_Win_Preinstalled_EN\Game Files' }
 
 $PkgStage  = Join-Path $RepoRoot 'build\pkg'
 $AppId     = 'USM000001'
@@ -29,8 +29,8 @@ if (-not (Test-Path (Join-Path $GameFiles 'USM.exe'))) {
     throw "USM.exe not found at $GameFiles\USM.exe"
 }
 
-Get-Process -Name rpcs3 -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 300
+# Only the process started below is ever stopped; never kill unrelated RPCS3
+# sessions by process name.
 
 New-Item -ItemType Directory -Force -Path $UsrDir | Out-Null
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
@@ -92,7 +92,11 @@ if (-not $exited) {
 } else {
     Write-Host "[RUN] rpcs3 exited early with code $($proc.ExitCode)"
 }
-Get-Process -Name rpcs3 -ErrorAction SilentlyContinue | Stop-Process -Force
+# Make sure only the instance we started is gone (no-op if it already exited).
+if ($proc -and -not $proc.HasExited) {
+    try { $proc.Kill() } catch {}
+    try { $proc.WaitForExit(3000) | Out-Null } catch {}
+}
 
 Write-Host "`n================ usm_boot.log ================"
 if (Test-Path $BootLog) {

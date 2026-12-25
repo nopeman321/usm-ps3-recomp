@@ -149,12 +149,14 @@ uint32_t handle_alloc(void* host_ptr, UsmHandleType type) {
 
 void* handle_get(uint32_t handle, UsmHandleType expected_type) {
     uint32_t idx, gen;
-    if (!g_ht_ready || !decode_handle(handle, &idx, &gen)) {
+    if (!__atomic_load_n(&g_ht_ready, __ATOMIC_ACQUIRE) || !decode_handle(handle, &idx, &gen)) {
         return NULL;
     }
 
     const HandleSlot* s = &g_slots[idx];
-    uint64_t m1 = __atomic_load_n(&s->meta, __ATOMIC_RELAXED);
+    /* Order the ptr load between the two metadata loads on weakly ordered
+     * PPC64: acquire first meta, acquire fence after ptr, acquire second meta. */
+    uint64_t m1 = __atomic_load_n(&s->meta, __ATOMIC_ACQUIRE);
     if ((m1 & 1ull) == 0ull || (uint32_t)(m1 >> 32) != gen) {
         return NULL;
     }
@@ -162,7 +164,8 @@ void* handle_get(uint32_t handle, UsmHandleType expected_type) {
         return NULL;
     }
     void* p = __atomic_load_n(&s->ptr, __ATOMIC_RELAXED);
-    uint64_t m2 = __atomic_load_n(&s->meta, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    uint64_t m2 = __atomic_load_n(&s->meta, __ATOMIC_ACQUIRE);
     return (m1 == m2) ? p : NULL;
 }
 

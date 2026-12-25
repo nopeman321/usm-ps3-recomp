@@ -1308,7 +1308,10 @@ static void crt_fprintf(Ctx* c) {
         CrtFileSlot* f = crt_find_file(gf);
         if (f) {
             u64 w = 0;
-            sysLv2FsWrite(f->fd, buf, (u64)n, &w);
+            /* guest_vsnprintf returns the untruncated length; never write
+             * more bytes than the 1024-byte stack buffer actually holds. */
+            size_t nw = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1u);
+            sysLv2FsWrite(f->fd, buf, (u64)nw, &w);
         }
         sysMutexUnlock(g_crt_file_mutex);
     }
@@ -1551,7 +1554,8 @@ static void crt_vfprintf(Ctx* c) {
         CrtFileSlot* f = crt_find_file(gf);
         if (f) {
             u64 w = 0;
-            sysLv2FsWrite(f->fd, buf, (u64)n, &w);
+            size_t nw = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1u);
+            sysLv2FsWrite(f->fd, buf, (u64)nw, &w);
         }
         sysMutexUnlock(g_crt_file_mutex);
     }

@@ -156,11 +156,15 @@ $(SHADER_DIR)/usm_fp_post_fpo.h: $(SHADER_FP_PT)
 
 $(SHADER_DIR)/%.vpo.o: $(SHADER_DIR)/%.vpo
 	@mkdir -p $(dir $@)
-	$(BIN2S) -a 64 $< | $(PPU_AS) -o $@
+	$(BIN2S) -a 64 $< > $@.s
+	$(PPU_AS) -o $@ $@.s
+	@rm -f $@.s
 
 $(SHADER_DIR)/%.fpo.o: $(SHADER_DIR)/%.fpo
 	@mkdir -p $(dir $@)
-	$(BIN2S) -a 64 $< | $(PPU_AS) -o $@
+	$(BIN2S) -a 64 $< > $@.s
+	$(PPU_AS) -o $@ $@.s
+	@rm -f $@.s
 
 $(BUILDDIR)/obj/shims/d3d9_rsx.o: $(SHADER_HDRS)
 
@@ -172,21 +176,36 @@ $(BUILDDIR)/obj/%.o: $(SRC_ROOT)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CORE_CFLAGS) -c $< -o $@
 
+# main.c bakes USM_BUILD_TIMESTAMP into the boot log. Keep the stamp truthful on
+# incremental builds by always recompiling this one small TU (everything else
+# still rebuilds only on dependency changes).
+$(BUILDDIR)/obj/main.o: FORCE
+.PHONY: FORCE
+FORCE:
+
 $(CURDIR)/$(TARGET).elf: $(ALL_OBJS)
 	@mkdir -p $(BUILDDIR)
 	$(CC) $(LDFLAGS) $(ALL_OBJS) $(LDLIBS) -o $@
 
-$(CURDIR)/$(TARGET).self: $(CURDIR)/$(TARGET).elf
+# The stripped ELF is a real declared target: EBOOT signing and SELF/SPRX both
+# consume it, so removing it must regenerate it even if usm_ps3.self is newer
+# than usm_ps3.elf (previously this left SELF_NPDRM with a missing input).
+STRIPPED_ELF := $(BUILDDIR)/$(TARGET).stripped.elf
+$(STRIPPED_ELF): $(CURDIR)/$(TARGET).elf
 	@mkdir -p $(BUILDDIR)
-	$(STRIP) $< -o $(BUILDDIR)/$(TARGET).stripped.elf
-	$(SPRX) $(BUILDDIR)/$(TARGET).stripped.elf
-	$(SELF) $(BUILDDIR)/$(TARGET).stripped.elf $@
-	$(FSELF) $(BUILDDIR)/$(TARGET).stripped.elf $(CURDIR)/$(TARGET).fake.self
+	$(STRIP) $< -o $@
+
+$(CURDIR)/$(TARGET).self: $(STRIPPED_ELF)
+	$(SPRX) $<
+	$(SELF) $< $@
+	$(FSELF) $< $(CURDIR)/$(TARGET).fake.self
 
 check-size: $(CURDIR)/$(TARGET).elf
 	@TEXT_SZ=$$($(PREFIX)size -A $< | awk '$$1 == ".text" { print $$2 }'); \
-	echo "[HardGate] .text size = $${TEXT_SZ:-0} bytes (limit = $(TEXT_MAX_BYTES) bytes)"; \
-	if [ "$${TEXT_SZ:-0}" -gt "$(TEXT_MAX_BYTES)" ]; then \
+	case "$$TEXT_SZ" in ''|*[!0-9]*) echo "ERROR: could not measure .text size from $<" >&2; exit 1;; esac; \
+	if [ "$$TEXT_SZ" -le 0 ]; then echo "ERROR: invalid .text size ($$TEXT_SZ)" >&2; exit 1; fi; \
+	echo "[HardGate] .text size = $${TEXT_SZ} bytes (limit = $(TEXT_MAX_BYTES) bytes)"; \
+	if [ "$$TEXT_SZ" -gt "$(TEXT_MAX_BYTES)" ]; then \
 		echo "ERROR: .text exceeds 70 MiB Hard Gate limit!" >&2; \
 		exit 1; \
 	fi

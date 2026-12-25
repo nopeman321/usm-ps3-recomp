@@ -115,6 +115,9 @@ static void ensure_font_texture(void) {
             }
         }
     }
+    /* The atlas lives in rsxMemalign VRAM and is sampled by the RSX: flush the
+     * PPU data cache so the GPU sees the glyphs on real hardware. */
+    d3d9_rsx_flush_vram(ptr, bytes);
     g_font_vram_off = off;
 }
 

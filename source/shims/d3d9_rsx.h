@@ -116,6 +116,7 @@ void d3d9_rsx_get_stats(UsmStats* out_stats);
 uint32_t   d3d9_rsx_get_frame_count(void);
 
 /* Render-thread overlay helpers (call ONLY inside usm_overlay_render_cb) */
+void       d3d9_rsx_flush_vram(const void* ptr, uint32_t bytes);
 uint32_t   d3d9_rsx_overlay_alloc_vram(uint32_t bytes, uint8_t** out_ptr);
 void       d3d9_rsx_overlay_begin(uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h, uint32_t tex_pitch);
 void       d3d9_rsx_overlay_draw_quad(float x_px, float y_px, float w_px, float h_px,

@@ -1201,6 +1201,7 @@ typedef struct RsxTex {
     uint8_t    levels;
     uint8_t    uploaded_levels;
     uint8_t    is_cube;
+    uint8_t    is_rt;
     uint8_t    swizzled;
     uint8_t    gcm_fmt;
     uint16_t   level_mask;
@@ -1945,7 +1946,7 @@ static void rsx_evict_lru_textures(uint32_t need_bytes) {
         RsxTex* oldest = NULL;
         for (uint32_t i = 0u; i < MAX_TEX_SLOT; i++) {
             RsxTex* t = g_rsx_texs[i];
-            if (!t || !t->vram_ptr) continue;
+            if (!t || !t->vram_ptr || t->is_rt) continue;
             /* Never evict textures used in the current or previous frame unless desperate */
             if (t->last_used_frame + 1u >= g_rt_frame_idx) continue;
             if (!oldest || t->last_used_frame < oldest->last_used_frame) {
@@ -1960,6 +1961,9 @@ static void rsx_evict_lru_textures(uint32_t need_bytes) {
         oldest->vram_off   = 0u;
         oldest->vram_bytes = 0u;
         if (g_vram_tex_total >= freed) g_vram_tex_total -= freed;
+        for (uint32_t s = 0u; s < MAX_SAMPLERS; s++) {
+            if (g_rsx_cache.samp_tex_id[s] == oldest->id) g_rsx_cache.samp_valid[s] = 0;
+        }
         __atomic_fetch_add(&g_rsx_diag.tex_evictions, 1u, __ATOMIC_RELAXED);
         rc_log("[D3D9-RSX] Evicted LRU tex %u (%u KB) to respect VRAM cap\n",
                oldest->id, freed >> 10);
@@ -2041,6 +2045,7 @@ static void rsx_bind_shaders_and_init_constants(void) {
             return;
         }
         memcpy(ptr, ucode, usz);
+        rsx_dcache_flush_range(ptr, usz);
         g_fp_vram_ptr[v] = ptr;
         rsxAddressToOffset(ptr, &g_fp_vram_off[v]);
         g_vram_geo_total += fp_bytes;
@@ -2085,10 +2090,13 @@ static void rsx_set_viewport_helper(uint32_t x, uint32_t y, uint32_t w, uint32_t
 }
 
 static void rsx_bind_scene_surface(uint32_t w, uint32_t h, int use_msaa_2x) {
-    if (w > 1920u) w = 1920u;
-    if (h > 1080u) h = 1080u;
-    int msaa_ok = (use_msaa_2x && w <= 1280u && h <= 720u);
-    uint32_t pitch = ALIGN_UP(w * (msaa_ok ? 8u : 4u), 64u);
+    /* Scene color/depth are statically allocated for 1280x720 at 1x.
+     * Clamp larger requests and keep MSAA off until a resolve pass exists. */
+    (void)use_msaa_2x;
+    if (w > 1280u) w = 1280u;
+    if (h > 720u) h = 720u;
+    int msaa_ok = 0;
+    uint32_t pitch = ALIGN_UP(w * 4u, 64u);
 
     gcmSurface sf;
     memset(&sf, 0, sizeof(sf));
@@ -2123,6 +2131,16 @@ static void rsx_bind_scene_surface(uint32_t w, uint32_t h, int use_msaa_2x) {
 
 static void rsx_bind_tex_surface(RsxTex* rt, uint32_t w, uint32_t h) {
     if (!rt || !rt->vram_ptr) return;
+    if (w == 0u) w = 1u;
+    if (h == 0u) h = 1u;
+    /* Depth must fit the pool we bind: 1 MiB for <=512x512 offscreen targets,
+     * otherwise the 1280x720 scene depth buffer. Refuse a bind that would
+     * write past the selected depth allocation. */
+    uint32_t depth_pitch = ALIGN_UP(w * 4u, 64u);
+    uint64_t depth_need  = (uint64_t)depth_pitch * (uint64_t)h;
+    int use_small_depth  = (g_offscreen_depth_ptr && w <= 512u && h <= 512u);
+    if (!use_small_depth && depth_need > (uint64_t)g_scene_depth_bytes) return;
+    rt->last_used_frame = g_rt_frame_idx;
     gcmSurface sf;
     memset(&sf, 0, sizeof(sf));
     sf.type             = GCM_SURFACE_TYPE_LINEAR;
@@ -2138,8 +2156,8 @@ static void rsx_bind_tex_surface(RsxTex* rt, uint32_t w, uint32_t h) {
     }
     sf.depthFormat      = GCM_SURFACE_ZETA_Z24S8;
     sf.depthLocation    = GCM_LOCATION_RSX;
-    sf.depthOffset      = (g_offscreen_depth_ptr && w <= 512u && h <= 512u) ? g_offscreen_depth_off : g_scene_depth_off;
-    sf.depthPitch       = ALIGN_UP(w * 4u, 64u);
+    sf.depthOffset      = use_small_depth ? g_offscreen_depth_off : g_scene_depth_off;
+    sf.depthPitch       = depth_pitch;
     sf.width            = (u16)w;
     sf.height           = (u16)h;
     rsxSetSurface(g_ctx, &sf);
@@ -2218,6 +2236,7 @@ static void rsx_hw_init(void) {
         }
         rsxAddressToOffset(g_disp_buf[i], &g_disp_off[i]);
         memset(g_disp_buf[i], 0, disp_bytes);
+        rsx_dcache_flush_range(g_disp_buf[i], disp_bytes);
         gcmSetDisplayBuffer((u8)i, g_disp_off[i], disp_pitch, g_disp_w, g_disp_h);
         g_vram_rt_total += disp_bytes;
     }
@@ -2278,6 +2297,7 @@ static void rsx_hw_init(void) {
     g_white_tex_ptr[0] = 0xFFu; g_white_tex_ptr[1] = 0xFFu;
     g_white_tex_ptr[2] = 0xFFu; g_white_tex_ptr[3] = 0xFFu;
     rsxAddressToOffset(g_white_tex_ptr, &g_white_tex_off);
+    rsx_dcache_flush_range(g_white_tex_ptr, 4u);
     g_vram_tex_total += 64u;
 
     rsx_bind_shaders_and_init_constants();
@@ -2286,16 +2306,8 @@ static void rsx_hw_init(void) {
         return;
     }
 
-    /* Initial resolution target */
-    if (g_cfg_res_mode == USM_RES_1080P && g_disp_h >= 1080u) {
-        g_int_w = 1920u; g_int_h = 1080u; g_dyn_tier = 2;
-    } else if (g_cfg_res_mode == USM_RES_900P) {
-        g_int_w = 1600u; g_int_h = 900u;  g_dyn_tier = 1;
-    } else if (g_cfg_res_mode == USM_RES_DYNAMIC) {
-        g_int_w = g_disp_w; g_int_h = g_disp_h; g_dyn_tier = (g_disp_h >= 1080u) ? 2 : 0;
-    } else {
-        g_int_w = 1280u; g_int_h = 720u;  g_dyn_tier = 0;
-    }
+    /* Initial resolution target: scene buffers are fixed at 1280x720 (hard gate). */
+    g_int_w = 1280u; g_int_h = 720u; g_dyn_tier = 0;
 
     rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
     rsx_bind_scene_surface(g_int_w, g_int_h, g_cfg_msaa);
@@ -2504,6 +2516,7 @@ static void rsx_draw_fullscreen_quad(float u_max, float v_max) {
         {  1.0f, -1.0f, 0.0f, 1.0f, u_max, v_max, 0.0f, 1.0f }
     };
     memcpy(ptr, qv, sizeof(qv));
+    rsx_dcache_flush_range(ptr, (uint32_t)sizeof(qv));
 
     for (int i = 0; i < 10; i++) {
         rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[i], 0u, 0u, 0u, 0u,
@@ -2563,6 +2576,14 @@ static void exec_cmd_upload_vb(const CmdUploadBufData* ud) {
     vb->xdr_raw       = ud->xdr_copy; /* transfer ownership */
     vb->xdr_raw_bytes = ud->size;
     vb->cached_sig    = 0ull; /* invalidate converted VRAM cache */
+    /* The full-buffer converted cache is also reused by the next draw. Retire
+     * it now so a queued RSX draw never sees vertices overwritten in place. */
+    if (vb->vram_ptr) {
+        rsx_retire_queue_add(vb->vram_ptr, vb->vram_bytes, 1u);
+        vb->vram_ptr   = NULL;
+        vb->vram_off   = 0u;
+        vb->vram_bytes = 0u;
+    }
     for (uint32_t i = 0u; i < vb->slice_cnt; i++) {
         if (vb->slices[i].vram_ptr) {
             rsx_retire_queue_add(vb->slices[i].vram_ptr, vb->slices[i].vram_bytes, 1u);
@@ -2584,19 +2605,22 @@ static void exec_cmd_upload_ib(const CmdUploadBufData* ud) {
         g_rsx_ibs[ud->id] = ib;
     }
     uint32_t aligned = ALIGN_UP(ud->size, 64u);
-    if (!ib->vram_ptr || ib->vram_bytes < aligned) {
-        if (ib->vram_ptr) {
-            rsx_retire_queue_add(ib->vram_ptr, ib->vram_bytes, 1u);
-        }
-        ib->vram_ptr = (uint8_t*)rsxMemalign(64u, aligned);
-        if (!ib->vram_ptr) {
-            free(ud->xdr_copy);
-            return;
-        }
-        rsxAddressToOffset(ib->vram_ptr, &ib->vram_off);
-        ib->vram_bytes = aligned;
-        g_vram_geo_total += aligned;
+    /* Never overwrite index VRAM that queued RSX draws may still be reading:
+     * retire the previous buffer (freed behind a GPU fence) and use a fresh
+     * allocation for the new contents. */
+    if (ib->vram_ptr) {
+        rsx_retire_queue_add(ib->vram_ptr, ib->vram_bytes, 1u);
+        ib->vram_ptr   = NULL;
+        ib->vram_bytes = 0u;
     }
+    ib->vram_ptr = (uint8_t*)rsxMemalign(64u, aligned);
+    if (!ib->vram_ptr) {
+        free(ud->xdr_copy);
+        return;
+    }
+    rsxAddressToOffset(ib->vram_ptr, &ib->vram_off);
+    ib->vram_bytes = aligned;
+    g_vram_geo_total += aligned;
     if (ud->is_ib_16) {
         const uint8_t* s = (const uint8_t*)ud->xdr_copy;
         uint8_t* d = (uint8_t*)ib->vram_ptr;
@@ -2619,6 +2643,7 @@ static void exec_cmd_upload_ib(const CmdUploadBufData* ud) {
         }
     }
     ib->is16 = ud->is_ib_16;
+    rsx_dcache_flush_range(ib->vram_ptr, aligned);
     free(ud->xdr_copy);
 }
 
@@ -2750,11 +2775,14 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
     }
 
     t->last_used_frame = g_rt_frame_idx;
+    t->is_rt = (ut->usage & D3DUSAGE_RENDERTARGET) ? 1u : 0u;
 
     if (ut->level < t->levels) {
         /* M38: streaming/animated textures may still be sampled by a queued
-         * draw; drain the RSX before overwriting their pixels in place. */
-        if (t->level_mask != 0u) rsx_gpu_wait_idle_fence();
+         * draw; drain the RSX before overwriting pixels already uploaded.
+         * A level uploaded for the first time cannot be referenced yet, so
+         * it must not stall the whole pipeline. */
+        if (t->level_mask & (uint16_t)(1u << ut->level)) rsx_gpu_wait_idle_fence();
         t->level_mask |= (uint16_t)(1u << ut->level);
         uint8_t cnt = 0u;
         while (cnt < t->levels && (t->level_mask & (1u << cnt)) != 0u) cnt++;
@@ -3925,7 +3953,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
                 uint32_t max_verts = vb->xdr_raw_bytes / dd->static_vb_bytes;
                 if (max_verts > 0u) {
                     uint32_t need_bytes = ALIGN_UP(max_verts * dd->rsx_stride, 64u);
-                    if (!vb->vram_ptr || vb->vram_bytes < need_bytes) {
+                    if (!vb->vram_ptr || vb->cached_sig == 0ull || vb->vram_bytes < need_bytes) {
                         if (vb->vram_ptr) rsx_retire_queue_add(vb->vram_ptr, vb->vram_bytes, 1u);
                         vb->vram_ptr = (uint8_t*)rsxMemalign(64u, need_bytes);
                         if (vb->vram_ptr) {
@@ -4142,37 +4170,11 @@ static void exec_cmd_free(const CmdFreeData* fd) {
 }
 
 static void rsx_update_dynamic_resolution(const CmdPresentData* pd, float rsx_ms) {
-    if (pd->res_mode == USM_RES_720P) {
-        g_int_w = 1280u; g_int_h = 720u; g_dyn_tier = 0; return;
-    }
-    if (pd->res_mode == USM_RES_900P) {
-        g_int_w = 1600u; g_int_h = 900u; g_dyn_tier = 1; return;
-    }
-    if (pd->res_mode == USM_RES_1080P) {
-        g_int_w = 1920u; g_int_h = 1080u; g_dyn_tier = 2; return;
-    }
-
-    /* Dynamic scaling with hysteresis (zero gcmFinish), capped to physical display resolution */
-    if (g_disp_h < 720u) {
-        g_int_w = g_disp_w;
-        g_int_h = g_disp_h;
-        g_dyn_tier = 0;
-        return;
-    }
-    int max_tier = (g_disp_h >= 1080u) ? 2 : ((g_disp_h >= 900u) ? 1 : 0);
-    if (g_dyn_tier > max_tier) g_dyn_tier = max_tier;
-
-    g_dyn_hold_frames++;
-    if (rsx_ms > 15.2f && g_dyn_tier > 0 && g_dyn_hold_frames > 15u) {
-        g_dyn_tier--;
-        g_dyn_hold_frames = 0u;
-    } else if (rsx_ms > 0.1f && rsx_ms < 12.0f && g_dyn_tier < max_tier && g_dyn_hold_frames > 90u) {
-        g_dyn_tier++;
-        g_dyn_hold_frames = 0u;
-    }
-    if (g_dyn_tier == 0) { g_int_w = 1280u; g_int_h = 720u; }
-    else if (g_dyn_tier == 1) { g_int_w = 1600u; g_int_h = 900u; }
-    else { g_int_w = 1920u; g_int_h = 1080u; }
+    /* Scene color/depth are statically allocated for 1280x720, so 900p/1080p
+     * and dynamic scaling tiers are not available: keep the internal target
+     * pinned to 1280x720 until larger buffers exist. */
+    (void)pd; (void)rsx_ms;
+    g_int_w = 1280u; g_int_h = 720u; g_dyn_tier = 0; g_dyn_hold_frames = 0u;
 }
 
 static void exec_cmd_present(const CmdPresentData* pd) {
@@ -4303,6 +4305,11 @@ static void exec_cmd_present(const CmdPresentData* pd) {
     }
     rsx_draw_fullscreen_quad(1.0f, 1.0f);
 
+    /* Drain retirements behind a fence queued BEFORE the flip: a label written
+     * after gcmSetFlip cannot retire until the flip completes, which would
+     * serialize the render thread on vblank. */
+    rsx_retire_drain(0);
+
     /* Optional M4 Overlay Hook on Render Thread before flip */
     if (g_overlay_cb) {
         g_overlay_cb(g_ctx, g_disp_w, g_disp_h, g_overlay_user);
@@ -4339,7 +4346,6 @@ static void exec_cmd_present(const CmdPresentData* pd) {
 
     /* Rebind scene surface for next frame */
     rsx_bind_scene_surface(g_int_w, g_int_h, msaa_ok);
-    rsx_retire_drain(0);
 
     u64 end_sec = 0ull, end_nsec = 0ull;
     sysGetCurrentTime(&end_sec, &end_nsec);
@@ -6593,6 +6599,11 @@ static void shim_Dev_UpdateTexture(Ctx* c) {
     ComTexture* src = unwrap_com_tex(D3D_ARG(1));
     ComTexture* dst = unwrap_com_tex(D3D_ARG(2));
     if (src && dst) {
+        if (src->format != dst->format || src->width != dst->width ||
+            src->height != dst->height || src->is_cube != dst->is_cube) {
+            c->eax = D3DERR_INVALIDCALL_HR;
+            return;
+        }
         uint32_t k = 0u;
         while (k < MAX_TEX_MIP && (src->width >> k) > dst->width) k++;
         if (k < MAX_TEX_MIP && src->sysmem_lvl[k] && src->sysmem_bytes[k] > 0u) {
@@ -6640,6 +6651,30 @@ static void shim_Dev_CreateTexture(Ctx* c) {
     uint32_t pool   = D3D_ARG(6);
     uint32_t pp_tex = D3D_ARG(7);
     if (pp_tex == 0u) { c->eax = D3DERR_INVALIDCALL_HR; return; }
+    {
+        uint32_t fmt_eff = fmt ? fmt : D3DFMT_A8R8G8B8;
+        uint32_t vw = w ? w : 1u, vh = h ? h : 1u;
+        /* R8G8B8 has no upload conversion (3 vs 4 bpp) and giant textures
+         * overflow the 32-bit size math. Reject both instead of corrupting. */
+        if (fmt == D3DFMT_R8G8B8 || vw > 4096u || vh > 4096u) {
+            c->eax = D3DERR_INVALIDCALL_HR;
+            return;
+        }
+        if ((usage & D3DUSAGE_RENDERTARGET) != 0u) {
+            int is32 = (fmt_eff == D3DFMT_A8R8G8B8 || fmt_eff == D3DFMT_X8R8G8B8 ||
+                        fmt_eff == D3DFMT_A8B8G8R8 || fmt_eff == D3DFMT_X8B8G8R8);
+            uint64_t dpitch = ALIGN_UP((uint64_t)vw * 4u, 64u);
+            uint64_t scene_depth = (uint64_t)ALIGN_UP(1280u * 4u, 64u) * 720u;
+            /* rsx_bind_tex_surface renders targets as 4-bpp A8R8G8B8 and
+             * binds depth from the fixed 1280x720 pool unless <=512x512. */
+            if (!is32 || dpitch * (uint64_t)vh > scene_depth) {
+                rc_log("[D3D9-RSX] Unsupported RT texture %ux%u fmt=0x%x (usage 0x%x)\n",
+                       vw, vh, fmt_eff, usage);
+                c->eax = D3DERR_INVALIDCALL_HR;
+                return;
+            }
+        }
+    }
     if (levels == 0u) {
         uint32_t m = (w > h) ? w : h;
         levels = 1u;
@@ -6803,6 +6838,12 @@ static void shim_Dev_CreateIndexBuffer(Ctx* c) {
     }
     ib->hdr.kind = COM_INDEXBUFFER9;
     ib->id       = iid;
+    /* Unique per-creation generation: a recycled id must never hit a stale
+     * entry in the draw-range cache (whose key includes write_gen). */
+    {
+        static uint32_t s_ib_creation_seq = 0u;
+        ib->write_gen = __atomic_add_fetch(&s_ib_creation_seq, 1u, __ATOMIC_RELAXED);
+    }
     ib->length   = len;
     ib->usage    = usage;
     ib->format   = fmt ? fmt : D3DFMT_INDEX16;
@@ -7090,7 +7131,7 @@ static void shim_Dev_SetTexture(Ctx* c) {
     if (st < MAX_SAMPLERS) {
         uint32_t cur_g = dev->st.tex[st] ? dev->st.tex[st]->hdr.guest_addr : 0u;
         if (cur_g == tg) { c->eax = D3D_OK; return; }
-        dev->st.tex[st] = (tg != 0u) ? (ComTexture*)unwrap_com_any(tg) : NULL;
+        dev->st.tex[st] = (tg != 0u) ? unwrap_com_tex(tg) : NULL;
     }
     c->eax = D3D_OK;
 }
@@ -7736,6 +7777,15 @@ static void shim_Dev_CreateStateBlock(Ctx* c) {
 /* -------------------------------------------------------------------------
  * Resource Sub-Object Shims (VB, IB, Texture, CubeTex, Surface, Query, Decl, Shaders, StateBlock, SwapChain)
  * ------------------------------------------------------------------------- */
+/* Clamp a D3D9 Lock(offset,size) request without 32-bit wrap. Returns 0 when
+ * the offset is outside [0,length) or the resulting range would be empty. */
+static int lock_clamp_range(uint32_t length, uint32_t off, uint32_t* sz) {
+    if (off >= length) return 0;
+    uint32_t remain = length - off;
+    if (*sz == 0u || *sz > remain) *sz = remain;
+    return *sz != 0u;
+}
+
 static void shim_VB_Lock(Ctx* c) {
     ComVB* vb = (ComVB*)unwrap_com(D3D_ARG(0), COM_VERTEXBUFFER9);
     uint32_t off   = D3D_ARG(1);
@@ -7743,9 +7793,7 @@ static void shim_VB_Lock(Ctx* c) {
     uint32_t pp    = D3D_ARG(3);
     uint32_t flags = D3D_ARG(4);
     if (!vb || pp == 0u) { c->eax = D3DERR_INVALIDCALL_HR; return; }
-    if (sz == 0u) sz = (vb->length > off) ? (vb->length - off) : vb->length;
-    if (off + sz > vb->length) sz = (vb->length > off) ? (vb->length - off) : 0u;
-    if (sz == 0u) sz = 16u;
+    if (!lock_clamp_range(vb->length, off, &sz)) { c->eax = D3DERR_INVALIDCALL_HR; return; }
 
     if (vb->persistent_stg_addr != 0u) {
         vb->locked            = 1;
@@ -7879,9 +7927,7 @@ static void shim_IB_Lock(Ctx* c) {
     uint32_t pp    = D3D_ARG(3);
     uint32_t flags = D3D_ARG(4);
     if (!ib || pp == 0u) { c->eax = D3DERR_INVALIDCALL_HR; return; }
-    if (sz == 0u) sz = (ib->length > off) ? (ib->length - off) : ib->length;
-    if (off + sz > ib->length) sz = (ib->length > off) ? (ib->length - off) : 0u;
-    if (sz == 0u) sz = 16u;
+    if (!lock_clamp_range(ib->length, off, &sz)) { c->eax = D3DERR_INVALIDCALL_HR; return; }
 
     if (ib->persistent_stg_addr != 0u) {
         ib->locked            = 1;
@@ -8203,12 +8249,12 @@ static void shim_Tex_GetType(Ctx* c) {
 }
 
 static void shim_Tex_GetLevelCount(Ctx* c) {
-    ComTexture* tex = (ComTexture*)unwrap_com_any(D3D_ARG(0));
+    ComTexture* tex = unwrap_com_tex(D3D_ARG(0));
     c->eax = tex ? tex->levels : 1u;
 }
 
 static void shim_Tex_GetLevelDesc(Ctx* c) {
-    ComTexture* tex = (ComTexture*)unwrap_com_any(D3D_ARG(0));
+    ComTexture* tex = unwrap_com_tex(D3D_ARG(0));
     uint32_t level = D3D_ARG(1);
     uint32_t out   = D3D_ARG(2);
     if (!tex || out == 0u) { c->eax = D3DERR_INVALIDCALL_HR; return; }
@@ -8226,7 +8272,7 @@ static void shim_Tex_GetLevelDesc(Ctx* c) {
 }
 
 static void shim_Tex_GetSurfaceLevel(Ctx* c) {
-    ComTexture* tex = (ComTexture*)unwrap_com_any(D3D_ARG(0));
+    ComTexture* tex = unwrap_com_tex(D3D_ARG(0));
     uint32_t level = D3D_ARG(1);
     uint32_t out   = D3D_ARG(2);
     if (!tex || out == 0u || level >= MAX_TEX_MIP) { c->eax = D3DERR_INVALIDCALL_HR; return; }
@@ -8243,7 +8289,7 @@ static void shim_Tex_GetSurfaceLevel(Ctx* c) {
 }
 
 static void shim_Tex_LockRect(Ctx* c) {
-    ComTexture* tex = (ComTexture*)unwrap_com_any(D3D_ARG(0));
+    ComTexture* tex = unwrap_com_tex(D3D_ARG(0));
     uint32_t level = D3D_ARG(1);
     uint32_t lr    = D3D_ARG(2);
     tex_lock_level(tex, 0u, level, lr);
@@ -8251,13 +8297,13 @@ static void shim_Tex_LockRect(Ctx* c) {
 }
 
 static void shim_Tex_UnlockRect(Ctx* c) {
-    ComTexture* tex = (ComTexture*)unwrap_com_any(D3D_ARG(0));
+    ComTexture* tex = unwrap_com_tex(D3D_ARG(0));
     tex_unlock_level(tex, 0u, D3D_ARG(1));
     c->eax = D3D_OK;
 }
 
 static void shim_Cube_GetSurface(Ctx* c) {
-    ComTexture* tex = (ComTexture*)unwrap_com_any(D3D_ARG(0));
+    ComTexture* tex = unwrap_com_tex(D3D_ARG(0));
     uint32_t face  = D3D_ARG(1);
     uint32_t level = D3D_ARG(2);
     uint32_t out   = D3D_ARG(3);
@@ -8276,13 +8322,13 @@ static void shim_Cube_GetSurface(Ctx* c) {
 }
 
 static void shim_Cube_LockRect(Ctx* c) {
-    ComTexture* tex = (ComTexture*)unwrap_com_any(D3D_ARG(0));
+    ComTexture* tex = unwrap_com_tex(D3D_ARG(0));
     tex_lock_level(tex, D3D_ARG(1), D3D_ARG(2), D3D_ARG(3));
     c->eax = D3D_OK;
 }
 
 static void shim_Cube_UnlockRect(Ctx* c) {
-    ComTexture* tex = (ComTexture*)unwrap_com_any(D3D_ARG(0));
+    ComTexture* tex = unwrap_com_tex(D3D_ARG(0));
     tex_unlock_level(tex, D3D_ARG(1), D3D_ARG(2));
     c->eax = D3D_OK;
 }
@@ -8704,7 +8750,7 @@ static void init_vtables_once(void) {
         { "SwapChain::QueryInterface",      shim_IUnknown_QueryInterface, 12 },
         { "SwapChain::AddRef",              shim_IUnknown_AddRef,         4  },
         { "SwapChain::Release",             shim_IUnknown_Release,        4  },
-        { "SwapChain::Present",             shim_Dev_Present,             24 },
+        { "SwapChain::Present",             shim_Dev_Present,             20 },
         { "SwapChain::GetFrontBufferData",  NULL,                         8  },
         { "SwapChain::GetBackBuffer",       shim_SC_GetBackBuffer,        16 },
         { "SwapChain::GetRasterStatus",     NULL,                         8  },
@@ -8799,7 +8845,14 @@ void d3d9_rsx_apply_manual_profile_sync(void) {
 }
 
 UsmResMode d3d9_rsx_get_res_mode(void) { return (UsmResMode)g_cfg_res_mode; }
-void       d3d9_rsx_set_res_mode(UsmResMode mode) { g_cfg_res_mode = (int)mode; }
+void       d3d9_rsx_set_res_mode(UsmResMode mode) {
+    /* Only 1280x720 scene buffers exist; reject 900p/1080p/dynamic requests. */
+    if (mode != USM_RES_720P) {
+        rc_log("[D3D9-RSX] res_mode %d unsupported (scene buffers are 1280x720); keeping 720p\n", (int)mode);
+        mode = USM_RES_720P;
+    }
+    g_cfg_res_mode = (int)mode;
+}
 
 void d3d9_rsx_get_internal_resolution(uint32_t* out_w, uint32_t* out_h) {
     if (out_w) *out_w = g_int_w;
@@ -8812,7 +8865,11 @@ void d3d9_rsx_get_output_resolution(uint32_t* out_w, uint32_t* out_h) {
 }
 
 int  d3d9_rsx_get_msaa(void)          { return g_cfg_msaa; }
-void d3d9_rsx_set_msaa(int enable_2x) { g_cfg_msaa = enable_2x ? 1 : 0; }
+void d3d9_rsx_set_msaa(int enable_2x) {
+    /* 2x MSAA needs an explicit resolve pass and 2x scene buffers. */
+    if (enable_2x) rc_log("[D3D9-RSX] MSAA 2x unsupported: no resolve pass; keeping 1x\n");
+    g_cfg_msaa = 0;
+}
 int  d3d9_rsx_get_aniso(void)         { return g_cfg_aniso; }
 void d3d9_rsx_set_aniso(int level)    { g_cfg_aniso = (level < 1) ? 1 : (level > 16 ? 16 : level); }
 
@@ -8915,10 +8972,20 @@ uint32_t d3d9_rsx_overlay_alloc_vram(uint32_t bytes, uint8_t** out_ptr) {
     return off;
 }
 
+/* PPU writes to RSX-visible VRAM must be flushed from the data cache before the
+ * GPU samples them (overlay font atlas, CPU-built textures, etc.). */
+void d3d9_rsx_flush_vram(const void* ptr, uint32_t bytes) {
+    rsx_dcache_flush_range(ptr, bytes);
+}
+
 void d3d9_rsx_overlay_begin(uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h, uint32_t tex_pitch) {
     if (!g_ctx) return;
     g_ov_batch_quads    = 0u;
     g_ov_batch_textured = -1;
+    /* The composite pass leaves the 90% overscan scissor/viewport active.
+     * Overlay coordinates are full-display pixels, so restore the full area. */
+    rsxSetScissor(g_ctx, 0u, 0u, (u16)g_disp_w, (u16)g_disp_h);
+    rsx_set_viewport_helper(0u, 0u, g_disp_w, g_disp_h, 0.0f, 1.0f);
     rsxSetDepthTestEnable(g_ctx, GCM_FALSE);
     rsxSetDepthWriteEnable(g_ctx, GCM_FALSE);
     rsxSetAlphaTestEnable(g_ctx, GCM_FALSE);
@@ -8979,6 +9046,7 @@ void d3d9_rsx_overlay_flush_quads(void) {
     uint32_t off       = geo_ring_alloc(bytes, &ptr);
     if (ptr) {
         memcpy(ptr, g_ov_batch_verts, bytes);
+        rsx_dcache_flush_range(ptr, bytes);
         rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[0], 0u, off,       48u, 4u, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
         rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[3], 0u, off + 16u, 48u, 4u, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
         rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[6], 0u, off + 32u, 48u, 4u, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);

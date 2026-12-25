@@ -5,6 +5,7 @@ boot-log byte threshold, so it works with USM_SHADER_DBG=0.
 """
 from __future__ import annotations
 
+import atexit
 import ctypes
 import json
 import re
@@ -15,6 +16,22 @@ from datetime import datetime
 from pathlib import Path
 
 import rpcs3_worker as w
+
+
+def copy_with_retry(src: Path, dst: Path, attempts: int = 40, delay: float = 0.25) -> bool:
+    """Copy a runtime log after stopping the emulator.
+
+    RPCS3 can keep the VFS log handle open for a short moment after the process
+    exits; a plain copy2 right after stop_own() intermittently fails with
+    PermissionError on Windows. Retry briefly before giving up.
+    """
+    for _ in range(attempts):
+        try:
+            shutil.copy2(src, dst)
+            return True
+        except OSError:
+            time.sleep(delay)
+    return False
 
 
 def parse_heartbeats(log_path: Path) -> list[str]:
@@ -53,6 +70,7 @@ def main() -> int:
     for cfg in (
         w.RUNTIME / "dev_hdd0" / "game" / w.APP_ID / "USRDIR" / "telemetry.cfg",
         w.RUNTIME / "dev_hdd0" / "tmp" / "telemetry.cfg",
+        w.RUNTIME / "dev_hdd0" / "tmp" / "usm_telemetry.cfg",
     ):
         if cfg.exists():
             cfg.unlink()
@@ -66,12 +84,34 @@ def main() -> int:
 
     deployed = w.deploy_artifacts()
     print("Deployed:", json.dumps(deployed), flush=True)
+    (run_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "tag": tag,
+                "started_local": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "deployed": deployed,
+            },
+            indent=2,
+        ) + "\n",
+        encoding="utf-8",
+    )
     w.set_profile("fast", log_shaders=False)
 
     info = w.launch("fast", run_dir, timeout_s=0)
     w.write_json(w.LOOP_DIR / "active_pid.json", info)
     pid = info["pid"]
     print(f"Launched rsxlab PID={pid}", flush=True)
+
+    def _cleanup_clone() -> None:
+        """Never leave the private clone running after a timeout/exception."""
+        try:
+            if w.process_alive(pid):
+                res = w.stop_own(pid)
+                print("CLEANUP:", json.dumps(res), flush=True)
+        except Exception as exc:  # cleanup must never mask the original error
+            print(f"CLEANUP FAILED: {exc}", flush=True)
+
+    atexit.register(_cleanup_clone)
 
     user32 = ctypes.windll.user32
     diagpath = w.RUNTIME / "dev_hdd0" / "tmp" / "usm_diag.txt"
@@ -197,8 +237,10 @@ def main() -> int:
         src = w.RUNTIME / rel
         if src.exists():
             dst = vdir / out
-            shutil.copy2(src, dst)
-            print(f"Collected {out}: {dst.stat().st_size} B", flush=True)
+            if copy_with_retry(src, dst):
+                print(f"Collected {out}: {dst.stat().st_size} B", flush=True)
+            else:
+                print(f"WARN: could not collect {out} (still locked): {src}", flush=True)
 
     hbs = parse_heartbeats(vdir / "usm_boot.log")
     print(f"=== HEARTBEATS ({len(hbs)}) ===", flush=True)

@@ -1,11 +1,13 @@
 # Handoff: USM-PS3 60 FPS Optimization Loop (DeepSeek Harness)
 
+> **Current state (2026-12-25, after the full code review):** HEAD contains the code-review fixes on top of M38 (`520691b`). The validated package is `USM000072.pkg` (`.text = 63,358,460 B`, SHA-256 `7792D9B1…612D54`). Sections up to §7 below are the historical loop log (M28/M29-era numbers in §1–§6); §7 records M29–M38 and the review report [reviews/CODE_REVIEW_2026-12-25.md](reviews/CODE_REVIEW_2026-12-25.md) lists every fix applied, the remaining backlog and the RPCS3 `REV1` validation. Gate correction: the Makefile enforces zero H-registers; a branch-free Mode 0 path is audited manually, not by the Makefile grep.
+
 ## 1. Goal & Rules (Strict Hardware Limits)
 Push **Ultimate Spider-Man PS3** (`D:\DSH\USM`, `TITLE_ID=USM000001`) to **60.0 FPS locked in populated gameplay at 720p on real PS3 hardware** (XMB output 720p, internal 1280x720) while strictly respecting original PS3 hardware limits:
 - **Cell PPU PPC64 Big-Endian** (1 in-order core, 2 SMT threads):
   - Guest RAM (`g_mem_base`) is **Little-Endian**. Always use `LD8/16/32/LDF32` / `ST8/16/32/STF32` or `RC_P(addr)` with `(p & 3u) == 0u` / `(p & 1u) == 0u` alignment guard + `__builtin_bswap*` / `memcpy`.
   - **NEVER** write `ret_addr` manually before `rc_call(c, fn, ret_addr)` — `rc_call` pushes `ret_addr` internally! (Only push `ret_addr` manually for direct C calls like `f_751770`, `f_751800`, `f_751ca0`, `f_4199d0`, `f_7719d0`, `f_771a70`.)
-- **RSX NV47**: Mode 0 FP40 shaders MUST have **0 H-registers** and **0 branches** (enforced by `Makefile` gate). M27 did not touch the shaders.
+- **RSX NV47**: Mode 0 FP40 shaders MUST have **0 H-registers** (enforced by the `Makefile` grep gate) and a branch-free Mode 0 path (audited manually — Mode 1–4 dispatch in `usm_fshader` legitimately uses `IF`). M27 did not touch the shaders.
 - **Memory & Binary Hard Gates**:
   - `.text <= 73,400,320 B` (70 MiB).
   - Usable XDR RAM: `xdr av >= 4.0 MB`, `oom = 0`, `ev = 0`.

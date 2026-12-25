@@ -10,11 +10,10 @@ Proyecto experimental que traduce el ejecutable original a C PPC64 big-endian y 
 
 ## Estado actual
 
-- Último commit de código: **M34** (`47248d7`), empaquetado como `USM000067.pkg` (no versionado en git).
-- **RPCS3:** verificado a `1280x720 → 1280x720`, `xdr av=8.0 MB`, `oom=0`, `ev=0`; menú ~60 FPS y gameplay poblado ~46–49 FPS en el host de pruebas.
-- **PS3 real (M34, 720p):** salida forzada `1280x720`, `rt_pool=15,712 KB`, XDR disponible **6.7–6.9 MB**, `oom=0`, `ev=0`; ~18–23 FPS en gameplay poblado (frente a 18–20 FPS de M28 a 1080p con XDR 0.9 MB). El cuello principal en hardware es ahora el envío RSX (`rt_draw≈20 ms`, 416 stalls).
+- Último código: **M38 (`520691b`) más los arreglos de la revisión de código del 2026-12-25**, empaquetado como `USM000072.pkg` (no versionado en git). Informe completo: [Revisión de código 2026-12-25](docs/reviews/CODE_REVIEW_2026-12-25.md).
+- **RPCS3 (validación post-arreglos, `REV1`):** arranca hasta el menú y entra en gameplay poblado a `1280x720 → 1280x720`, `oom=0`, `ev=0`; los logs y capturas de la ejecución están en `build/rsx_loop/runs/`. Los FPS de una ejecución en host compartido no son comparables si otro emulador está usando la CPU.
+- **PS3 real (M36–M38):** salida `1280x720`, `rt_pool=15,712 KB`, XDR disponible **6.7–6.9 MB** (medición de `M34`), `oom=0`, `ev=0`. M36–M38 corrigió los artefactos de coherencia geometría/texturas que solo aparecían en hardware (anillo de geometría de 32 MB, flushes de dcache PPC, retirada de VRAM con fence de GPU); el gameplay poblado seguía en ~18–23 FPS en M34 y es el principal cuello de botella a atacar.
 - **Objetivo activo:** 60 FPS estables en gameplay poblado a **720p en PS3 real**, respetando los hard gates.
-- M29+ fuerza salida `1280x720`, reduce `rt_pool` a ~15.7 MB y recupera XDR (94 MB de arena); validado en PS3 real con M34 (ver handoff).
 
 ## Hard gates PS3
 
@@ -31,10 +30,10 @@ Requisitos: Docker con la imagen `usm-ps3dev:cg`, archivos del juego original pr
 ```powershell
 # nproc dentro del contenedor = todos los hilos del host (12 aquí)
 docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg `
-  bash -c 'make -j$(nproc) pkg PKG_OUT=/src/USM000068.pkg'
+  bash -c 'make -j$(nproc) pkg'
 ```
 
-El número de paquete es secuencial de 6 dígitos. No subas `.pkg`, `.elf`, `.self` ni `build/` al repositorio.
+El número de paquete es secuencial de 6 dígitos. Sin `PKG_OUT`, el `Makefile` elige el siguiente número libre (`USM000072.pkg` fue el último build en el momento de la revisión; el siguiente es `USM000073.pkg`). Si pasas `PKG_OUT`, usa un número nuevo. No subas `.pkg`, `.elf`, `.self` ni `build/` al repositorio. Cada build recompila `main.o` para que el timestamp UTC del boot log sea actual, y `check-size` falla de forma cerrada si no puede medir `.text`.
 
 ### Compilación rápida (PPU y shaders)
 
@@ -45,11 +44,12 @@ El número de paquete es secuencial de 6 dígitos. No subas `.pkg`, `.elf`, `.se
 ## Benchmark RPCS3
 
 ```powershell
-python tools/rsx_loop/perf_benchmark.py M35 1200
+python tools/rsx_loop/perf_benchmark.py M39 1200
 ```
 
 ## Documentación
 
+- [Revisión de código 2026-12-25](docs/reviews/CODE_REVIEW_2026-12-25.md): hallazgos completos, arreglos aplicados y backlog priorizado.
 - [Handoff del loop 60 FPS](docs/handoff_dsh_60fps_loop.md): reglas de hardware, resultados por hito, mediciones de RPCS3/PS3 y plan de la siguiente ronda.
 - [Diseño de la recompilación](docs/designs/usm-ps3-recomp.md)
 - [Hallazgos de hardware](docs/HARDWARE_FINDINGS.md)

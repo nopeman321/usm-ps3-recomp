@@ -378,6 +378,10 @@ def deploy_artifacts(pkg_dir: Path | None = None) -> dict:
     """Copy the candidate game into the private hd0 and wire read-only PC data."""
     ensure_clone()
     pkg_dir = pkg_dir or ROOT / "build" / "pkg"
+    if not (pkg_dir / "USRDIR" / "EBOOT.BIN").is_file():
+        raise FileNotFoundError(
+            f"EBOOT.BIN not found under {pkg_dir}; build the package before deploying"
+        )
     game_dir = RUNTIME / "dev_hdd0" / "game" / APP_ID
     usr_dir = game_dir / "USRDIR"
     usr_dir.mkdir(parents=True, exist_ok=True)

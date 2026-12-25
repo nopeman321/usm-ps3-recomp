@@ -1159,13 +1159,17 @@ static void sh_ReleaseMutex(Ctx* c) {
 static void sh_CreateSemaphoreA(Ctx* c) {
     int32_t init_cnt = (int32_t)ARG(1);
     int32_t max_cnt  = (int32_t)ARG(2);
+    if (init_cnt < 0 || max_cnt <= 0 || init_cnt > max_cnt) {
+        c->eax = 0u;
+        return;
+    }
     Win32SyncObj* s = sync_obj_create(USM_HANDLE_SEMAPHORE);
     if (!s) {
         c->eax = 0u;
         return;
     }
     s->sem_count = init_cnt;
-    s->sem_max   = (max_cnt > 0) ? max_cnt : 1;
+    s->sem_max   = max_cnt;
     uint32_t h = handle_alloc(s, USM_HANDLE_SEMAPHORE);
     if (h == USM_INVALID_HANDLE_VALUE) {
         sync_obj_destroy(s);
@@ -1184,13 +1188,16 @@ static void sh_ReleaseSemaphore(Ctx* c) {
         return;
     }
     sysMutexLock(s->mutex, 0);
+    if (count > s->sem_max - s->sem_count) {
+        /* Win32 fails with ERROR_TOO_MANY_POSTS instead of clamping. */
+        sysMutexUnlock(s->mutex);
+        c->eax = 0u;
+        return;
+    }
     if (prev_p) {
         ST32(prev_p, (uint32_t)s->sem_count);
     }
     s->sem_count += count;
-    if (s->sem_count > s->sem_max) {
-        s->sem_count = s->sem_max;
-    }
     sysCondBroadcast(s->cond);
     sysMutexUnlock(s->mutex);
     c->eax = 1u;
