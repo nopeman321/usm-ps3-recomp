@@ -10,9 +10,9 @@ Proyecto experimental que traduce el ejecutable original a C PPC64 big-endian y 
 
 - Último commit de código: **M34** (`47248d7`), empaquetado como `USM000067.pkg` (no versionado en git).
 - **RPCS3:** verificado a `1280x720 → 1280x720`, `xdr av=8.0 MB`, `oom=0`, `ev=0`; menú ~60 FPS y gameplay poblado ~46–49 FPS en el host de pruebas.
-- **PS3 real (M28, 1080p):** arranca, es jugable y sale limpio al XMB; ~18–20 FPS en gameplay poblado y XDR disponible cayó a 0.9 MB.
+- **PS3 real (M34, 720p):** salida forzada `1280x720`, `rt_pool=15,712 KB`, XDR disponible **6.7–6.9 MB**, `oom=0`, `ev=0`; ~18–23 FPS en gameplay poblado (frente a 18–20 FPS de M28 a 1080p con XDR 0.9 MB). El cuello principal en hardware es ahora el envío RSX (`rt_draw≈20 ms`, 416 stalls).
 - **Objetivo activo:** 60 FPS estables en gameplay poblado a **720p en PS3 real**, respetando los hard gates.
-- M29+ fuerza salida `1280x720`, reduce `rt_pool` a ~15.7 MB y recupera XDR (94 MB de arena); pendiente de validar en hardware real cuando la consola esté accesible.
+- M29+ fuerza salida `1280x720`, reduce `rt_pool` a ~15.7 MB y recupera XDR (94 MB de arena); validado en PS3 real con M34 (ver handoff).
 
 ## Hard gates PS3
 
