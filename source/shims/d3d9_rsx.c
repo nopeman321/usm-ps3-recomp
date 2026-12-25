@@ -44,6 +44,24 @@
 #include <math.h>
 #include <unistd.h>
 
+#if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPC__)
+#include <ppu_intrinsics.h>
+/* M36: make CPU-written RSX-visible ranges coherent before RSX consumes them. */
+static inline void rsx_dcache_flush_range(const void* ptr, uint32_t bytes) {
+    if (!ptr || bytes == 0u) return;
+    uintptr_t a = (uintptr_t)ptr & ~(uintptr_t)127u;
+    uintptr_t end = (uintptr_t)ptr + bytes;
+    for (; a < end; a += 128u) {
+        __dcbf((void*)a);
+    }
+    __sync_synchronize();
+}
+#else
+static inline void rsx_dcache_flush_range(const void* ptr, uint32_t bytes) {
+    (void)ptr; (void)bytes;
+}
+#endif
+
 /* -------------------------------------------------------------------------
  * Strict win32_core.c Shim Contract
  * ------------------------------------------------------------------------- */
@@ -183,7 +201,7 @@ static inline void* d3d_guest_ptr(uint32_t guest_addr) {
  * ------------------------------------------------------------------------- */
 #define RSX_IO_SIZE                 (4u << 20)   /* 4 MB XDR mapped to RSX IO */
 #define RSX_FIFO_SIZE               (2u << 20)   /* 2 MB command ring inside IO */
-#define RSX_GEO_RING_SIZE           (8u << 20)   /* 8 MB dynamic geo VRAM ring */
+#define RSX_GEO_RING_SIZE           (32u << 20)  /* M36: 32 MB dynamic geo ring (fewer wraps) */
 #define RSX_FP_RING_BUDGET          (12u << 20)  /* 12 MB fragment ucode ring */
 #define RSX_VRAM_HARD_BUDGET        (208u << 20) /* 208 MB < 210 MB hard cap */
 #define RSX_TEX_SOFT_BUDGET         (150u << 20) /* 150 MB LRU texture pool */
@@ -1868,6 +1886,14 @@ static void decode_dxt1_to_a1r5g5b5(uint32_t w, uint32_t h,
 /* -------------------------------------------------------------------------
  * Render Thread RSX Initialization, Pools & LRU Texture Eviction
  * ------------------------------------------------------------------------- */
+static inline void rsx_gpu_wait_idle_fence(void) {
+    if (!g_ctx || !g_geo_label_ptr) return;
+    rsxSetWriteBackendLabel(g_ctx, (u8)RSX_GEO_LABEL_ID, ++g_geo_fence_seq);
+    rsxFlushBuffer(g_ctx);
+    while (*g_geo_label_ptr < g_geo_fence_seq) usleep(50);
+    __sync_synchronize();
+}
+
 static void rsx_retire_queue_add(void* ptr, uint32_t bytes, uint32_t kind) {
     if (!ptr) return;
     if (g_retire_cnt < MAX_RETIRE_SLOTS) {
@@ -1877,6 +1903,8 @@ static void rsx_retire_queue_add(void* ptr, uint32_t bytes, uint32_t kind) {
         g_retire[g_retire_cnt].retire_frame = g_rt_frame_idx + 3u;
         g_retire_cnt++;
     } else {
+        /* M38: never free VRAM that the RSX may still be reading. */
+        rsx_gpu_wait_idle_fence();
         rsxFlushBuffer(g_ctx);
         rsxFree(ptr);
         if (kind == 1u && g_vram_geo_total >= bytes) g_vram_geo_total -= bytes;
@@ -1885,6 +1913,17 @@ static void rsx_retire_queue_add(void* ptr, uint32_t bytes, uint32_t kind) {
 }
 
 static void rsx_retire_drain(int force_all) {
+    int have_due = 0;
+    if (!force_all) {
+        for (uint32_t i = 0u; i < g_retire_cnt; i++) {
+            if (g_retire[i].retire_frame <= g_rt_frame_idx) { have_due = 1; break; }
+        }
+    }
+    if (have_due) {
+        /* M38: retirement is by frame count, but the GPU may lag behind the
+         * CPU render thread.  Fence before recycling any retired VRAM. */
+        rsx_gpu_wait_idle_fence();
+    }
     uint32_t dst = 0u;
     for (uint32_t i = 0u; i < g_retire_cnt; i++) {
         if (force_all || g_retire[i].retire_frame <= g_rt_frame_idx) {
@@ -1915,6 +1954,7 @@ static void rsx_evict_lru_textures(uint32_t need_bytes) {
         }
         if (!oldest) break;
         uint32_t freed = oldest->vram_bytes;
+        rsx_gpu_wait_idle_fence();
         rsxFree(oldest->vram_ptr);
         oldest->vram_ptr   = NULL;
         oldest->vram_off   = 0u;
@@ -2286,6 +2326,7 @@ static uint32_t geo_ring_alloc(uint32_t bytes, uint8_t** out_ptr) {
             while (*g_geo_label_ptr < g_geo_fence_seq) {
                 usleep(50);
             }
+            __sync_synchronize();
         }
         g_geo_ring_pos = 0u;
         g_geo_ring_wrapped_since_inval = 1;
@@ -2711,6 +2752,9 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
     t->last_used_frame = g_rt_frame_idx;
 
     if (ut->level < t->levels) {
+        /* M38: streaming/animated textures may still be sampled by a queued
+         * draw; drain the RSX before overwriting their pixels in place. */
+        if (t->level_mask != 0u) rsx_gpu_wait_idle_fence();
         t->level_mask |= (uint16_t)(1u << ut->level);
         uint8_t cnt = 0u;
         while (cnt < t->levels && (t->level_mask & (1u << cnt)) != 0u) cnt++;
@@ -2801,6 +2845,16 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
                 }
             }
         }
+    }
+
+    /* M37: make the freshly written mip level coherent before RSX samples it
+     * (sky/fog procedural textures are uploaded dynamically on real hardware). */
+    if (t->vram_ptr && ut->level < t->levels) {
+        uint32_t lvl_off = t->mip_offsets[ut->level];
+        uint32_t lvl_bytes = ((ut->level + 1u) < t->levels)
+            ? (t->mip_offsets[ut->level + 1u] - lvl_off)
+            : (t->vram_bytes - lvl_off);
+        rsx_dcache_flush_range(t->vram_ptr + lvl_off, lvl_bytes);
     }
 
     rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
@@ -3846,6 +3900,9 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         }
         if (skin_dst != vptr) {
             memcpy(vptr, skin_dst, need_b);
+            rsx_dcache_flush_range(vptr, need_b);
+        } else {
+            rsx_dcache_flush_range(vptr, need_b);
         }
         g_perf_rt_skin_tb_acc += (rsx_read_tb() - rsk_tb0);
         g_perf_rt_skin_draws++;
@@ -3857,6 +3914,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         vb_vram_off = geo_ring_alloc(dd->inline_vb_bytes, &vptr);
         if (!vptr) return;
         memcpy(vptr, vb_src, dd->inline_vb_bytes);
+        rsx_dcache_flush_range(vptr, dd->inline_vb_bytes);
         base_vertex = 0u;
     } else if (dd->static_vb_id > 0u && dd->static_vb_id < MAX_VB_SLOT && g_rsx_vbs[dd->static_vb_id]) {
         RsxVB* vb = g_rsx_vbs[dd->static_vb_id];
@@ -3881,6 +3939,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
                         uint32_t sstrides[MAX_STREAMS]    = { dd->static_vb_bytes, 0u, 0u, 0u };
                         convert_vertices_le_to_be(sptrs, sstrides, dd->attrs, dd->attr_count,
                                                   dd->rsx_stride, 0u, max_verts, vb->vram_ptr);
+                        rsx_dcache_flush_range(vb->vram_ptr, need_bytes);
                         vb->cached_sig    = dd->static_vb_layout_sig ? dd->static_vb_layout_sig : 1ull;
                         vb->cached_stride = dd->rsx_stride;
                         vb_dirty = 1;
@@ -3917,6 +3976,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
                         uint32_t sstrides[MAX_STREAMS]    = { dd->static_vb_bytes, 0u, 0u, 0u };
                         convert_vertices_le_to_be(sptrs, sstrides, dd->attrs, dd->attr_count,
                                                   dd->rsx_stride, 0u, max_verts, vp);
+                        rsx_dcache_flush_range(vp, need_bytes);
                         hit = &vb->slices[vb->slice_cnt++];
                         hit->layout_sig = dd->static_vb_layout_sig;
                         hit->byte_off   = dd->static_vb_byte_off;
@@ -3943,6 +4003,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
                 uint32_t sstrides[MAX_STREAMS]    = { dd->static_vb_bytes, 0u, 0u, 0u };
                 convert_vertices_le_to_be(sptrs, sstrides, dd->attrs, dd->attr_count,
                                           dd->rsx_stride, dd->static_vb_base_v, dd->num_verts, vptr);
+                rsx_dcache_flush_range(vptr, need_b);
                 base_vertex = 0u;
                 vb_dirty = 1;
             } else {
@@ -4025,6 +4086,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         uint32_t ioff = geo_ring_alloc(dd->inline_ib_bytes, &iptr);
         if (!iptr) return;
         memcpy(iptr, ib_src, dd->inline_ib_bytes);
+        rsx_dcache_flush_range(iptr, dd->inline_ib_bytes);
         rsxDrawIndexArray(g_ctx, (u8)gprim, ioff, dd->index_count,
                           dd->inline_ib_is16 ? GCM_INDEX_TYPE_16B : GCM_INDEX_TYPE_32B,
                           GCM_LOCATION_RSX);
