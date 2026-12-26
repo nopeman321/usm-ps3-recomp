@@ -8,6 +8,7 @@
  * - x87/MSVCR71 math (_ftol2, _CIpow, _CIsin, etc.) uses 64-bit IEEE-754 double (no long double).
  */
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -46,7 +47,21 @@ static uint32_t g_crt_acmdln      = 0u;
 static uint32_t g_crt_adjust_fdiv = 0u;
 static uint32_t g_crt_mb_cur_max  = 0u;
 static uint32_t g_crt_pctype_ptr  = 0u;
-static uint32_t g_crt_errno_guest = 0u;
+static uint32_t g_crt_errno_fallback = 0u;   /* only if the per-thread arena cell cannot be allocated */
+static uint32_t g_crt_fmode       = 0u;
+static uint32_t g_crt_commode     = 0u;
+static __thread uint32_t g_crt_errno_tls = 0u;
+
+static void crt_init_data_vars(void);
+
+#define CRT_ENOENT 2
+#define CRT_EIO    5
+#define CRT_EBADF  9
+#define CRT_ENOMEM 12
+#define CRT_EACCES 13
+#define CRT_EEXIST 17
+#define CRT_EINVAL 22
+#define CRT_ERANGE 34
 
 static void crt_init_data_vars(void) {
     if (g_crt_iob != 0u) return;
@@ -83,8 +98,37 @@ static void crt_init_data_vars(void) {
     g_crt_pctype_ptr = win32_perm_alloc(4u);
     ST32(g_crt_pctype_ptr, pctype_tbl);
 
-    g_crt_errno_guest = win32_perm_alloc(4u);
-    ST32(g_crt_errno_guest, 0u);
+    g_crt_errno_fallback = win32_perm_alloc(4u);
+    ST32(g_crt_errno_fallback, 0u);
+
+    /* WIN17: _fmode / _commode are separate CRT int globals, not aliases of errno. */
+    g_crt_fmode = win32_perm_alloc(4u);
+    ST32(g_crt_fmode, 0x4000u); /* _O_TEXT */
+    g_crt_commode = win32_perm_alloc(4u);
+    ST32(g_crt_commode, 0u);
+}
+
+/* WIN17: MSVCRT keeps errno per thread. Each host PPU thread lazily gets its own 4-byte
+ * guest cell; _errno() returns that thread's cell so concurrent threads do not clobber
+ * each other's errno. */
+static uint32_t crt_errno_cell(void) {
+    uint32_t p = g_crt_errno_tls;
+    if (!p) {
+        if (!g_crt_errno_fallback) crt_init_data_vars();
+        p = win32_arena_alloc(4u);
+        if (p) {
+            ST32(p, 0u);
+            g_crt_errno_tls = p;
+        } else {
+            p = g_crt_errno_fallback;
+        }
+    }
+    return p;
+}
+
+static void crt_set_errno_int(int e) {
+    uint32_t p = crt_errno_cell();
+    if (p) ST32(p, (uint32_t)e);
 }
 
 uint32_t crt_data_import(const char* name) {
@@ -112,12 +156,31 @@ static void crt_aligned_malloc(Ctx* c) {
     uint32_t size  = ARG(0);
     uint32_t align = ARG(1);
     if (align < 16u) align = 16u;
-    uint32_t raw = win32_arena_alloc(size + align + 4u);
-    if (!raw) {
+    if ((align & (align - 1u)) != 0u || align > (1u << 20)) {
+        crt_set_errno_int(CRT_EINVAL);
         c->eax = 0u;
         return;
     }
-    uint32_t aligned = (raw + 4u + (align - 1u)) & ~(align - 1u);
+    uint64_t total64 = (uint64_t)size + (uint64_t)align + 4u;
+    if (total64 > 0x7FFFFFFFull) {
+        crt_set_errno_int(CRT_ENOMEM);
+        c->eax = 0u;
+        return;
+    }
+    uint32_t raw = win32_arena_alloc((uint32_t)total64);
+    if (!raw) {
+        crt_set_errno_int(CRT_ENOMEM);
+        c->eax = 0u;
+        return;
+    }
+    uint64_t aligned64 = ((uint64_t)raw + 4u + ((uint64_t)align - 1u)) & ~((uint64_t)align - 1u);
+    if (aligned64 < (uint64_t)raw + 4u || aligned64 >= (uint64_t)raw + total64) {
+        win32_arena_free(raw);
+        crt_set_errno_int(CRT_ENOMEM);
+        c->eax = 0u;
+        return;
+    }
+    uint32_t aligned = (uint32_t)aligned64;
     ST32(aligned - 4u, raw);
     c->eax = aligned;
 }
@@ -125,7 +188,10 @@ static void crt_aligned_malloc(Ctx* c) {
 static void crt_aligned_free(Ctx* c) {
     uint32_t p = ARG(0);
     if (!p) return;
-    win32_arena_free(LD32(p - 4u));
+    if (!usm_guest_ptr_valid(p - 4u, 4u)) return;
+    uint32_t raw = LD32(p - 4u);
+    if (!usm_guest_ptr_valid(raw, 4u)) return;
+    win32_arena_free(raw);
 }
 
 /* ============================================================================
@@ -305,24 +371,51 @@ static void crt_strtol(Ctx* c) {
     uint32_t s = ARG(0), ep = ARG(1);
     int base = (int)ARG(2);
     char* end = NULL;
-    long v = strtol((const char*)RC_H(s), &end, base);
+    const char* start = (const char*)RC_H(s);
+    errno = 0;
+    long long v = strtoll(start, &end, base);
+    int32_t out;
+    if (v > 2147483647ll) { out = 2147483647; crt_set_errno_int(CRT_ERANGE); }
+    else if (v < -2147483648ll) { out = (-2147483647 - 1); crt_set_errno_int(CRT_ERANGE); }
+    else {
+        out = (int32_t)v;
+        if (end == start) crt_set_errno_int(CRT_EINVAL);
+    }
     if (ep) ST32(ep, end ? RC_G(end) : 0u);
-    c->eax = (uint32_t)v;
+    c->eax = (uint32_t)out;
 }
 
 static void crt_strtoul(Ctx* c) {
     uint32_t s = ARG(0), ep = ARG(1);
     int base = (int)ARG(2);
     char* end = NULL;
-    unsigned long v = strtoul((const char*)RC_H(s), &end, base);
+    const char* start = (const char*)RC_H(s);
+    const char* p = start;
+    while (isspace((unsigned char)*p)) p++;
+    int neg = (*p == '-');
+    errno = 0;
+    unsigned long long v = strtoull(start, &end, base);
+    uint32_t out;
+    if (v > 0xFFFFFFFFull || errno == ERANGE) {
+        out = 0xFFFFFFFFu;
+        crt_set_errno_int(CRT_ERANGE);
+    } else {
+        uint32_t mag = (uint32_t)v;
+        out = neg ? (uint32_t)(0u - mag) : mag;
+        if (end == start) crt_set_errno_int(CRT_EINVAL);
+    }
     if (ep) ST32(ep, end ? RC_G(end) : 0u);
-    c->eax = (uint32_t)v;
+    c->eax = out;
 }
 
 static void crt_strtod(Ctx* c) {
     uint32_t s = ARG(0), ep = ARG(1);
     char* end = NULL;
-    double v = strtod((const char*)RC_H(s), &end);
+    const char* start = (const char*)RC_H(s);
+    errno = 0;
+    double v = strtod(start, &end);
+    if (errno == ERANGE) crt_set_errno_int(CRT_ERANGE);
+    else if (end == start) crt_set_errno_int(CRT_EINVAL);
     if (ep) ST32(ep, end ? RC_G(end) : 0u);
     FPUSH(v);
 }
@@ -498,7 +591,19 @@ static void qsort_fast_i32_desc_80(uint8_t* base, uint32_t num, uint32_t sz) {
         qsort_fallback_i32_desc_80(base, 0, (int32_t)num - 1, sz);
         return;
     }
-    static QSortI32Entry ent[8192];
+    /* WIN13: per-call scratch (stack for small arrays, guest arena for large ones); no
+     * function-static array shared between concurrent qsort calls. */
+    QSortI32Entry stack_ent[256];
+    QSortI32Entry* ent = stack_ent;
+    uint32_t ent_guest = 0u;
+    if (num > 256u) {
+        ent_guest = win32_arena_alloc(num * (uint32_t)sizeof(QSortI32Entry));
+        if (!ent_guest) {
+            qsort_fallback_i32_desc_80(base, 0, (int32_t)num - 1, sz);
+            return;
+        }
+        ent = (QSortI32Entry*)RC_H(ent_guest);
+    }
     for (uint32_t i = 0u; i < num; i++) {
         ent[i].key = qsort_load_le_i32(base + i * sz + 0x80u);
         ent[i].idx = i;
@@ -523,6 +628,7 @@ static void qsort_fast_i32_desc_80(uint8_t* base, uint32_t num, uint32_t sz) {
         uint32_t dst = i;
         for (;;) {
             uint32_t src = ent[dst].idx;
+            if (src >= num) break;
             ent[dst].idx = dst;
             if (src == i) {
                 memcpy(base + dst * sz, tmp, sz);
@@ -532,6 +638,7 @@ static void qsort_fast_i32_desc_80(uint8_t* base, uint32_t num, uint32_t sz) {
             dst = src;
         }
     }
+    if (ent_guest) win32_arena_free(ent_guest);
 }
 
 static void qsort_fallback_f32_asc_08(uint8_t* base, int32_t lo, int32_t hi, uint32_t sz) {
@@ -584,7 +691,18 @@ static void qsort_fast_f32_asc_08(uint8_t* base, uint32_t num, uint32_t sz) {
         qsort_fallback_f32_asc_08(base, 0, (int32_t)num - 1, sz);
         return;
     }
-    static QSortF32Entry ent[8192];
+    /* WIN13: per-call scratch (see qsort_fast_i32_desc_80). */
+    QSortF32Entry stack_ent[256];
+    QSortF32Entry* ent = stack_ent;
+    uint32_t ent_guest = 0u;
+    if (num > 256u) {
+        ent_guest = win32_arena_alloc(num * (uint32_t)sizeof(QSortF32Entry));
+        if (!ent_guest) {
+            qsort_fallback_f32_asc_08(base, 0, (int32_t)num - 1, sz);
+            return;
+        }
+        ent = (QSortF32Entry*)RC_H(ent_guest);
+    }
     for (uint32_t i = 0u; i < num; i++) {
         ent[i].key = qsort_load_le_f32(base + i * sz + 0x08u);
         ent[i].idx = i;
@@ -609,6 +727,7 @@ static void qsort_fast_f32_asc_08(uint8_t* base, uint32_t num, uint32_t sz) {
         uint32_t dst = i;
         for (;;) {
             uint32_t src = ent[dst].idx;
+            if (src >= num) break;
             ent[dst].idx = dst;
             if (src == i) {
                 memcpy(base + dst * sz, tmp, sz);
@@ -618,6 +737,7 @@ static void qsort_fast_f32_asc_08(uint8_t* base, uint32_t num, uint32_t sz) {
             dst = src;
         }
     }
+    if (ent_guest) win32_arena_free(ent_guest);
 }
 
 static void crt_qsort(Ctx* c) {
@@ -658,31 +778,222 @@ static void crt_bsearch(Ctx* c) {
  * 5. Endian-Safe Guest Printf / Scanf Engine (reads x86 LE stack args)
  * ============================================================================ */
 
-static int guest_vsnprintf(char* out, size_t cap, const char* fmt, uint32_t va_guest) {
-    size_t pos = 0u;
-    uint32_t cur = va_guest;
+/* ---- WIN16: bounded, width-safe guest printf output pipeline ---- */
+typedef struct FmtOut {
+    char*  out;
+    size_t cap;
+    size_t pos;
+} FmtOut;
 
-    for (const char* p = fmt; *p; p++) {
+static void fmt_out_ch(FmtOut* o, char ch) {
+    if (o->out && o->pos + 1u < o->cap) o->out[o->pos] = ch;
+    o->pos++;
+}
+
+static void fmt_out_mem(FmtOut* o, const char* p, size_t n) {
+    if (n == 0u) return;
+    if (o->out && o->pos + 1u < o->cap) {
+        size_t room = o->cap - 1u - o->pos;
+        if (room > n) room = n;
+        memcpy(o->out + o->pos, p, room);
+    }
+    o->pos += n;
+}
+
+enum {
+    FMT_ARG_LL = 0,
+    FMT_ARG_ULL,
+    FMT_ARG_DBL,
+    FMT_ARG_STR,
+    FMT_ARG_CHR
+};
+
+static int fmt_snprintf_call(char* buf, size_t cap, const char* spec, int stars, int kind,
+                             int w, int p, long long sv, unsigned long long uv,
+                             double dv, const char* str) {
+    switch (kind) {
+    case FMT_ARG_LL:
+        switch (stars) {
+        case 0: return snprintf(buf, cap, spec, sv);
+        case 1: return snprintf(buf, cap, spec, w, sv);
+        case 2: return snprintf(buf, cap, spec, p, sv);
+        default: return snprintf(buf, cap, spec, w, p, sv);
+        }
+    case FMT_ARG_ULL:
+        switch (stars) {
+        case 0: return snprintf(buf, cap, spec, uv);
+        case 1: return snprintf(buf, cap, spec, w, uv);
+        case 2: return snprintf(buf, cap, spec, p, uv);
+        default: return snprintf(buf, cap, spec, w, p, uv);
+        }
+    case FMT_ARG_DBL:
+        switch (stars) {
+        case 0: return snprintf(buf, cap, spec, dv);
+        case 1: return snprintf(buf, cap, spec, w, dv);
+        case 2: return snprintf(buf, cap, spec, p, dv);
+        default: return snprintf(buf, cap, spec, w, p, dv);
+        }
+    case FMT_ARG_STR:
+        switch (stars) {
+        case 0: return snprintf(buf, cap, spec, str);
+        case 1: return snprintf(buf, cap, spec, w, str);
+        case 2: return snprintf(buf, cap, spec, p, str);
+        default: return snprintf(buf, cap, spec, w, p, str);
+        }
+    default: {
+        int cv = (int)sv;
+        switch (stars) {
+        case 0: return snprintf(buf, cap, spec, cv);
+        case 1: return snprintf(buf, cap, spec, w, cv);
+        case 2: return snprintf(buf, cap, spec, p, cv);
+        default: return snprintf(buf, cap, spec, w, p, cv);
+        }
+    }
+    }
+    return 0;
+}
+
+static void fmt_emit(FmtOut* o, const char* spec, int stars, int kind, int w, int p,
+                     long long sv, unsigned long long uv, double dv, const char* str) {
+    char small[512];
+    int n = fmt_snprintf_call(small, sizeof(small), spec, stars, kind, w, p, sv, uv, dv, str);
+    if (n <= 0) return;
+    if ((size_t)n < sizeof(small)) {
+        fmt_out_mem(o, small, (size_t)n);
+        return;
+    }
+    /* Anything wider than the stack fast path is formatted into a correctly sized
+     * temporary so no digits/padding are dropped (WIN16). */
+    if ((size_t)n <= (16u * 1024u * 1024u)) {
+        char* big = (char*)malloc((size_t)n + 1u);
+        if (big) {
+            int m = fmt_snprintf_call(big, (size_t)n + 1u, spec, stars, kind, w, p, sv, uv, dv, str);
+            if (m < 0) m = 0;
+            if (m > n) m = n;
+            fmt_out_mem(o, big, (size_t)m);
+            free(big);
+            return;
+        }
+    }
+    /* Host OOM or absurd width: play out what the truncated buffer holds and account
+     * for the remaining length without writing past the destination. */
+    fmt_out_mem(o, small, sizeof(small) - 1u);
+    if ((size_t)n > sizeof(small) - 1u) o->pos += (size_t)n - (sizeof(small) - 1u);
+}
+
+/* Read a NUL-terminated UTF-16LE guest wide string and convert it to UTF-8 (host buffer). */
+static char* fmt_wide_to_utf8(uint32_t sp, int precision) {
+    if (!sp || !usm_guest_ptr_valid(sp, 2u)) return NULL;
+    size_t max_chars = 8192u;
+    if (precision >= 0) {
+        if (precision > 65536) precision = 65536;
+        max_chars = (size_t)precision + 1u;
+    }
+    size_t cap = max_chars * 3u + 4u;
+    char* buf = (char*)malloc(cap);
+    if (!buf) return NULL;
+    size_t pos = 0u;
+    for (size_t i = 0u; i < max_chars; i++) {
+        if (!usm_guest_ptr_valid(sp + (uint32_t)(i * 2u), 2u)) break;
+        uint16_t wc = LD16(sp + (uint32_t)(i * 2u));
+        if (wc == 0u) break;
+        uint32_t cp = wc;
+        if (wc >= 0xD800u && wc <= 0xDBFFu) {
+            uint16_t lo = 0u;
+            if (usm_guest_ptr_valid(sp + (uint32_t)((i + 1u) * 2u), 2u)) {
+                lo = LD16(sp + (uint32_t)((i + 1u) * 2u));
+            }
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((uint32_t)wc - 0xD800u) << 10) + ((uint32_t)lo - 0xDC00u);
+                i++;
+            } else {
+                cp = 0xFFFDu;
+            }
+        } else if (wc >= 0xDC00u && wc <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        }
+        unsigned char tmp[4];
+        size_t n;
+        if (cp < 0x80u) {
+            tmp[0] = (unsigned char)cp; n = 1u;
+        } else if (cp < 0x800u) {
+            tmp[0] = (unsigned char)(0xC0u | (cp >> 6));
+            tmp[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+            n = 2u;
+        } else if (cp < 0x10000u) {
+            tmp[0] = (unsigned char)(0xE0u | (cp >> 12));
+            tmp[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+            tmp[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+            n = 3u;
+        } else {
+            tmp[0] = (unsigned char)(0xF0u | (cp >> 18));
+            tmp[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+            tmp[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+            tmp[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+            n = 4u;
+        }
+        if (pos + n + 1u > cap) break;
+        memcpy(buf + pos, tmp, n);
+        pos += n;
+    }
+    buf[pos] = '\0';
+    return buf;
+}
+
+/* Encode one UTF-16 code unit (or replacement) as UTF-8. Returns byte count. */
+static size_t fmt_wide_char_to_utf8(uint16_t wc, char* out, size_t cap) {
+    uint32_t cp = wc;
+    if (wc >= 0xD800u && wc <= 0xDFFFu) cp = 0xFFFDu;
+    unsigned char tmp[4];
+    size_t n;
+    if (cp < 0x80u) {
+        tmp[0] = (unsigned char)cp; n = 1u;
+    } else if (cp < 0x800u) {
+        tmp[0] = (unsigned char)(0xC0u | (cp >> 6));
+        tmp[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 2u;
+    } else {
+        tmp[0] = (unsigned char)(0xE0u | (cp >> 12));
+        tmp[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 3u;
+    }
+    if (n + 1u > cap) n = cap ? cap - 1u : 0u;
+    memcpy(out, tmp, n);
+    if (cap) out[n] = '\0';
+    return n;
+}
+
+static int guest_vsnprintf(char* out, size_t cap, const char* fmt, uint32_t va_guest) {
+    FmtOut o;
+    o.out = out;
+    o.cap = out ? cap : 0u;
+    o.pos = 0u;
+    uint32_t cur = va_guest;
+    const char* p = fmt ? fmt : "";
+
+#define FMT_SPEC_PUT(ch) do { if (sk + 1u < sizeof(spec)) spec[sk++] = (char)(ch); } while (0)
+
+    while (*p) {
         if (*p != '%') {
-            if (out && pos + 1u < cap) out[pos] = *p;
-            pos++;
+            fmt_out_ch(&o, *p++);
             continue;
         }
         if (p[1] == '%') {
-            if (out && pos + 1u < cap) out[pos] = '%';
-            pos++;
-            p++;
+            fmt_out_ch(&o, '%');
+            p += 2;
             continue;
         }
 
-        char spec[64];
+        char spec[80];
         size_t sk = 0u;
-        spec[sk++] = '%';
+        FMT_SPEC_PUT('%');
         p++;
 
         /* Flags */
-        while (*p && strchr("-+ #0", *p) && sk + 2u < sizeof(spec)) {
-            spec[sk++] = *p++;
+        while (*p && strchr("-+ #0", *p)) {
+            FMT_SPEC_PUT(*p);
+            p++;
         }
 
         /* Width */
@@ -691,140 +1002,154 @@ static int guest_vsnprintf(char* out, size_t cap, const char* fmt, uint32_t va_g
             has_wstar = 1;
             wstar = (int)LD32(cur);
             cur += 4u;
-            spec[sk++] = *p++;
+            FMT_SPEC_PUT('*');
+            p++;
         } else {
-            while (isdigit((unsigned char)*p) && sk + 2u < sizeof(spec)) {
-                spec[sk++] = *p++;
+            while (isdigit((unsigned char)*p)) {
+                FMT_SPEC_PUT(*p);
+                p++;
             }
         }
 
         /* Precision */
         int has_pstar = 0, pstar = 0;
         if (*p == '.') {
-            spec[sk++] = *p++;
+            FMT_SPEC_PUT('.');
+            p++;
             if (*p == '*') {
                 has_pstar = 1;
                 pstar = (int)LD32(cur);
                 cur += 4u;
-                spec[sk++] = *p++;
+                FMT_SPEC_PUT('*');
+                p++;
             } else {
-                while (isdigit((unsigned char)*p) && sk + 2u < sizeof(spec)) {
-                    spec[sk++] = *p++;
+                while (isdigit((unsigned char)*p)) {
+                    FMT_SPEC_PUT(*p);
+                    p++;
                 }
             }
         }
 
-        /* Length modifier */
-        int is_64 = 0;
-        if (p[0] == 'I' && p[1] == '6' && p[2] == '4') {
-            is_64 = 1;
-            p += 3;
-            if (sk + 3u < sizeof(spec)) { spec[sk++] = 'l'; spec[sk++] = 'l'; }
-        } else if (p[0] == 'l' && p[1] == 'l') {
-            is_64 = 1;
-            p += 2;
-            if (sk + 3u < sizeof(spec)) { spec[sk++] = 'l'; spec[sk++] = 'l'; }
-        } else if (*p == 'h' || *p == 'l') {
-            if (*p == 'h' && sk + 2u < sizeof(spec)) spec[sk++] = 'h';
-            p++;
+        /* Length modifiers */
+        int is_64 = 0, is_short = 0, is_short2 = 0, is_long = 0, is_ldbl = 0, is_wide = 0;
+        for (;;) {
+            if (p[0] == 'I' && p[1] == '6' && p[2] == '4') { is_64 = 1; p += 3; }
+            else if (p[0] == 'I' && p[1] == '3' && p[2] == '2') { p += 3; }
+            else if (p[0] == 'l' && p[1] == 'l') { is_64 = 1; p += 2; }
+            else if (p[0] == 'h' && p[1] == 'h') { is_short2 = 1; p += 2; }
+            else if (p[0] == 'l') { is_long = 1; p++; }
+            else if (p[0] == 'h') { is_short = 1; p++; }
+            else if (p[0] == 'L') { is_ldbl = 1; p++; }
+            else if (p[0] == 'w') { is_wide = 1; p++; }
+            else if (p[0] == 'I') { p++; }
+            else break;
         }
 
         char conv = *p;
         if (!conv) break;
-        if (sk + 2u < sizeof(spec)) spec[sk++] = conv;
-        spec[sk] = '\0';
+        p++;
+        if (is_64) {
+            FMT_SPEC_PUT('l');
+            FMT_SPEC_PUT('l');
+        }
+        FMT_SPEC_PUT(conv);
 
-        char piece[512];
-        int n = 0;
+        int stars = (has_wstar ? 1 : 0) | (has_pstar ? 2 : 0);
+        int w = has_wstar ? wstar : 0;
+        int pr = has_pstar ? pstar : 0;
+        (void)is_ldbl; /* MSVCR71 x86: long double is the 8-byte double representation. */
 
         if (conv == 'd' || conv == 'i') {
+            long long v;
             if (is_64) {
-                int64_t v = (int64_t)LD64(cur);
+                v = (long long)LD64(cur);
                 cur += 8u;
-                if (has_wstar && has_pstar) n = snprintf(piece, sizeof(piece), spec, wstar, pstar, (long long)v);
-                else if (has_wstar)         n = snprintf(piece, sizeof(piece), spec, wstar, (long long)v);
-                else if (has_pstar)         n = snprintf(piece, sizeof(piece), spec, pstar, (long long)v);
-                else                        n = snprintf(piece, sizeof(piece), spec, (long long)v);
             } else {
-                int v = (int)LD32(cur);
+                int32_t v32 = (int32_t)LD32(cur);
                 cur += 4u;
-                if (has_wstar && has_pstar) n = snprintf(piece, sizeof(piece), spec, wstar, pstar, v);
-                else if (has_wstar)         n = snprintf(piece, sizeof(piece), spec, wstar, v);
-                else if (has_pstar)         n = snprintf(piece, sizeof(piece), spec, pstar, v);
-                else                        n = snprintf(piece, sizeof(piece), spec, v);
+                if (is_short2)     v = (long long)(signed char)v32;
+                else if (is_short) v = (long long)(short)v32;
+                else               v = (long long)v32;
             }
+            fmt_emit(&o, spec, stars, FMT_ARG_LL, w, pr, v, 0ull, 0.0, NULL);
         } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            unsigned long long v;
             if (is_64) {
-                uint64_t v = LD64(cur);
+                v = (unsigned long long)LD64(cur);
                 cur += 8u;
-                if (has_wstar && has_pstar) n = snprintf(piece, sizeof(piece), spec, wstar, pstar, (unsigned long long)v);
-                else if (has_wstar)         n = snprintf(piece, sizeof(piece), spec, wstar, (unsigned long long)v);
-                else if (has_pstar)         n = snprintf(piece, sizeof(piece), spec, pstar, (unsigned long long)v);
-                else                        n = snprintf(piece, sizeof(piece), spec, (unsigned long long)v);
             } else {
-                unsigned v = (unsigned)LD32(cur);
+                uint32_t v32 = LD32(cur);
                 cur += 4u;
-                if (has_wstar && has_pstar) n = snprintf(piece, sizeof(piece), spec, wstar, pstar, v);
-                else if (has_wstar)         n = snprintf(piece, sizeof(piece), spec, wstar, v);
-                else if (has_pstar)         n = snprintf(piece, sizeof(piece), spec, pstar, v);
-                else                        n = snprintf(piece, sizeof(piece), spec, v);
+                if (is_short2)     v = (unsigned long long)(unsigned char)v32;
+                else if (is_short) v = (unsigned long long)(unsigned short)v32;
+                else               v = (unsigned long long)v32;
             }
+            fmt_emit(&o, spec, stars, FMT_ARG_ULL, w, pr, 0, v, 0.0, NULL);
         } else if (conv == 'p') {
             uint32_t v = LD32(cur);
             cur += 4u;
-            n = snprintf(piece, sizeof(piece), "%08X", v);
-        } else if (conv == 'c') {
-            int v = (int)(LD32(cur) & 0xFFu);
+            char pbuf[16];
+            snprintf(pbuf, sizeof(pbuf), "%08X", (unsigned)v);
+            fmt_out_mem(&o, pbuf, strlen(pbuf));
+        } else if (conv == 'c' || conv == 'C') {
+            uint32_t raw = LD32(cur);
             cur += 4u;
-            if (has_wstar) n = snprintf(piece, sizeof(piece), spec, wstar, v);
-            else           n = snprintf(piece, sizeof(piece), spec, v);
-        } else if (conv == 's') {
+            if (conv == 'C' || is_long || is_wide) {
+                char mb[8];
+                fmt_wide_char_to_utf8((uint16_t)(raw & 0xFFFFu), mb, sizeof(mb));
+                spec[sk - 1u] = 's';
+                fmt_emit(&o, spec, stars, FMT_ARG_STR, w, pr, 0, 0, 0.0, mb);
+            } else {
+                fmt_emit(&o, spec, stars, FMT_ARG_CHR, w, pr, (long long)(raw & 0xFFu), 0, 0.0, NULL);
+            }
+        } else if (conv == 's' || conv == 'S') {
             uint32_t sp = LD32(cur);
             cur += 4u;
-            const char* str = sp ? (const char*)RC_H(sp) : "(null)";
-            if (!has_wstar && !has_pstar && strcmp(spec, "%s") == 0) {
-                size_t slen = strlen(str);
-                for (size_t i = 0; i < slen; i++) {
-                    if (out && pos + 1u < cap) out[pos] = str[i];
-                    pos++;
+            int wstr = (conv == 'S' || is_long || is_wide);
+            if (conv == 'S') spec[sk - 1u] = 's';
+            const char* str = "(null)";
+            char* owned = NULL;
+            if (sp && usm_guest_ptr_valid(sp, 1u)) {
+                if (wstr) {
+                    int prec = (has_pstar && pstar >= 0) ? pstar : -1;
+                    owned = fmt_wide_to_utf8(sp, prec);
+                    if (owned) str = owned;
+                } else {
+                    str = (const char*)RC_H(sp);
                 }
-                continue;
             }
-            if (has_wstar && has_pstar) n = snprintf(piece, sizeof(piece), spec, wstar, pstar, str);
-            else if (has_wstar)         n = snprintf(piece, sizeof(piece), spec, wstar, str);
-            else if (has_pstar)         n = snprintf(piece, sizeof(piece), spec, pstar, str);
-            else                        n = snprintf(piece, sizeof(piece), spec, str);
-        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
+            if (!wstr && !has_wstar && !has_pstar && strcmp(spec, "%s") == 0) {
+                fmt_out_mem(&o, str, strlen(str));
+            } else {
+                fmt_emit(&o, spec, stars, FMT_ARG_STR, w, pr, 0, 0, 0.0, str);
+            }
+            if (owned) free(owned);
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' ||
+                   conv == 'g' || conv == 'G') {
             double v = LDF64(cur);
             cur += 8u;
-            if (has_wstar && has_pstar) n = snprintf(piece, sizeof(piece), spec, wstar, pstar, v);
-            else if (has_wstar)         n = snprintf(piece, sizeof(piece), spec, wstar, v);
-            else if (has_pstar)         n = snprintf(piece, sizeof(piece), spec, pstar, v);
-            else                        n = snprintf(piece, sizeof(piece), spec, v);
+            fmt_emit(&o, spec, stars, FMT_ARG_DBL, w, pr, 0, 0, v, NULL);
         } else if (conv == 'n') {
             uint32_t np = LD32(cur);
             cur += 4u;
-            if (np) ST32(np, (uint32_t)pos);
-            n = 0;
-        } else {
-            piece[0] = conv;
-            piece[1] = '\0';
-            n = 1;
-        }
-
-        if (n > 0) {
-            int avail = (n < (int)sizeof(piece)) ? n : ((int)sizeof(piece) - 1);
-            for (int i = 0; i < avail; i++) {
-                if (out && pos + 1u < cap) out[pos] = piece[i];
-                pos++;
+            uint32_t bytes = is_64 ? 8u : (is_short2 ? 1u : (is_short ? 2u : 4u));
+            if (np && usm_guest_ptr_valid(np, bytes)) {
+                if (bytes == 8u)      ST64(np, (uint64_t)o.pos);
+                else if (bytes == 1u) ST8(np, (uint8_t)o.pos);
+                else if (bytes == 2u) ST16(np, (uint16_t)o.pos);
+                else                  ST32(np, (uint32_t)o.pos);
             }
+        } else {
+            fmt_out_ch(&o, conv);
         }
     }
 
-    if (out && cap > 0u) {
-        out[(pos < cap) ? pos : (cap - 1u)] = '\0';
+#undef FMT_SPEC_PUT
+
+    if (o.out && o.cap > 0u) {
+        o.out[(o.pos < o.cap) ? o.pos : (o.cap - 1u)] = '\0';
     }
-    return (int)pos;
+    return (int)o.pos;
 }
 
 static void crt_sprintf(Ctx* c) {
@@ -876,16 +1201,32 @@ static void crt_printf(Ctx* c) {
     c->eax = (uint32_t)n;
 }
 
+/* Buffer a numeric conversion token from s, never reading more than `width` chars. */
+static size_t sscanf_num_token(const char* s, int width, char* tok, size_t tokcap) {
+    size_t lim = (width > 0) ? (size_t)width : (tokcap - 1u);
+    if (lim > tokcap - 1u) lim = tokcap - 1u;
+    size_t n = 0u;
+    while (n < lim) {
+        unsigned char ch = (unsigned char)s[n];
+        if (ch == '\0' || isspace(ch)) break;
+        if (!(isalnum(ch) || ch == '+' || ch == '-' || ch == '.' || ch == 'x' || ch == 'X')) break;
+        tok[n++] = (char)ch;
+    }
+    tok[n] = '\0';
+    return n;
+}
+
 static void crt_sscanf(Ctx* c) {
     uint32_t s_g   = ARG(0);
     uint32_t fmt_g = ARG(1);
     if (!s_g || !fmt_g) { c->eax = 0u; return; }
-    const char* s   = (const char*)RC_H(s_g);
+    const char* s_start = (const char*)RC_H(s_g);
+    const char* s   = s_start;
     const char* fmt = (const char*)RC_H(fmt_g);
     uint32_t va = c->esp + 8u;
     int matched = 0;
 
-    while (*fmt && *s) {
+    while (*fmt) {
         if (isspace((unsigned char)*fmt)) {
             while (isspace((unsigned char)*fmt)) fmt++;
             while (isspace((unsigned char)*s)) s++;
@@ -897,68 +1238,183 @@ static void crt_sscanf(Ctx* c) {
             fmt++;
             continue;
         }
+        if (fmt[1] == '%') {
+            if (*s != '%') break;
+            s++;
+            fmt += 2;
+            continue;
+        }
         fmt++;
         int suppress = 0;
         if (*fmt == '*') { suppress = 1; fmt++; }
         int width = 0;
         while (isdigit((unsigned char)*fmt)) {
-            width = width * 10 + (*fmt - '0');
+            if (width < 100000000) width = width * 10 + (*fmt - '0');
             fmt++;
         }
-        int is_long = 0, is_short = 0;
-        if (*fmt == 'l') { is_long = 1; fmt++; }
-        else if (*fmt == 'h') { is_short = 1; fmt++; }
+        /* len: 0 default, 1 = h, 2 = hh, 3 = l, 4 = ll/I64, 5 = L */
+        int len = 0;
+        int is_wide = 0;
+        for (;;) {
+            if (fmt[0] == 'h' && fmt[1] == 'h') { len = 2; fmt += 2; }
+            else if (fmt[0] == 'h') { len = 1; fmt++; }
+            else if (fmt[0] == 'l' && fmt[1] == 'l') { len = 4; fmt += 2; }
+            else if (fmt[0] == 'l') { len = 3; is_wide = 1; fmt++; }
+            else if (fmt[0] == 'I' && fmt[1] == '6' && fmt[2] == '4') { len = 4; fmt += 3; }
+            else if (fmt[0] == 'I' && fmt[1] == '3' && fmt[2] == '2') { fmt += 3; }
+            else if (fmt[0] == 'L') { len = 5; fmt++; }
+            else if (fmt[0] == 'w') { is_wide = 1; fmt++; }
+            else if (fmt[0] == 'I') { fmt++; }
+            else break;
+        }
+        char conv = *fmt;
+        if (!conv) break;
+        fmt++;
+        if (conv != 'c' && conv != '[' && conv != 'n') {
+            while (isspace((unsigned char)*s)) s++;
+            if (*s == '\0') break;
+        }
 
-        char conv = *fmt++;
-        if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X') {
-            while (isspace((unsigned char)*s)) s++;
+        if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' ||
+            conv == 'o' || conv == 'p') {
+            char tok[512];
+            sscanf_num_token(s, width, tok, sizeof(tok));
+            if (tok[0] == '\0') break;
             char* end = NULL;
-            int base = (conv == 'x' || conv == 'X') ? 16 : (conv == 'i' ? 0 : 10);
-            long v = strtol(s, &end, base);
-            if (end == s) break;
-            s = end;
+            int base = (conv == 'x' || conv == 'X' || conv == 'p') ? 16
+                     : (conv == 'o' ? 8 : (conv == 'i' ? 0 : 10));
+            long long sv = 0;
+            unsigned long long uv = 0;
+            if (conv == 'd' || conv == 'i') {
+                sv = strtoll(tok, &end, base);
+                uv = (unsigned long long)sv;
+            } else {
+                uv = strtoull(tok, &end, base);
+                sv = (long long)uv;
+            }
+            if (end == tok) break;
+            s += (size_t)(end - tok);
             if (!suppress) {
                 uint32_t dst = LD32(va); va += 4u;
-                if (is_short) ST16(dst, (uint16_t)v);
-                else          ST32(dst, (uint32_t)v);
+                uint32_t bytes = (len == 4) ? 8u : (len == 2 ? 1u : (len == 1 ? 2u : 4u));
+                if (!dst || !usm_check_guest_ptr(c, dst, bytes, "sscanf.dst")) break;
+                if (conv == 'd' || conv == 'i') {
+                    if (len == 4)      ST64(dst, (uint64_t)sv);
+                    else if (len == 2) ST8(dst, (uint8_t)sv);
+                    else if (len == 1) ST16(dst, (uint16_t)sv);
+                    else               ST32(dst, (uint32_t)sv);
+                } else {
+                    if (len == 4)      ST64(dst, (uint64_t)uv);
+                    else if (len == 2) ST8(dst, (uint8_t)uv);
+                    else if (len == 1) ST16(dst, (uint16_t)uv);
+                    else               ST32(dst, (uint32_t)uv);
+                }
                 matched++;
             }
-        } else if (conv == 'f' || conv == 'g' || conv == 'e') {
-            while (isspace((unsigned char)*s)) s++;
+        } else if (conv == 'f' || conv == 'F' || conv == 'g' || conv == 'G' ||
+                   conv == 'e' || conv == 'E') {
+            char tok[512];
+            sscanf_num_token(s, width, tok, sizeof(tok));
+            if (tok[0] == '\0') break;
             char* end = NULL;
-            double v = strtod(s, &end);
-            if (end == s) break;
-            s = end;
+            double v = strtod(tok, &end);
+            if (end == tok) break;
+            s += (size_t)(end - tok);
             if (!suppress) {
                 uint32_t dst = LD32(va); va += 4u;
-                if (is_long) STF64(dst, v);
-                else         STF32(dst, (float)v);
+                int is_double = (len == 3 || len == 4 || len == 5);
+                if (!dst || !usm_check_guest_ptr(c, dst, is_double ? 8u : 4u, "sscanf.float")) break;
+                if (is_double) STF64(dst, v);
+                else           STF32(dst, (float)v);
                 matched++;
             }
-        } else if (conv == 's') {
-            while (isspace((unsigned char)*s)) s++;
-            if (!*s) break;
-            uint32_t dst = suppress ? 0u : LD32(va);
-            if (!suppress) va += 4u;
-            int n = 0;
-            while (*s && !isspace((unsigned char)*s) && (width == 0 || n < width)) {
-                if (!suppress) ST8(dst + (uint32_t)n, (uint8_t)*s);
+        } else if (conv == 's' || conv == 'S') {
+            if (conv == 'S') is_wide = 1;
+            const char* start = s;
+            size_t n = 0u;
+            while (*s && !isspace((unsigned char)*s) && (width == 0 || n < (size_t)width)) {
                 s++;
                 n++;
             }
+            if (n == 0u) break;
             if (!suppress) {
-                ST8(dst + (uint32_t)n, 0u);
+                uint32_t dst = LD32(va); va += 4u;
+                uint64_t bytes = is_wide ? ((uint64_t)n + 1u) * 2u : ((uint64_t)n + 1u);
+                if (!dst || bytes > 0xFFFFFFFFull || !usm_check_guest_ptr(c, dst, (uint32_t)bytes, "sscanf.s")) break;
+                if (is_wide) {
+                    for (size_t i = 0u; i < n; i++) ST16(dst + (uint32_t)(i * 2u), (uint16_t)(unsigned char)start[i]);
+                    ST16(dst + (uint32_t)(n * 2u), 0u);
+                } else {
+                    for (size_t i = 0u; i < n; i++) ST8(dst + (uint32_t)i, (uint8_t)start[i]);
+                    ST8(dst + (uint32_t)n, 0u);
+                }
                 matched++;
             }
-        } else if (conv == 'c') {
-            int n = (width > 0) ? width : 1;
-            uint32_t dst = suppress ? 0u : LD32(va);
-            if (!suppress) va += 4u;
-            for (int i = 0; i < n && *s; i++) {
-                if (!suppress) ST8(dst + (uint32_t)i, (uint8_t)*s);
-                s++;
+        } else if (conv == 'c' || conv == 'C') {
+            if (conv == 'C') is_wide = 1;
+            size_t n = (width > 0) ? (size_t)width : 1u;
+            if (strlen(s) < n) break;
+            if (!suppress) {
+                uint32_t dst = LD32(va); va += 4u;
+                uint64_t bytes = is_wide ? ((uint64_t)n * 2u) : (uint64_t)n;
+                if (!dst || bytes > 0xFFFFFFFFull || !usm_check_guest_ptr(c, dst, (uint32_t)bytes, "sscanf.c")) break;
+                for (size_t i = 0u; i < n; i++) {
+                    if (is_wide) ST16(dst + (uint32_t)(i * 2u), (uint16_t)(unsigned char)s[i]);
+                    else         ST8(dst + (uint32_t)i, (uint8_t)s[i]);
+                }
+                matched++;
             }
-            if (!suppress) matched++;
+            s += n;
+        } else if (conv == '[') {
+            unsigned char set[256];
+            memset(set, 0, sizeof(set));
+            int invert = 0;
+            if (*fmt == '^') { invert = 1; fmt++; }
+            if (*fmt == ']') { set[(unsigned char)']'] = 1; fmt++; }
+            while (*fmt && *fmt != ']') {
+                unsigned char lo = (unsigned char)*fmt;
+                if (fmt[1] == '-' && fmt[2] && fmt[2] != ']') {
+                    unsigned char hi = (unsigned char)fmt[2];
+                    for (int ch = (int)lo; ch <= (int)hi; ch++) set[ch] = 1;
+                    fmt += 3;
+                } else {
+                    set[lo] = 1;
+                    fmt++;
+                }
+            }
+            if (*fmt == ']') fmt++;
+            const char* start = s;
+            size_t n = 0u;
+            while (*s && (width == 0 || n < (size_t)width) &&
+                   (((set[(unsigned char)*s] != 0) ? 1 : 0) != invert)) {
+                s++;
+                n++;
+            }
+            if (n == 0u) break;
+            if (!suppress) {
+                uint32_t dst = LD32(va); va += 4u;
+                uint64_t bytes = is_wide ? ((uint64_t)n + 1u) * 2u : ((uint64_t)n + 1u);
+                if (!dst || bytes > 0xFFFFFFFFull || !usm_check_guest_ptr(c, dst, (uint32_t)bytes, "sscanf.set")) break;
+                if (is_wide) {
+                    for (size_t i = 0u; i < n; i++) ST16(dst + (uint32_t)(i * 2u), (uint16_t)(unsigned char)start[i]);
+                    ST16(dst + (uint32_t)(n * 2u), 0u);
+                } else {
+                    for (size_t i = 0u; i < n; i++) ST8(dst + (uint32_t)i, (uint8_t)start[i]);
+                    ST8(dst + (uint32_t)n, 0u);
+                }
+                matched++;
+            }
+        } else if (conv == 'n') {
+            if (!suppress) {
+                uint32_t dst = LD32(va); va += 4u;
+                uint32_t bytes = (len == 4) ? 8u : (len == 2 ? 1u : (len == 1 ? 2u : 4u));
+                uint32_t used = (uint32_t)(s - s_start);
+                if (!dst || !usm_check_guest_ptr(c, dst, bytes, "sscanf.n")) break;
+                if (bytes == 8u)      ST64(dst, (uint64_t)used);
+                else if (bytes == 1u) ST8(dst, (uint8_t)used);
+                else if (bytes == 2u) ST16(dst, (uint16_t)used);
+                else                  ST32(dst, used);
+            }
         } else {
             break;
         }
@@ -971,14 +1427,21 @@ static void crt_sscanf(Ctx* c) {
  * ============================================================================ */
 
 #define CRT_MAX_FILES 64
+#define CRT_FILE_RBUF 4096u
 
 typedef struct CrtFileSlot {
     int      in_use;
+    int      lock_ok;
+    uint32_t gen;
+    sys_mutex_t lock;
     s32      fd;
     uint32_t guest_file_addr;
     int      eof;
     int      err;
     int      unget_ch;
+    uint32_t rpos;
+    uint32_t rlen;
+    uint8_t  rbuf[CRT_FILE_RBUF];
 } CrtFileSlot;
 
 static CrtFileSlot g_crt_files[CRT_MAX_FILES];
@@ -991,6 +1454,10 @@ static void crt_files_init(void) {
     sysMutexAttrInitialize(attr);
     sysMutexCreate(&g_crt_file_mutex, &attr);
     memset(g_crt_files, 0, sizeof(g_crt_files));
+    for (int i = 0; i < CRT_MAX_FILES; i++) {
+        g_crt_files[i].fd = -1;
+        g_crt_files[i].lock_ok = 0; /* created lazily per open file (bounded LV2 sync objects) */
+    }
     g_crt_file_ready = 1;
 }
 
@@ -1002,6 +1469,83 @@ static CrtFileSlot* crt_find_file(uint32_t gf) {
         }
     }
     return NULL;
+}
+
+/* WIN12: g_crt_file_mutex only protects the slot table lookup. Each slot has its own
+ * mutex which is held across its blocking I/O, so operations on different files run
+ * concurrently. Lock order is always g_crt_file_mutex -> slot->lock. */
+static CrtFileSlot* crt_file_acquire(uint32_t gf) {
+    if (!g_crt_file_ready) return NULL;
+    sysMutexLock(g_crt_file_mutex, 0);
+    CrtFileSlot* f = crt_find_file(gf);
+    if (f) sysMutexLock(f->lock, 0);
+    sysMutexUnlock(g_crt_file_mutex);
+    return f;
+}
+
+static void crt_rbuf_discard(CrtFileSlot* f) {
+    f->rpos = 0u;
+    f->rlen = 0u;
+}
+
+/* Before writing to a read/write stream, undo the kernel read-ahead so the write lands at
+ * the logical stream offset. Called with the slot mutex held. */
+static int crt_rbuf_flush_for_write(CrtFileSlot* f) {
+    f->unget_ch = -1;
+    if (f->rlen > f->rpos) {
+        u64 pos = 0;
+        uint64_t back = (uint64_t)(f->rlen - f->rpos);
+        s32 rc = sysLv2FsLSeek64(f->fd, (u64)(-(int64_t)back), SEEK_CUR, &pos);
+        crt_rbuf_discard(f);
+        if (rc != 0) return -1;
+    }
+    crt_rbuf_discard(f);
+    return 0;
+}
+
+/* Returns 1 if buffered data is available, 0 at EOF, -1 on read error. */
+static int crt_slot_refill(CrtFileSlot* f) {
+    u64 n = 0;
+    crt_rbuf_discard(f);
+    s32 rc = sysLv2FsRead(f->fd, f->rbuf, CRT_FILE_RBUF, &n);
+    if (rc != 0) {
+        f->err = 1;
+        return -1;
+    }
+    if (n == 0u) {
+        f->eof = 1;
+        return 0;
+    }
+    f->rlen = (uint32_t)n;
+    return 1;
+}
+
+/* Returns a byte 0..255, -1 on EOF, -2 on error. */
+static int crt_slot_getc(CrtFileSlot* f) {
+    if (f->unget_ch >= 0) {
+        int ch = f->unget_ch;
+        f->unget_ch = -1;
+        return ch;
+    }
+    if (f->rpos >= f->rlen) {
+        int r = crt_slot_refill(f);
+        if (r == 0) return -1;
+        if (r < 0) return -2;
+    }
+    return (int)f->rbuf[f->rpos++];
+}
+
+static uint64_t crt_slot_write_all(CrtFileSlot* f, const uint8_t* src, uint64_t n) {
+    uint64_t total = 0u;
+    while (total < n) {
+        u64 w = 0;
+        if (sysLv2FsWrite(f->fd, src + total, n - total, &w) != 0 || w == 0u) {
+            f->err = 1;
+            break;
+        }
+        total += w;
+    }
+    return total;
 }
 
 static void crt_fopen(Ctx* c) {
@@ -1025,6 +1569,7 @@ static void crt_fopen(Ctx* c) {
 
     s32 fd = -1;
     if (sysLv2FsOpen(ps3_path, oflags, &fd, 0666, NULL, 0) != 0 || fd < 0) {
+        crt_set_errno_int(CRT_ENOENT);
         c->eax = 0u;
         return;
     }
@@ -1044,34 +1589,60 @@ static void crt_fopen(Ctx* c) {
     if (!gf) {
         sysMutexUnlock(g_crt_file_mutex);
         sysLv2FsClose(fd);
+        crt_set_errno_int(CRT_ENOMEM);
         c->eax = 0u;
         return;
     }
-    g_crt_files[slot].in_use          = 1;
-    g_crt_files[slot].fd              = fd;
-    g_crt_files[slot].guest_file_addr = gf;
-    g_crt_files[slot].eof             = 0;
-    g_crt_files[slot].err             = 0;
-    g_crt_files[slot].unget_ch        = -1;
+    CrtFileSlot* fs = &g_crt_files[slot];
+    sys_mutex_attr_t sattr;
+    sysMutexAttrInitialize(sattr);
+    if (sysMutexCreate(&fs->lock, &sattr) != 0) {
+        sysMutexUnlock(g_crt_file_mutex);
+        sysLv2FsClose(fd);
+        win32_arena_free(gf);
+        crt_set_errno_int(CRT_ENOMEM);
+        c->eax = 0u;
+        return;
+    }
+    fs->lock_ok = 1;
+    fs->gen++;
+    fs->in_use          = 1;
+    fs->fd              = fd;
+    fs->guest_file_addr = gf;
+    fs->eof             = 0;
+    fs->err             = 0;
+    fs->unget_ch        = -1;
+    crt_rbuf_discard(fs);
     sysMutexUnlock(g_crt_file_mutex);
     c->eax = gf;
 }
 
 static void crt_fclose(Ctx* c) {
     uint32_t gf = ARG(0);
+    if (!g_crt_file_ready) { c->eax = 0xFFFFFFFFu; return; }
     sysMutexLock(g_crt_file_mutex, 0);
     CrtFileSlot* f = crt_find_file(gf);
     if (!f) {
         sysMutexUnlock(g_crt_file_mutex);
+        crt_set_errno_int(CRT_EBADF);
         c->eax = 0xFFFFFFFFu;
         return;
     }
-    sysLv2FsClose(f->fd);
-    f->in_use = 0;
+    /* Wait for any in-flight operation on this slot (its lock is never taken while
+     * holding f->lock in the reverse order). */
+    sysMutexLock(f->lock, 0);
+    s32 rc = sysLv2FsClose(f->fd);
     f->fd = -1;
+    f->in_use = 0;
     f->guest_file_addr = 0u;
+    f->gen++;
+    crt_rbuf_discard(f);
+    sysMutexUnlock(f->lock);
+    sysMutexDestroy(f->lock);
+    f->lock_ok = 0;
     sysMutexUnlock(g_crt_file_mutex);
     win32_arena_free(gf);
+    if (rc != 0) { crt_set_errno_int(CRT_EIO); c->eax = 0xFFFFFFFFu; return; }
     c->eax = 0u;
 }
 
@@ -1080,14 +1651,14 @@ static void crt_fread(Ctx* c) {
     if (!g_crt_file_ready || sz == 0u || cnt == 0u) { c->eax = 0u; return; }
     uint64_t want = (uint64_t)sz * (uint64_t)cnt;
     if (want > 0xFFFFFFFFull || !usm_guest_ptr_valid(dst_g, (uint32_t)want)) {
+        crt_set_errno_int(CRT_EINVAL);
         c->eax = 0u;
         return;
     }
 
-    sysMutexLock(g_crt_file_mutex, 0);
-    CrtFileSlot* f = crt_find_file(gf);
+    CrtFileSlot* f = crt_file_acquire(gf);
     if (!f) {
-        sysMutexUnlock(g_crt_file_mutex);
+        crt_set_errno_int(CRT_EBADF);
         c->eax = 0u;
         return;
     }
@@ -1099,18 +1670,35 @@ static void crt_fread(Ctx* c) {
         f->unget_ch = -1;
     }
     while (got < want) {
-        u64 n = 0;
-        if (sysLv2FsRead(f->fd, dst + got, want - got, &n) != 0) {
-            f->err = 1;
-            break;
+        uint32_t avail = f->rlen - f->rpos;
+        if (avail > 0u) {
+            uint64_t take = want - got;
+            if (take > (uint64_t)avail) take = (uint64_t)avail;
+            memcpy(dst + got, f->rbuf + f->rpos, (size_t)take);
+            f->rpos += (uint32_t)take;
+            got += take;
+            continue;
         }
-        if (n == 0) {
-            f->eof = 1;
-            break;
+        uint64_t rem = want - got;
+        if (rem >= (uint64_t)CRT_FILE_RBUF) {
+            u64 n = 0;
+            if (sysLv2FsRead(f->fd, dst + got, rem, &n) != 0) {
+                f->err = 1;
+                crt_set_errno_int(CRT_EIO);
+                break;
+            }
+            if (n == 0u) {
+                f->eof = 1;
+                break;
+            }
+            got += n;
+        } else {
+            int r = crt_slot_refill(f);
+            if (r < 0) { crt_set_errno_int(CRT_EIO); break; }
+            if (r == 0) break;
         }
-        got += n;
     }
-    sysMutexUnlock(g_crt_file_mutex);
+    sysMutexUnlock(f->lock);
     c->eax = (uint32_t)(got / sz);
 }
 
@@ -1123,28 +1711,28 @@ static void crt_fwrite(Ctx* c) {
     if (!g_crt_file_ready || sz == 0u || cnt == 0u) { c->eax = 0u; return; }
     uint64_t want = (uint64_t)sz * (uint64_t)cnt;
     if (want > 0xFFFFFFFFull || !usm_guest_ptr_valid(src_g, (uint32_t)want)) {
+        crt_set_errno_int(CRT_EINVAL);
         c->eax = 0u;
         return;
     }
 
-    sysMutexLock(g_crt_file_mutex, 0);
-    CrtFileSlot* f = crt_find_file(gf);
+    CrtFileSlot* f = crt_file_acquire(gf);
     if (!f) {
-        sysMutexUnlock(g_crt_file_mutex);
+        crt_set_errno_int(CRT_EBADF);
         c->eax = 0u;
         return;
     }
     const uint8_t* src = (const uint8_t*)RC_H(src_g);
     uint64_t put = 0u;
-    while (put < want) {
-        u64 n = 0;
-        if (sysLv2FsWrite(f->fd, src + put, want - put, &n) != 0 || n == 0) {
-            f->err = 1;
-            break;
-        }
-        put += n;
+    if (crt_rbuf_flush_for_write(f) != 0) {
+        f->err = 1;
+    } else {
+        put = crt_slot_write_all(f, src, want);
     }
-    sysMutexUnlock(g_crt_file_mutex);
+    if (put > 0u) f->eof = 0;
+    int failed = (put < want);
+    sysMutexUnlock(f->lock);
+    if (failed) crt_set_errno_int(CRT_EIO);
     c->eax = (uint32_t)(put / sz);
 }
 
@@ -1152,112 +1740,127 @@ static void crt_fseek(Ctx* c) {
     if (!g_crt_file_ready) { c->eax = 0xFFFFFFFFu; return; }
     int32_t off = (int32_t)ARG(1);
     int origin  = (int)ARG(2);
-    sysMutexLock(g_crt_file_mutex, 0);
-    CrtFileSlot* f = crt_find_file(ARG(0));
+    CrtFileSlot* f = crt_file_acquire(ARG(0));
     if (!f) {
-        sysMutexUnlock(g_crt_file_mutex);
+        crt_set_errno_int(CRT_EBADF);
         c->eax = 0xFFFFFFFFu;
         return;
     }
     s32 w = (origin == 1) ? SEEK_CUR : (origin == 2 ? SEEK_END : SEEK_SET);
     u64 pos = 0;
+    /* Rewind read-ahead to the logical stream position before the relative/absolute
+     * seek, otherwise SEEK_CUR would jump ahead by the buffered bytes. */
+    if (f->rlen > f->rpos) {
+        u64 back_pos = 0;
+        uint64_t back = (uint64_t)(f->rlen - f->rpos);
+        if (sysLv2FsLSeek64(f->fd, (u64)(-(int64_t)back), SEEK_CUR, &back_pos) != 0) {
+            crt_rbuf_discard(f);
+            crt_set_errno_int(CRT_EIO);
+            sysMutexUnlock(f->lock);
+            c->eax = 0xFFFFFFFFu;
+            return;
+        }
+    }
     f->unget_ch = -1;
     f->eof = 0;
+    crt_rbuf_discard(f);
     uint32_t res = (sysLv2FsLSeek64(f->fd, (u64)(int64_t)off, w, &pos) == 0) ? 0u : 0xFFFFFFFFu;
-    sysMutexUnlock(g_crt_file_mutex);
+    if (res != 0u) crt_set_errno_int(CRT_EINVAL);
+    sysMutexUnlock(f->lock);
     c->eax = res;
 }
 
 static void crt_ftell(Ctx* c) {
     if (!g_crt_file_ready) { c->eax = 0xFFFFFFFFu; return; }
-    sysMutexLock(g_crt_file_mutex, 0);
-    CrtFileSlot* f = crt_find_file(ARG(0));
+    CrtFileSlot* f = crt_file_acquire(ARG(0));
     if (!f) {
-        sysMutexUnlock(g_crt_file_mutex);
+        crt_set_errno_int(CRT_EBADF);
         c->eax = 0xFFFFFFFFu;
         return;
     }
     u64 pos = 0;
     if (sysLv2FsLSeek64(f->fd, 0, SEEK_CUR, &pos) != 0) {
-        sysMutexUnlock(g_crt_file_mutex);
+        crt_set_errno_int(CRT_EIO);
+        sysMutexUnlock(f->lock);
         c->eax = 0xFFFFFFFFu;
         return;
     }
+    /* Subtract read-ahead that has not been consumed by the logical stream yet. */
+    uint64_t unread = (uint64_t)(f->rlen - f->rpos);
+    if (unread > pos) pos = 0;
+    else pos -= unread;
     if (f->unget_ch >= 0 && pos > 0u) pos--;
-    sysMutexUnlock(g_crt_file_mutex);
+    sysMutexUnlock(f->lock);
     c->eax = (uint32_t)pos;
 }
 
 static void crt_feof(Ctx* c) {
     if (!g_crt_file_ready) { c->eax = 1u; return; }
-    sysMutexLock(g_crt_file_mutex, 0);
-    CrtFileSlot* f = crt_find_file(ARG(0));
+    CrtFileSlot* f = crt_file_acquire(ARG(0));
     uint32_t res = f ? (uint32_t)f->eof : 1u;
-    sysMutexUnlock(g_crt_file_mutex);
+    if (f) sysMutexUnlock(f->lock);
     c->eax = res;
 }
 
 static void crt_ferror(Ctx* c) {
     if (!g_crt_file_ready) { c->eax = 0u; return; }
-    sysMutexLock(g_crt_file_mutex, 0);
-    CrtFileSlot* f = crt_find_file(ARG(0));
+    CrtFileSlot* f = crt_file_acquire(ARG(0));
     uint32_t res = f ? (uint32_t)f->err : 0u;
-    sysMutexUnlock(g_crt_file_mutex);
+    if (f) sysMutexUnlock(f->lock);
     c->eax = res;
 }
 
 static void crt_fflush(Ctx* c) {
+    s32 rc = 0;
     if (g_crt_file_ready) {
-        sysMutexLock(g_crt_file_mutex, 0);
-        CrtFileSlot* f = crt_find_file(ARG(0));
-        if (f) sysLv2FsFsync(f->fd);
-        sysMutexUnlock(g_crt_file_mutex);
+        CrtFileSlot* f = crt_file_acquire(ARG(0));
+        if (f) {
+            rc = sysLv2FsFsync(f->fd);
+            if (rc != 0) f->err = 1;
+            sysMutexUnlock(f->lock);
+        }
     }
-    c->eax = 0u;
+    if (rc != 0) {
+        crt_set_errno_int(CRT_EIO);
+        c->eax = 0xFFFFFFFFu;
+    } else {
+        c->eax = 0u;
+    }
 }
 
 static void crt_fgetc(Ctx* c) {
     if (!g_crt_file_ready) { c->eax = 0xFFFFFFFFu; return; }
-    sysMutexLock(g_crt_file_mutex, 0);
-    CrtFileSlot* f = crt_find_file(ARG(0));
+    CrtFileSlot* f = crt_file_acquire(ARG(0));
     if (!f) {
-        sysMutexUnlock(g_crt_file_mutex);
+        crt_set_errno_int(CRT_EBADF);
         c->eax = 0xFFFFFFFFu;
         return;
     }
-    if (f->unget_ch >= 0) {
-        int ch = f->unget_ch;
-        f->unget_ch = -1;
-        sysMutexUnlock(g_crt_file_mutex);
+    int ch = crt_slot_getc(f);
+    sysMutexUnlock(f->lock);
+    if (ch == -2) {
+        crt_set_errno_int(CRT_EIO);
+        c->eax = 0xFFFFFFFFu;
+    } else if (ch < 0) {
+        c->eax = 0xFFFFFFFFu;
+    } else {
         c->eax = (uint32_t)ch;
-        return;
     }
-    uint8_t b = 0;
-    u64 n = 0;
-    if (sysLv2FsRead(f->fd, &b, 1, &n) != 0 || n == 0) {
-        f->eof = 1;
-        sysMutexUnlock(g_crt_file_mutex);
-        c->eax = 0xFFFFFFFFu;
-        return;
-    }
-    sysMutexUnlock(g_crt_file_mutex);
-    c->eax = (uint32_t)b;
 }
 
 static void crt_ungetc(Ctx* c) {
     if (!g_crt_file_ready) { c->eax = 0xFFFFFFFFu; return; }
     int ch = (int)ARG(0);
-    sysMutexLock(g_crt_file_mutex, 0);
-    CrtFileSlot* f = crt_find_file(ARG(1));
+    CrtFileSlot* f = crt_file_acquire(ARG(1));
     if (!f || ch < 0) {
-        sysMutexUnlock(g_crt_file_mutex);
+        if (f) sysMutexUnlock(f->lock);
         c->eax = 0xFFFFFFFFu;
         return;
     }
     f->unget_ch = ch & 0xFF;
     f->eof = 0;
     uint32_t res = (uint32_t)f->unget_ch;
-    sysMutexUnlock(g_crt_file_mutex);
+    sysMutexUnlock(f->lock);
     c->eax = res;
 }
 
@@ -1265,32 +1868,37 @@ static void crt_fgets(Ctx* c) {
     if (!g_crt_file_ready) { c->eax = 0u; return; }
     uint32_t dst = ARG(0);
     int32_t  cap = (int32_t)ARG(1);
-    sysMutexLock(g_crt_file_mutex, 0);
-    CrtFileSlot* f = crt_find_file(ARG(2));
-    if (!f || !dst || cap <= 0) {
-        sysMutexUnlock(g_crt_file_mutex);
+    if (!dst || cap <= 0 || !usm_guest_ptr_valid(dst, (uint32_t)cap)) {
+        c->eax = 0u;
+        return;
+    }
+    CrtFileSlot* f = crt_file_acquire(ARG(2));
+    if (!f) {
+        crt_set_errno_int(CRT_EBADF);
         c->eax = 0u;
         return;
     }
     int32_t i = 0;
+    int io_err = 0;
     while (i + 1 < cap) {
-        uint8_t b = 0;
-        u64 n = 0;
-        if (f->unget_ch >= 0) {
-            b = (uint8_t)f->unget_ch;
-            f->unget_ch = -1;
-            n = 1;
-        } else if (sysLv2FsRead(f->fd, &b, 1, &n) != 0 || n == 0) {
-            f->eof = 1;
+        int ch = crt_slot_getc(f);
+        if (ch < 0) {
+            if (ch == -2) io_err = 1;
             break;
         }
-        ST8(dst + (uint32_t)i, b);
+        ST8(dst + (uint32_t)i, (uint8_t)ch);
         i++;
-        if (b == '\n') break;
+        if (ch == '\n') break;
     }
-    sysMutexUnlock(g_crt_file_mutex);
-    if (i == 0) { c->eax = 0u; return; }
+    if (i == 0) {
+        sysMutexUnlock(f->lock);
+        if (io_err) crt_set_errno_int(CRT_EIO);
+        c->eax = 0u;
+        return;
+    }
     ST8(dst + (uint32_t)i, 0u);
+    sysMutexUnlock(f->lock);
+    if (io_err) crt_set_errno_int(CRT_EIO);
     c->eax = dst;
 }
 
@@ -1304,16 +1912,17 @@ static void crt_fprintf(Ctx* c) {
         return;
     }
     if (g_crt_file_ready && n > 0) {
-        sysMutexLock(g_crt_file_mutex, 0);
-        CrtFileSlot* f = crt_find_file(gf);
+        CrtFileSlot* f = crt_file_acquire(gf);
         if (f) {
-            u64 w = 0;
             /* guest_vsnprintf returns the untruncated length; never write
              * more bytes than the 1024-byte stack buffer actually holds. */
             size_t nw = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1u);
-            sysLv2FsWrite(f->fd, buf, (u64)nw, &w);
+            uint64_t w = 0u;
+            if (crt_rbuf_flush_for_write(f) != 0) f->err = 1;
+            else w = crt_slot_write_all(f, (const uint8_t*)buf, (uint64_t)nw);
+            if (w > 0u) f->eof = 0;
+            sysMutexUnlock(f->lock);
         }
-        sysMutexUnlock(g_crt_file_mutex);
     }
     c->eax = (uint32_t)n;
 }
@@ -1321,6 +1930,7 @@ static void crt_fprintf(Ctx* c) {
 static void crt_access(Ctx* c) {
     char ps3_path[512];
     int exists = fs_resolve_ps3_path((const char*)RC_H(ARG(0)), 0, ps3_path, sizeof(ps3_path));
+    if (!exists) crt_set_errno_int(CRT_ENOENT);
     c->eax = exists ? 0u : 0xFFFFFFFFu;
 }
 
@@ -1392,7 +2002,30 @@ static void crt_initterm(Ctx* c) {
 
 static void crt_atexit(Ctx* c)   { c->eax = 0u; }
 static void crt_onexit(Ctx* c)   { c->eax = ARG(0); }
-static void crt_errno(Ctx* c)    { crt_init_data_vars(); c->eax = g_crt_errno_guest; }
+static void crt_errno(Ctx* c)    { crt_init_data_vars(); c->eax = crt_errno_cell(); }
+static void crt_p_fmode(Ctx* c)  { crt_init_data_vars(); c->eax = g_crt_fmode; }
+static void crt_p_commode(Ctx* c){ crt_init_data_vars(); c->eax = g_crt_commode; }
+static void crt_set_fmode(Ctx* c) {
+    crt_init_data_vars();
+    uint32_t mode = ARG(0);
+    if (mode == 0x4000u || mode == 0x8000u || mode == 0x10000u || mode == 0x20000u || mode == 0x40000u) {
+        ST32(g_crt_fmode, mode);
+        c->eax = 0u;
+    } else {
+        c->eax = CRT_EINVAL;
+    }
+}
+static void crt_get_fmode(Ctx* c) {
+    crt_init_data_vars();
+    uint32_t out = ARG(0);
+    if (out) ST32(out, LD32(g_crt_fmode));
+    c->eax = out ? 0u : CRT_EINVAL;
+}
+static void crt_set_commode(Ctx* c) {
+    crt_init_data_vars();
+    ST32(g_crt_commode, ARG(0));
+    c->eax = 0u;
+}
 static void crt_controlfp(Ctx* c){ c->eax = c->fcw; }
 static void crt_purecall(Ctx* c) { rc_trap(c, 0u, "_purecall invoked"); }
 static void crt_abort(Ctx* c)    { rc_trap(c, 0u, "CRT abort()"); }
@@ -1530,13 +2163,20 @@ static void crt_fputs(Ctx* c) {
         return;
     }
     if (g_crt_file_ready) {
-        sysMutexLock(g_crt_file_mutex, 0);
-        CrtFileSlot* f = crt_find_file(gf);
+        CrtFileSlot* f = crt_file_acquire(gf);
         if (f) {
-            u64 w = 0;
-            sysLv2FsWrite(f->fd, s, (u64)strlen(s), &w);
+            size_t len = strlen(s);
+            uint64_t w = 0u;
+            if (crt_rbuf_flush_for_write(f) != 0) f->err = 1;
+            else w = crt_slot_write_all(f, (const uint8_t*)s, (uint64_t)len);
+            if (w > 0u) f->eof = 0;
+            sysMutexUnlock(f->lock);
+            if (w != (uint64_t)len) {
+                crt_set_errno_int(CRT_EIO);
+                c->eax = 0xFFFFFFFFu;
+                return;
+            }
         }
-        sysMutexUnlock(g_crt_file_mutex);
     }
     c->eax = 0u;
 }
@@ -1550,14 +2190,15 @@ static void crt_vfprintf(Ctx* c) {
     if (gf == g_crt_iob + 32u || gf == g_crt_iob + 64u) {
         rc_log("STDERR: %s", buf);
     } else if (g_crt_file_ready && n > 0) {
-        sysMutexLock(g_crt_file_mutex, 0);
-        CrtFileSlot* f = crt_find_file(gf);
+        CrtFileSlot* f = crt_file_acquire(gf);
         if (f) {
-            u64 w = 0;
             size_t nw = ((size_t)n < sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1u);
-            sysLv2FsWrite(f->fd, buf, (u64)nw, &w);
+            uint64_t w = 0u;
+            if (crt_rbuf_flush_for_write(f) != 0) f->err = 1;
+            else w = crt_slot_write_all(f, (const uint8_t*)buf, (uint64_t)nw);
+            if (w > 0u) f->eof = 0;
+            sysMutexUnlock(f->lock);
         }
-        sysMutexUnlock(g_crt_file_mutex);
     }
     c->eax = (uint32_t)n;
 }
@@ -1570,13 +2211,30 @@ static void crt_fstat(Ctx* c) {
 
 static void crt_flushall(Ctx* c) {
     if (g_crt_file_ready) {
+        uint32_t snap_idx[CRT_MAX_FILES];
+        uint32_t snap_gen[CRT_MAX_FILES];
+        int n = 0;
         sysMutexLock(g_crt_file_mutex, 0);
         for (int i = 0; i < CRT_MAX_FILES; i++) {
-            if (g_crt_files[i].in_use && g_crt_files[i].fd >= 0) {
-                sysLv2FsFsync(g_crt_files[i].fd);
+            if (g_crt_files[i].in_use && g_crt_files[i].lock_ok && g_crt_files[i].fd >= 0) {
+                snap_idx[n] = (uint32_t)i;
+                snap_gen[n] = g_crt_files[i].gen;
+                n++;
             }
         }
         sysMutexUnlock(g_crt_file_mutex);
+        /* fsync each file under only its own slot lock (WIN12). */
+        for (int k = 0; k < n; k++) {
+            sysMutexLock(g_crt_file_mutex, 0);
+            CrtFileSlot* f = &g_crt_files[snap_idx[k]];
+            int ok = (f->in_use && f->lock_ok && f->fd >= 0 && f->gen == snap_gen[k]);
+            if (ok) sysMutexLock(f->lock, 0);
+            sysMutexUnlock(g_crt_file_mutex);
+            if (ok) {
+                sysLv2FsFsync(f->fd);
+                sysMutexUnlock(f->lock);
+            }
+        }
     }
     c->eax = 0u;
 }
@@ -1600,19 +2258,24 @@ static void crt_mkdir(Ctx* c) {
     char ps3_path[512];
     int exists = fs_resolve_ps3_path((const char*)RC_H(ARG(0)), 1, ps3_path, sizeof(ps3_path));
     if (exists) {
+        crt_set_errno_int(CRT_EEXIST);
         c->eax = 0xFFFFFFFFu;
         return;
     }
     s32 rc = sysLv2FsMkdir(ps3_path, 0777);
+    if (rc != 0) crt_set_errno_int(CRT_ENOENT);
     c->eax = (rc == 0) ? 0u : 0xFFFFFFFFu;
 }
 
 static void crt_remove(Ctx* c) {
     char ps3_path[512];
     if (fs_resolve_ps3_path((const char*)RC_H(ARG(0)), 1, ps3_path, sizeof(ps3_path))) {
-        c->eax = (sysLv2FsUnlink(ps3_path) == 0) ? 0u : 0xFFFFFFFFu;
+        s32 rc = sysLv2FsUnlink(ps3_path);
+        if (rc != 0) crt_set_errno_int(CRT_EACCES);
+        c->eax = (rc == 0) ? 0u : 0xFFFFFFFFu;
         return;
     }
+    crt_set_errno_int(CRT_ENOENT);
     c->eax = 0xFFFFFFFFu;
 }
 
@@ -1691,9 +2354,19 @@ static void msvcp_str_set(uint32_t s, const char* txt) {
         ST32(s + 24u, 15u);
     } else {
         uint32_t p = win32_arena_alloc(n + 1u);
-        if (p) memcpy(RC_H(p), txt, n + 1u);
-        ST32(s + 4u, p);
-        ST32(s + 24u, n);
+        if (p) {
+            memcpy(RC_H(p), txt, n + 1u);
+            ST32(s + 4u, p);
+            ST32(s + 24u, n);
+        } else {
+            /* Never leave cap >= 16 with a NULL data pointer (msvcp_str_get would
+             * hand NULL to strlen/strcpy): degrade to an empty inline string. */
+            ST32(s + 4u, 0u);
+            ST32(s + 24u, 15u);
+            ST32(s + 20u, 0u);
+            ST8(s + 4u, 0u);
+            return;
+        }
     }
     ST32(s + 20u, n);
 }
@@ -1879,8 +2552,11 @@ static const CrtShimReg k_crt_shims[] = {
     {"__set_app_type",    crt_noop_zero},
     {"__setusermatherr",  crt_noop_zero},
     {"_callnewh",         crt_noop_one},
-    {"__p__fmode",        crt_errno},
-    {"__p__commode",      crt_errno},
+    {"__p__fmode",        crt_p_fmode},
+    {"__p__commode",      crt_p_commode},
+    {"_set_fmode",        crt_set_fmode},
+    {"_get_fmode",        crt_get_fmode},
+    {"_set_commode",      crt_set_commode},
     {"_except_handler3",  crt_noop_zero},
     {"__CxxFrameHandler", crt_noop_one},
     {"_XcptFilter",       crt_noop_zero},

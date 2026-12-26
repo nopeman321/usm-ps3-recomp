@@ -1,0 +1,10 @@
+# Python dependencies for the host-side tools (RPCS3 benchmark / E4 loop and
+# the static-recompilation lifter). They are NOT needed to build the package:
+# `make pkg` inside Docker only uses the container's python3 standard library
+# (tools/pkg_counter.py).
+#
+# Install on the Windows host:  python -m pip install -r tools/requirements.txt
+psutil>=5.9        # tools/rsx_loop/rpcs3_worker.py — process/window ownership checks
+Pillow>=9.0        # tools/rsx_loop/rpcs3_worker.py — window capture (ImageGrab)
+cryptography>=41   # tools/rsx_loop/g0_verify.py — AES-128-CTR PKG decryption
+capstone>=5.0      # tools/lifter/recomp.py — only to regenerate lifted C (optional)

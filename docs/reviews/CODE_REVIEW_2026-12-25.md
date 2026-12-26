@@ -4,9 +4,11 @@
 
 - **Estado revisado:** `main` en `520691b` (M38, `fix(rsx): 32MB geo ring, PPC dcache flush and GPU-fenced texture lifetime`), árbol de trabajo limpio al inicio.
 - **Método:** 7 revisores especializados en paralelo (RSX draw/state, RSX recursos/fences/shaders, Win32/CRT/FS/handles, input/audio, runtime/telemetría/FPU, nativos/hooks, build/tooling/higiene) más verificación y corrección por el lead. Se leyeron todos los ficheros escritos a mano (~30 k líneas C), los 198 TUs generados de `source/recomp` solo en sus hooks manuales, los shaders y las herramientas Python/PowerShell. Los informes por área están en `build/review_2026-12-25/*.md` (artefactos locales ignorados por git).
-- **Hallazgos catalogados:** 114 (17 de severidad alta, 48 media, 49 baja/rendimiento/higiene). No todos se han corregido; el backlog priorizado está en §5.
+- **Hallazgos catalogados:** 114 (17 de severidad alta, 48 media, 49 baja/rendimiento/higiene). Todos los de severidad alta y la mayor parte de los medios se corrigieron en la fase 1 y en la fase 2; los residuales están en §5.2.
 - **Correcciones aplicadas:** coherencia de caché y ciclo de vida VRAM en RSX (IB estáticos, post-proceso, overlay/HUD, VB/IB reescritos, profundidad de render targets, resolución/MSAA fuera de presupuesto), validación de `Lock`/formatos/texturas, `fprintf`/`vfprintf` fuera de límites, ordenación de memoria en la tabla de handles, semáforos, salida de hilos del mezclador, eliminación de tres optimizaciones nativas que cambiaban la semántica del juego, buffers de telemetría, y robustez del build y de las herramientas de benchmark.
-- **Validación:** build Docker completo correcto (`.text = 63,358,460 B` ≤ 73,400,320 B), paquete `USM000072.pkg` (SHA-256 `7792D9B1FF003C715FB3F9E2C5591D570BF9C6F52D2DF6CD9CCF26909F612D54`), y ejecución RPCS3 `REV1` con arranque hasta menú, gameplay poblado y 7 capturas (ver §6). **No se ha probado en PS3 real**; las puertas de hardware (XDR, flicker, FP40) deben re-verificarse allí.
+- **Validación:** build Docker completo correcto; fase 1: `.text = 63,358,460 B`, paquete `USM000072.pkg` y RPCS3 `REV1`; **fase 2:** `.text = 63,375,724 B` ≤ 73,400,320 B, paquete `USM000073.pkg` (SHA-256 `1411F8969FB988A0343AC223EF0C402854D0C1B298C0C6CE08E404555A2757C2`) y RPCS3 intermedio `P2A` correcto con menú → gameplay y 7 capturas. **En PS3 real `USM000073.pkg` arranca con audio y 60 fps en el log, pero no muestra imagen**; M38 (`USM000071.pkg`) sigue siendo la última build conocida buena en hardware. La build de bisección T1 está instalada pendiente de prueba y la validación de hardware queda abierta (ver §8).
+
+- **Fase 2 (2026-12-26):** se resolvieron los pendientes priorizados del backlog: lifetime de handles Win32 (WIN2), cola de mensajes (WIN3), setjmp creciente (CORE1), salida Home con fallback (CORE2), x87 en doble precisión (CORE3), nativos NAT4–NAT14, mips completos y rechazo limpio de cube maps/RT surfaces/AddRef en RSX, cursor de DirectSound (IO1), input/audio de bajo nivel, contador de PKG atómico, Dockerfile pinneado (build verificado) e higiene del repositorio. Detalle y residuales en §5.
 
 ## 1. Alcance y método
 
@@ -99,32 +101,42 @@ Limitaciones del método: sin modelo de amenaza (el código invitado es el juego
 
 `source/recomp/recomp.h` no se ha tocado. El paquete `USM000072.pkg` y los binarios/ELF/SELF/build no se versionan (ignorados por `.gitignore`).
 
-## 5. Hallazgos verificados no corregidos (backlog priorizado)
+**Fase 2 (sobre lo anterior):** además se modificaron `source/shims/fs_loose_loader.c`, `source/shims/dinput_ds3.c`, `source/shims/dsound_spu.c`, `source/recomp/rt.h`, `source/recomp/fpu_port.c`, `source/telemetry.h`; se añadieron `tools/pkg_counter.py`, `tools/pkg_counter.txt`, `tools/requirements.txt`, `tools/rsx_loop/progress_compat.py`, `LICENSE`, `NOTICE`, `docs/reviews/README.md`; se actualizaron READMEs/handoff (`git status` muestra el conjunto completo). Se retiraron de git 54 artefactos históricos de `docs/reviews/` y los reportes raíz (copias locales en `build/archive_reviews/`). El paquete final es `USM000073.pkg` (no versionado).
 
-### 5.1 Alta prioridad
+## 5. Estado del backlog tras la fase 2 (2026-12-26)
 
-1. **WIN2 — ciclos de vida de handles/objetos de sincronización.** `handle_get()` devuelve un puntero sin referencia; `CloseHandle`/`DeleteCriticalSection` destruyen el mutex/condvar y liberan la memoria mientras otro hilo puede estar bloqueado en `sysCondWait`. Un `CloseHandle` concurrente con un wait es UAF (crash/corrupción). Requiere handles con refcount o lista de reapers diferidos.
-2. **WIN3 — `GetMessageA`/`PostQuitMessage`.** `GetMessageA` devuelve 0 (que significa `WM_QUIT`) con la cola vacía, reenvía a `PeekMessageA` leyendo `wRemove` de `ARG(4)` (en realidad `wMsgFilterMax`), y `PostQuitMessage` es un no-op. Si el pump del juego usara `GetMessageA`, el contrato está roto; la cola además no tiene lock. No se cambió por no poder confirmar dinámicamente el uso y ser riesgoso (podría colgar el pump si se bloquea esperando mensajes que nadie envía).
-3. **CORE1 — `rc_setjmp_rec` (main.c).** Tabla de 32 registros; las claves son direcciones de `jmp_buf` en pila y nunca se liberan. Al llenarse desaloja por `jb % NJMP`, posiblemente un registro vivo → el `longjmp` devuelve 0 y `crt_longjmp` trap. Hoy no se ha observado, pero es un fallo latente de correctitud.
-4. **CORE2 — salida PS/Home.** Si se pulsa Home durante boot/carga o sin `Device::Present` activo, el hilo principal queda en `for(;;) usleep(10000)` sin llamar a `sysUtilCheckCallback()`; solo el hilo invitado que hace Present puede completar la salida. Puede colgar la consola.
-5. **CORE3 — precisión x87.** `typedef float rc_ff`: la pila x87 estática de las funciones levantadas trabaja en precisión simple (pérdida >2^24 en `fild`, redondeo por operación en vez de 80 bits) y `rc_fldcw` ignora los bits PC. Semántica cierta; impacto visual no medido. Arreglarlo implica `long double`/soft-float o precisión extendida en `rt.h` (gran alcance).
-6. **RSX-D5 / RSX-R9 — cube maps.** `CreateCubeTexture` se acepta pero `ut->face` no se usa en `exec_cmd_upload_tex`: las 6 caras se solapan en la misma VRAM y se muestrean como 2D (`gt.cubemap = GCM_FALSE`). Debe implementarse el almacenamiento por cara + sampler cúbico o rechazar la creación para que el juego use su fallback.
-7. **RSX-R10 — cadenas de mip.** DXT/RT/NPOT se limitan a 1 nivel (`eff_levels = (swizzle && !is_dxt) ? levels : 1u`) y `UpdateTexture` solo sube el nivel 0. Los atlas DXT pierden mipmapping (shimmering/aliasing). Además, los offsets de niveles swizzled podrían necesitar alineación de 64 B (no verificado).
-8. **RSX-D6 / RSX-R11 — `CreateRenderTarget`/`CreateDepthStencilSurface`.** Se aceptan con `D3D_OK` pero no tienen VRAM: los draws/clears acaban en el target principal (salvo que se creen por `CreateTexture(USAGE_RENDERTARGET)`), y `SetDepthStencilSurface` se ignora. Implementar o devolver error.
-9. **RSX-R12 — AddRef en bindings.** `SetTexture`/`SetStreamSource`/`SetIndices` no hacen AddRef del objeto entrante ni Release del saliente; un patrón `SetTexture → Release` del juego puede liberar la textura aún en uso. Solo se corrigió la comprobación de tipo en `SetTexture`.
-10. **RSX-D8 / RSX-D12 / RSX-D14 / RSX-D4.** Multi-stream sin shadow (atributos a cero), shadow de VB dinámicos fuera del tope XDR, falta de bounds en IB estático/Draw*UP y overflow 32-bit de `vert_count*stride` en `q_alloc_cmd`; pendientes de validación/arreglo.
-11. **NAT4 / NAT6 / NAT7 / NAT8-14.** `f_76dba0` no escribe de vuelta el float escalado ni reproduce todos los registros de salida; `w_4db590` omite `f_4d6050`/stamps TLS para nodos con flag bit 27; `native_535450` difiere en cull de NaN/global sucio; `f_75bf10` pisa ecx/edx; ADPCM clampa el índice inicial; `stv4`/`pt_lerp4` sin `may_alias`; perfilado mftb siempre activo.
-12. **IO1 — contabilidad del cursor de streaming en `dsound_spu.c`.** `Lock(FROMWRITECURSOR)` suma +1024 B mientras `GetCurrentPosition` reporta `+512*fb`; `fresh` no se reinicia en Play/Stop y `SetCurrentPosition` lo pone a `bytes`. Es ruta caliente (buffers de 576 KiB, `GetCurrentPosition` top shim) aunque hoy `dry:0`. Riesgo de saltos/glitches de audio.
+La fase 2 resolvió los pendientes priorizados. Lo que sigue abierto son limitaciones de diseño o decisiones que requieren hardware/consentimiento; el detalle de cada cambio está en el commit de fase 2 y en los informes por área.
 
-### 5.2 Media y otras (resumen; detalle en los informes de `build/review_2026-12-25/`)
+### 5.1 Resueltos en la fase 2
 
-- **RSX:** `msaa`/resolución implementados de verdad (buffers + resolve), cube maps, mips de `UpdateTexture`, RT con AddRef, LRU sin pérdida permanente de texturas (R4: no hay recarga; al evacuar una textura gestionada queda el fallback blanco), `d3d9_rsx_set_density_cap` sin uso, `SetRenderTarget` resetea viewport/scissor, overlay/ots.
-- **Win32/CRT:** WIN6 (WaitForMultipleObjects con polling de 500 µs no atómico), WIN7 (`PulseEvent` no despierta a nadie), WIN9 (`CREATE_SUSPENDED`/Suspend/Resume/Terminate son no-ops), WIN10–WIN13 (OVERLAPPED con `lseek` compartido, mayúsculas/minúsculas en creación de ficheros, un mutex global CRT durante I/O bloqueante, `qsort` con buffers estáticos compartidos entre hilos), WIN14–WIN19 (`sscanf` sin anchos/`%%`, `_errno` nunca se asigna, `guest_vsnprintf` con campos >511, `_aligned_malloc` con overflow, TLS con coste por llamada), WIN20 (override icall con mutex).
-- **Runtime/telemetría:** CORE5 (tabla de ficheros ausentes llena → re-log cada intento), CORE6 (mutex destruido con hilos esperando), CORE7 (cap de `rc_ctx` deja 64 KiB sobre la imagen; pila de 512 KiB aborta; slot-full filtra Ctx), CORE8 (fallos de arranque salen con código 0), CORE9 (desbordamiento 32-bit en límites del PE), CORE10-15 (bool único para DRAW/MENU, `telemetry_thread_set_call` nunca se llama, coste de telemetría en ruta caliente, `rc_fldcw`/`rc_fsqrt`, `rc_tail` desapila antes de `rc_native`).
-- **Input/audio:** IO3–IO12 (locks antes de `ds_buf_from_arg0`, refcounts de `IDirectSound3DBuffer`, notificaciones no-op, `acquired` no aplicado, init `ioPadInit` sin comprobar, liberación de efectos, GUIDs, logs con `ds_lock`, etc.).
-- **Nativos:** NAT5 (path trans NaN, `tmp` compartido), NAT11 (`may_alias`), NAT12 (perfilado), NAT13/14 (MMX no copiado, ctor con `esp` distinta).
-- **Tooling/higiene:** TOOL6 (handoff histórico contradictorio fuera del bloque nuevo), TOOL8 (contador PKG en ficheros ignorados; reinicia en clon limpio, carrera entre builds concurrentes), TOOL9/10 (imagen Docker sin pin/digest, descarga Cg sin checksum, `|| true`), TOOL15 (`g0_verify` sin timeout y falso PASS), TOOL16 (51 ficheros de reviews antiguas y reportes con IP LAN en el repo), TOOL17 (sin LICENSE/atribución al upstream `usm_vita`), TOOL19/20 (ventana `FPS:` invisible, fallback de captura por rectángulo de escritorio), TOOL5 (rutas personales en `rpcs3_worker.py`, `e4_*.py`, `g0_verify.py`, dependencia `progress` externa).
-- **Otros arrastrados:** `tools/telemetry.cfg.example` ahora sí se parsea completo; el límite de 8192 B del parser puede quedarse corto si el ejemplo crece; el benchmark no persiste `deployed` si falla antes de `manifest.json` (ya se escribe justo tras deploy).
+**Win32 / CRT / FS / runtime**
+- **WIN2**: handles con refcount (`UsmRefHeader`, `handle_acquire`/`handle_release`); `CloseHandle`/`DeleteCriticalSection` sueltan su referencia y el objeto se destruye sólo cuando el último wait termina. **WIN3**: cola de mensajes con mutex/cond, `PeekMessageA` lee su propio `wRemove`, `GetMessageA` bloquea y extrae, `PostQuitMessage` encola WM_QUIT; filtros hwnd/min/max. **WIN6/WIN7/WIN9/WIN15/WIN19/WIN20**: WaitForMultipleObjects por evento global + espera atómica, `PulseEvent` con generación, suspensión cooperativa de hilos, handles inválidos devuelven error, caché TLS por hilo y caché de overrides icall sin lock.
+- **WIN10–WIN14, WIN16–WIN18**: I/O posicional OVERLAPPED con mutex por handle, prefijo case-corrected al crear ficheros, `qsort` con scratch por llamada (sin `static` compartido), `sscanf` con anchos/`%%`/conversiones, `printf` con anchos seguros, `_errno`/`_fmode`/`_commode` por hilo, `_aligned_malloc` con overflow comprobado.
+- **CORE1**: tabla hash creciente de registros setjmp por Ctx (nunca desaloja vivos). **CORE2**: `main` sigue llamando `sysUtilCheckCallback()` y hace salida limpia de respaldo tras 5 s sin progreso si el guest no llama a Present. **CORE3**: `rc_ff` pasa de `float` a `double` (53 bits significativos; `FILD` int32 exacto; PC=24/64 no emulados). **CORE5–CORE15**: tabla de ausentes, mutex de telemetría sin destruir, `rc_ctx` cap/slots, códigos de salida, límites PE en 64 bits, flags DRAW/MENU, traza por hilo con TLS, `fsync` eliminado y snapshot reducido, `rc_fldcw` fast path / `fsqrt` nativo, `rc_tail` conserva el retorno durante `rc_native`. **WIN5**: acquire/release coherente en la caché icall.
+
+**RSX**
+- **Cubos**: `CreateCubeTexture` y `CheckDeviceFormat(D3DRTYPE_CUBETEXTURE)` devuelven `D3DERR_NOTAVAILABLE` (fallback del guest) en lugar de colapsar las 6 caras en una 2D. **RT surfaces**: `CreateRenderTarget`/`CreateDepthStencilSurface` devuelven `D3DERR_NOTAVAILABLE`; `SetRenderTarget`/`SetDepthStencilSurface` validan tipo/índice.
+- **Mips (RSX-R10)**: `exec_cmd_upload_tex` asigna la cadena completa para todos los formatos (POT swizzled contiguo; linear NPOT/RT con stride de nivel 0), DXT decodifica niveles >0, `tex_unlock_level` ya no descarta niveles DXT, `rsx_bind_sampler_tex` expone `uploaded_levels`, `UpdateTexture` sube todos los niveles. Medido en RPCS3: texturas 43.8 → 53.3 MB, VRAM total 102.2 MB, XDR av 7.9 MB.
+- **R12**: AddRef/Release en `SetTexture`/`SetStreamSource`/`SetIndices`/shaders/declaración/render targets, snapshots de estado y dispositivo; `free_com_host` libera estado y objetos del dispositivo.
+- **D4/D8/D12/D14/D16/D17/R4**: sizing 64-bit y rechazo de payloads > `CMD_STREAM_CAP`; streams referenciados obligatorios; tope de shadow de 12 MB incondicional; `BaseVertexIndex` negativo; bounds de IB/Draw*UP; `measure_dx_shader_bytes` salta COMMENT con tope 256 KB; métodos no implementados devuelven `D3DERR_NOTAVAILABLE` (`EndStateBlock` escribe `*ppSB=0`); LRU sólo bajo presión real (sin evict por soft budget) y conserva RTs.
+
+**Nativos**
+- **NAT4** `f_76dba0`: write-back del float escalado, `eax`/`edx`/`ecx` por camino, `fnstsw` emulado en igualdad. **NAT5**: orden estable + heap sort para n grande + buffers trans seguros con lock. **NAT6**: `w_4db590` con protocolo de stamp TLS, llamadas a `f_4d6050` y copias/flags del original. **NAT7**: `native_535450` marca dirty tras el cull y cae al original en nulls; el agente demostró que el cull NaN nativo ya coincidía con el original. **NAT8** ecx/edx preservados; **NAT9** idx inicial sin clamp; **NAT10** sin liberaciones diferidas; **NAT11** `may_alias`; **NAT12** `USM_NATIVE_PROF` por defecto ON (el heartbeat sigue mostrando m8/m10b/m10e); **NAT13** MMX copiado; **NAT14** frame del ctor.
+
+**Audio / input**
+- **IO1**: cursor de streaming unificado (512 frames de lead; bytes = frames × frame_bytes) entre `GetCurrentPosition` y `Lock(FROMWRITECURSOR)`; crédito `fresh` corregido en Play/Stop/SetCurrentPosition/Unlock; simulación sin sequías a 30–240 fps. **IO3–IO11**: locks antes de `ds_buf_from_arg0`, Duplicate atómico, fallo de mutex devuelve error; lifetimes/refcounts de `IDirectSound3DBuffer`/root/listener/notify; `SetNotificationPositions` devuelve `DSERR_NOTIMPL`; validación de formato/frecuencia/parámetros; DInput devuelve `DIERR_NOTACQUIRED` si no hay Acquire, `ioPadInit` comprobado, rumble a cero en desconexión, efectos liberados, enumeración de teclado/device, QI por IID completo; **IO12** dsound con campos hoiste y logs fuera de lock.
+
+**Tooling / higiene**
+- **TOOL8**: `tools/pkg_counter.py` + `tools/pkg_counter.txt` (cursor rastreado), reserva atómica con lock, validación de `PKG_OUT`; `make pkg` sin `PKG_OUT` reservó y construyó `USM000073.pkg` y dejó cursor `000074`. **TOOL5**: rutas por variables de entorno (`USM_RPCS3_SRC`, `USM_GAME_FILES`, `USM_SCETOOL`) y `progress_compat`; requisitos en README/`tools/requirements.txt`. **TOOL15** `g0_verify` (timeout, scetool opcional con JSON de error, `--expect-fpo-sha` obligatorio para PASS, exit no-cero sin candidatos); **TOOL20** ventana/captura verificada. **TOOL9/10** Dockerfile fijado por digest, SHA-256 del tarball de Cg y smoke test de `cgc`/`cgcomp`: `docker build` verificado OK (`usm-ps3dev:cg-verify`). **TOOL16**: 54 artefactos de reviews antiguas movidos a `build/archive_reviews/` (fuera de git) e IP LAN redactada. **TOOL17**: LICENSE MIT + NOTICE (upstream sin licencia declarada) + sección de créditos en los 3 READMEs. **TOOL6** handoff con estado actual e histórico marcado.
+
+### 5.2 Pendientes residuales (documentados; no bloquean la entrega)
+
+- **CORE3**: los modos PC=24/64 de x87 no se emulan (sólo precisión double); flags/excepciones x87 sin cambios. El marco de pila de las funciones levantadas crece (rc_ff double): vigilar la pila de 256 KB del hilo de lógica en PS3 real.
+- **CORE13**: el mutex global de telemetría sigue cubriendo I/O de disco; un logger asíncrono queda como trabajo futuro.
+- **RSX**: cube maps y RT surfaces "de verdad" no implementados (se rechazan limpiamente; verificar en hardware que USM usa su fallback); alineación de 64 B entre niveles swizzled no verificada; layout de mips linear (NPOT/RT) con stride de nivel 0 por validar contra GCM en hardware; `SetRenderTarget` sigue reseteando viewport/scissor; `d3d9_rsx_set_density_cap` sigue sin uso; R4: las texturas evacuadas no se recargan (ahora sólo bajo presión extrema).
+- **Win32/CRT**: `GetMessageA` bloqueante no recibe mensajes sintéticos de teclado/ratón (sólo WM_ACTIVATE* iniciales y WM_QUIT); `DIERR_INPUTLOST` y notificaciones DirectSound no implementados por diseño; DInput sin caché por frame (se consideró inseguro sin hardware); la suspensión de hilos (WIN9) es cooperativa en límites de shim.
+- **Tooling**: la siembra de caché PPU aún deriva de `build/usm_ps3.stripped.elf` (con warning si es más nuevo que el EBOOT); las rutas del autor siguen como fallback de las variables de entorno; la imagen verificada quedó etiquetada `usm-ps3dev:cg-verify` (no se re-etiquetó `usm-ps3dev:cg`).
+- **Hardware**: PS3 real no alcanzable en esta sesión (`192.168.18.103` no responde). Las puertas de hardware y la paridad visual/rendimiento en consola siguen pendientes de re-verificación con `USM000073.pkg`.
 
 ## 6. Validación
 
@@ -136,8 +148,13 @@ Limitaciones del método: sin modelo de amenaza (el código invitado es el juego
 | Parcial RSX+Makefile | `make pkg PKG_OUT=/tmp/review_test.pkg` | OK, 65,5 s | 63,360,004 B | Sin warnings con `-Wall -Wextra`. |
 | Parcial 2 (+win32, audio, nativos, telemetría) | `make pkg PKG_OUT=/tmp/review_test2.pkg` | OK, 54,9 s | 63,358,588 B | |
 | **Final** | `make pkg PKG_OUT=/src/USM000072.pkg` | **OK, 54,6 s** | **63,358,460 B** | Timestamp real `2026-12-25 10:10:35 UTC`; `[OK] Built /src/USM000072.pkg`. |
+| Fase 2 — integración 1 (rt.h con `rc_ff=double`, Ctx nuevo + agentes Win32/CRT/RSX/nativo/core) | `make pkg PKG_OUT=/tmp/USM000999.pkg` | OK, 5m1 s (rebuild completo por `rt.h`) | 63,365,644 B | 7 warnings de compilación (fs_loose_loader, d3d9_rsx), corregidos por el lead. |
+| Fase 2 — integración 2 (+ audio/input, NAT6/7, `USM_NATIVE_PROF=1`, limpieza) | `make pkg PKG_OUT=/tmp/USM000073.pkg` | OK, 4m7 s | 63,375,724 B | 2 warnings restantes de fs_loose_loader, corregidos. |
+| **Fase 2 — final (ruta por defecto)** | `make pkg` (sin `PKG_OUT`) | **OK, 3m55 s, sin warnings** | **63,375,724 B** | `[pkg] Reserved USM000073.pkg`; cursor `tools/pkg_counter.txt` → `000074`; `[OK] Built /src/USM000073.pkg`. |
 
 Paquete final: `USM000072.pkg`, 19.350.320 B, SHA-256 `7792D9B1FF003C715FB3F9E2C5591D570BF9C6F52D2DF6CD9CCF26909F612D54`. EBOOT desplegado en RPCS3: `e8ac4b84…158663` (19.334.704 B). `check-size` reportó el `.text` real; el gate de H-registers no se disparó (shaders sin cambios).
+
+**Fase 2 — paquete final `USM000073.pkg`:** 19.336.752 B, SHA-256 `1411F8969FB988A0343AC223EF0C402854D0C1B298C0C6CE08E404555A2757C2`; EBOOT `46AEB588B6A05AC795A4E3BCDE200039F1D2BEC19304C2519C0329A2376CEBD4` (19.321.104 B). La limpieza de warnings del lead incluyó: `d3d_decltype_bytes`/`shim_Dev_CreateSurface` sin uso eliminados, cast explícito en `static_vb_base_v`, buffers de path en `fs_loose_loader.c` ampliados, `dsound_spu.c` sign-compare. El `docker build` del Dockerfile pinneado se verificó OK (`docker build -t usm-ps3dev:cg-verify -f tools/docker/Dockerfile tools/docker`, exit 0).
 
 ### 6.2 RPCS3
 
@@ -156,6 +173,13 @@ Paquete final: `USM000072.pkg`, 19.350.320 B, SHA-256 `7792D9B1FF003C715FB3F9E2C
 - **Rendimiento:** FPS de gameplay (hb≥16, 11 muestras): BASE avg 39,4 (min 25,6 / max 60,8) frente a REV1 avg 40,2 (min 21,2 / max 58,6). Diferencia dentro del ruido y **no comparable** entre sí: durante ambas ejecuciones corrió la instancia RPCS3 del usuario (`FATE: Reawakened PS3`, PID 15024) y el host compartido dominó la medida. La conclusión válida es que **el build con los arreglos sigue siendo funcional de extremo a extremo** (menú, carga de nivel, gameplay y capturas), no una mejora de FPS. El retiro de `f_4a6110` (gate de animación) puede aumentar el trabajo de simulación en escenas con multitud; debe medirse en PS3 real y en un host sin carga.
 
 ### 6.3 Límites de la validación
+
+**Fase 2 — RPCS3 (P2A/P2B) y cambio a validación solo-hardware:**
+- `P2A` (build de integración 1, `EBOOT bdc2d364…d0077b`): exit 0; menú → NEW GAME → perfil → diálogos → gameplay; 7 capturas de 1280×720 en `build/rsx_loop/runs/P2A-perf-20261225-2242/`; sin `FATAL/ERROR/trap/WARN`; `vram=102.2 MB (rt 15.3, tex 53.3, geo 33.5)`, `xdr=201.1 (av=7.9)`, `oom=0`, `ev=0`, `dry:0`; FPS de gameplay 43–51 con el host más descargado que en REV1.
+- `P2A` destapó una regresión de instrumentación: `m8`/`m10b` salían vacíos porque el agente nativo dejó `USM_NATIVE_PROF=0` por defecto; el lead lo cambió a `1` para conservar el desglose del profiler que usa el loop de 60 FPS.
+- `P2B` (build final `USM000073.pkg`) se lanzó y se **detuvo al ordenar el usuario validar solo en hardware**; NO es una validación completada (el `boot.log`/`usm_diag.txt` se perdieron porque el clon se paró antes de crearlos; solo hay `RPCS3.log` parcial). No se usa como evidencia.
+
+**Límites de la validación:**
 
 **Límites de la validación:**
 - No se ha ejecutado en PS3 real (sin acceso a la consola en esta sesión). Las puertas de hardware (XDR ≥4 MB, `oom=0`, `ev=0`, FP40, coherencia real, salida PS/Home) y la paridad visual en movimiento deben comprobarse en consola. Los cambios de coherencia (flush de IB, overlay/HUD, fences de VB/IB) están motivados por fallos observados en hardware y no son reproducibles en RPCS3.
@@ -179,3 +203,34 @@ build/rsx_loop/runs/REV1-perf-*/             # capturas, manifest.json, logs, us
 ```
 
 Para verificar el arreglo del contador de PKG: borrar solo `build/usm_ps3.stripped.elf` y ejecutar `make pkg`; el Makefile debe regenerarlo y empaquetar sin error. Para verificar el timestamp: comparar `build: timestamp=` en `usm_boot.log` con la hora del build.
+
+## 8. Validación en PS3 real (2026-12-26) y regresión abierta
+
+La validación se movió a hardware real por indicación del usuario («validemos solo en hardware»). Consola: `192.168.18.103`, PS3HEN 3.7.1 / firmware 4.93, webMAN MOD 1.47.50d; respondió en cuanto el usuario la encendió.
+
+### 8.1 `USM000073.pkg` (fase 2) — arranca, pero SIN IMAGEN
+
+- Subido por FTP a `/dev_hdd0/packages/USM000073.pkg` (SHA-256 remoto verificado = local `1411F896…2757C2`), instalado con webMAN (`/install.ps3/dev_hdd0/packages/USM000073.pkg`); EBOOT instalado 19.321.136 B (04:34), refresco XMB y lanzado (`/play.ps3?USM000001`).
+- **El usuario reporta «hay sonido pero no imagen».**
+- `usm_boot.log` (copia en `build/hw_p2_live_boot.log`, 27 heartbeats): `build: timestamp=2026-12-26 04:20:11 UTC` (build nuevo), `RSX Ready: disp=1280x720, rt_pool=15712 KB`, todos los heartbeats `1280x720->1280x720`; hb9–27 a ~59,8–60 fps, `drw=88 tri=176` (menú), `vram=99.9MB (RT=15.3 Tex=51.4 Geo=33.1)`, `xdr=193.4(av=15.6)`, `heap=76.0/80.0 oom=0`, `ev=0`, `dry=0`, `pad=1(p0)`. Sin `FATAL/ERROR/trap/WARN`. Única línea D3D relevante: `CreateDepthStencilSurface 1280x720 fmt=75 -> D3DERR_NOTAVAILABLE` (también sale en RPCS3 P2A, donde sí renderiza).
+- El usuario salió con PS/Home a los ~118 s: `home: SYSUTIL_EXIT_GAME received; waiting for guest Present thread to exit cleanly` + `home[1/5]…[4/5]` + `[D3D9-RSX] Render thread shut down cleanly` → la nueva salida limpia con watchdog funciona en hardware.
+- Diagnóstico: el juego simula, envía draws (`drw=88`) y presenta a 60 fps, pero la pantalla queda negra. RPCS3 con el mismo binario sí muestra imagen. Como M38 sí se ve en la misma consola, es una regresión específica de hardware de los cambios de fase 1+2.
+
+### 8.2 M38 (`USM000071.pkg`) — sigue siendo la referencia buena en hardware
+
+- Reinstalado desde `/dev_hdd0/packages/USM000071.pkg` (EBOOT 19.335.408 B, 04:42) y lanzado desde el XMB por el usuario.
+- `usm_boot.log` (copia `build/hw_after_m38_boot.log`): timestamp `2026-12-24 19:18:03 UTC`; menú 60 fps y **gameplay poblado alcanzado por el usuario**: hb23 `17.3 fps (57.8 ms) drw=603 tri=96177`, `vram=93.2MB (tex=43.8)`, `xdr=202.1(av=6.9)`, `oom=0`, `ev=0`; luego volvió a menú (hb30) y salió con PS/Home a los ~104 s. El usuario confirma que se ve como en builds anteriores. Sin `FATAL/ERROR/trap`.
+- Conclusión: consola, TV/cable y M38 están bien; la regresión aparece con los cambios acumulados de fase 1+2.
+
+### 8.3 Bisección en curso — build T1
+
+- Hipótesis a separar: **(a) RSX** (`d3d9_rsx.c/.h`, `debug_hud.c`: dcache flushes, retiro VB/IB, esperas de textura, mips nuevos, AddRef/Release, rechazo de RT/cubos, viewport del overlay) frente a **(b) resto** (`rt.h` con `rc_ff` double + `fpu_port.c`, nativos, Win32/CRT, audio/input, core).
+- **T1** = código de fase 2 con `source/shims/d3d9_rsx.c`, `source/shims/d3d9_rsx.h` y `source/overlay/debug_hud.c` restaurados exactamente de `520691b` (M38). Empaquetado en `build/bisect/USM000074.pkg` (build OK, `.text` sin cambios de RSX), subido e instalado en la PS3 a las 04:59 (EBOOT 19.316.592 B); falta que el usuario lo lance desde el XMB y confirme si hay imagen (el `/play.ps3?USM000001` de webMAN dejó de lanzar tras las instalaciones; se lanza desde el icono del XMB).
+- Resultado pendiente. Si T1 muestra imagen → aislar dentro de RSX (primero mips nuevos, luego AddRef/Release, luego flushes/retiros); si T1 sigue sin imagen → aislar fuera de RSX (empezar por `rc_ff` double/`fpu_port.c` y luego nativos/Win32).
+- Los ficheros de fase 2 están respaldados en `build/phase2_saved/`; el árbol de trabajo contiene de nuevo el código completo de fase 2 (`USM000073`) y T1 es solo una variante de diagnóstico en `build/bisect/`.
+- Nota: `build/pkg/USRDIR/EBOOT.BIN` y `usm_ps3.elf/self` quedaron con la última build compilada (T1); las fuentes de fase 2 están restauradas y basta recompilar (`make pkg`) para regenerarlos.
+
+### 8.4 Estado de la consola al cerrar la sesión
+
+- Se reinstaló `USM000071.pkg` (M38) para dejar la PS3 en un estado funcional conocido. `USM000073.pkg` (fase 2) y `USM000074.pkg` (T1) quedan en `/dev_hdd0/packages/` para el siguiente ciclo de validación.
+- **El trabajo de la sesión (fase 2) NO está cerrado en hardware**: el código y los paquetes están construidos y documentados, pero la imagen negra de `USM000073` en PS3 real es un bloqueo abierto. Próximo paso: que el usuario lance T1 desde el XMB y reporte si hay imagen, y continuar la bisección según §8.3.

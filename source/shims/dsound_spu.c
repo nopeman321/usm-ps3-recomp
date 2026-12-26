@@ -42,6 +42,8 @@ void dsound_spu_shutdown(void);
 #define DSERR_INVALIDPARAM  0x80070057u
 #define DSERR_NOINTERFACE   0x80004002u
 #define DSERR_NOTIMPL       0x80004001u
+#define DSERR_GENERIC       0x80004005u
+#define DSERR_BADFORMAT     0x88780064u
 
 #define DSBCAPS_PRIMARYBUFFER 0x00000001u
 #define DSBLOCK_FROMWRITECURSOR 0x00000001u
@@ -51,6 +53,23 @@ void dsound_spu_shutdown(void);
 #define DS_RATE             48000
 #define DS_MAX_BUFS         512u
 #define DS_DEFAULT_POPS_BYTES 0
+#define DS_FREQ_MIN         100u
+#define DS_FREQ_MAX         200000u
+
+/* DirectSound's software mixer keeps the write cursor ahead of the play cursor
+ * as a safety margin. Both IDirectSoundBuffer8::GetCurrentPosition and
+ * Lock(DSBLOCK_FROMWRITECURSOR) must report the same cursor, so derive it from
+ * this single constant (in frames) and convert to bytes with the buffer's
+ * frame size (channels * bytes/sample). 512 frames (~10.7 ms at 48 kHz) is the
+ * distance the shim historically reported for the write cursor. */
+#define DS_WRITE_AHEAD_FRAMES 512u
+
+/* Full 16-byte IIDs (Data4 bytes, stored verbatim after Data1/2/3). */
+static const uint8_t kIidD4Unknown[8]   = { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 };
+static const uint8_t kIidD4DS[8]        = { 0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60 };
+static const uint8_t kIidD4DS8[8]       = { 0x9E,0xF6,0x7F,0xA9,0x9D,0xE5,0x09,0x66 };
+static const uint8_t kIidD4Buf8[8]      = { 0x92,0x0F,0x50,0xE3,0x6A,0xB3,0xAB,0x1E };
+static const uint8_t kIidD4Notify[8]    = { 0xAF,0x08,0x00,0xA0,0xC9,0x25,0xCD,0x16 };
 
 /* Real PS3 XDR guard: log if active secondary PCM exceeds 16 MB soft mark */
 #define DS_XDR_SOFT_WARN    (16u * 1024u * 1024u)
@@ -87,6 +106,9 @@ typedef struct {
 } DsSharedData;
 
 static DsBuf        g_bufs[DS_MAX_BUFS];
+/* One bit per in-use g_bufs[] slot (always updated under ds_lock) so the mixer
+ * can skip empty slots in 8 word tests instead of scanning all 512 structs. */
+static uint64_t     g_buf_mask[DS_MAX_BUFS / 64u];
 static DsSharedData g_drefs[DS_MAX_BUFS];
 static uint32_t     g_xdr_pcm_bytes = 0u;
 static uint32_t     g_waits = 0u;
@@ -110,12 +132,15 @@ static uint32_t     g_vt_notify = 0u;
 static uint32_t     g_listener_obj = 0u;
 
 static void ds_lock(void) {
-    if (g_mix_mtx_ready) sysMutexLock(g_mix_mtx, 0);
+    if (__atomic_load_n(&g_mix_mtx_ready, __ATOMIC_ACQUIRE)) sysMutexLock(g_mix_mtx, 0);
 }
 
 static void ds_unlock(void) {
-    if (g_mix_mtx_ready) sysMutexUnlock(g_mix_mtx);
+    if (__atomic_load_n(&g_mix_mtx_ready, __ATOMIC_ACQUIRE)) sysMutexUnlock(g_mix_mtx);
 }
+
+static void ds_mask_set(uint32_t idx)   { g_buf_mask[idx >> 6] |=  (1ull << (idx & 63u)); }
+static void ds_mask_clear(uint32_t idx) { g_buf_mask[idx >> 6] &= ~(1ull << (idx & 63u)); }
 
 static uint32_t bits_of(float f) {
     uint32_t u = 0u;
@@ -149,9 +174,11 @@ static uint32_t ds_vtable_build(const char* prefix, const char* const* names,
     return vt;
 }
 
-static DsBuf* ds_buf_from_arg0(Ctx* c) {
-    uint32_t obj = DS_ARG(c, 0);
-    if (!obj) return NULL;
+/* Resolve a guest buffer object to its host pool slot.
+ * Caller MUST hold ds_lock: slots can be released/reused by another thread
+ * (e.g. win32_worker) between lookup and use otherwise. */
+static DsBuf* ds_buf_from_obj(uint32_t obj) {
+    if (!obj || !usm_guest_ptr_valid(obj, 12u)) return NULL;
     uint32_t tok = LD32(obj + 8u);
     uint32_t idx = tok & 0x0FFFu;
     uint32_t gen = tok >> 12;
@@ -161,10 +188,43 @@ static DsBuf* ds_buf_from_arg0(Ctx* c) {
     return b;
 }
 
+static DsBuf* ds_buf_from_arg0(Ctx* c) {
+    return ds_buf_from_obj(DS_ARG(c, 0));
+}
+
 static uint32_t ds_frame_bytes(const DsBuf* b) {
     uint32_t fb = b->channels * (b->bits / 8u);
     return fb ? fb : 2u;
 }
+
+/* Play/write cursors, in whole frames. */
+static uint32_t ds_play_frame(const DsBuf* b, uint32_t frames) {
+    if (!frames) return 0u;
+    return (uint32_t)(b->pos_fp >> 32) % frames;
+}
+
+static uint32_t ds_write_frame(const DsBuf* b, uint32_t frames) {
+    if (!frames) return 0u;
+    return (ds_play_frame(b, frames) + DS_WRITE_AHEAD_FRAMES) % frames;
+}
+
+/* Compare a guest little-endian GUID with a known IID. */
+static int ds_iid_eq(uint32_t p, uint32_t d1, uint16_t d2, uint16_t d3, const uint8_t d4[8]) {
+    if (!p || !usm_guest_ptr_valid(p, 16u)) return 0;
+    if (LD32(p) != d1 || LD16(p + 4u) != d2 || LD16(p + 6u) != d3) return 0;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        if (LD8(p + 8u + i) != d4[i]) return 0;
+    }
+    return 1;
+}
+static int ds_iid_iunknown(uint32_t p)  { return ds_iid_eq(p, 0x00000000u, 0x0000u, 0x0000u, kIidD4Unknown); }
+static int ds_iid_ds(uint32_t p)       { return ds_iid_eq(p, 0x279AFA83u, 0x4981u, 0x11CEu, kIidD4DS); }
+static int ds_iid_ds8(uint32_t p)      { return ds_iid_eq(p, 0xC50A7E93u, 0xF395u, 0x4834u, kIidD4DS8); }
+static int ds_iid_buf(uint32_t p)      { return ds_iid_eq(p, 0x279AFA85u, 0x4981u, 0x11CEu, kIidD4DS); }
+static int ds_iid_buf8(uint32_t p)     { return ds_iid_eq(p, 0x6825A449u, 0x7524u, 0x4D82u, kIidD4Buf8); }
+static int ds_iid_listener(uint32_t p) { return ds_iid_eq(p, 0x279AFA84u, 0x4981u, 0x11CEu, kIidD4DS); }
+static int ds_iid_3dbuffer(uint32_t p) { return ds_iid_eq(p, 0x279AFA86u, 0x4981u, 0x11CEu, kIidD4DS); }
+static int ds_iid_notify(uint32_t p)   { return ds_iid_eq(p, 0xB0210783u, 0x89CDu, 0x11D0u, kIidD4Notify); }
 
 static void ds_update_gains(DsBuf* b) {
     float v = (b->vol <= -10000) ? 0.0f : powf(10.0f, (float)b->vol / 2000.0f);
@@ -284,73 +344,95 @@ static void ds_mixer_thread(void* unused) {
             if (ahead >= 3u) break;
 
             memset(acc, 0, sizeof(acc));
+            uint32_t log_waits = 0u;
             ds_lock();
-            for (uint32_t i = 0u; i < DS_MAX_BUFS; i++) {
-                DsBuf* b = &g_bufs[i];
-                if (!b->in_use || !b->playing || !b->data_guest || !b->bytes) continue;
+            for (uint32_t word = 0u; word < (DS_MAX_BUFS / 64u); word++) {
+                uint64_t bits = g_buf_mask[word];
+                while (bits != 0ull) {
+                    uint32_t i = word * 64u + (uint32_t)__builtin_ctzll(bits);
+                    bits &= bits - 1ull;
+                    DsBuf* b = &g_bufs[i];
+                    if (!b->in_use || !b->playing || !b->data_guest || !b->bytes) continue;
 
-                uint32_t fb = ds_frame_bytes(b);
-                uint32_t frames = b->bytes / fb;
-                if (!frames) continue;
+                    const uint32_t fb = ds_frame_bytes(b);
+                    const uint32_t frames = b->bytes / fb;
+                    if (!frames) continue;
 
-                const uint8_t* base = (const uint8_t*)RC_P(b->data_guest);
-                uint64_t step_fp   = ((uint64_t)b->freq << 32) / (uint64_t)DS_RATE;
-                uint64_t frames_fp = (uint64_t)frames << 32;
+                    const uint8_t* const base = (const uint8_t*)RC_P(b->data_guest);
+                    const uint64_t step_fp   = ((uint64_t)b->freq << 32) / (uint64_t)DS_RATE;
+                    const uint64_t frames_fp = (uint64_t)frames << 32;
+                    const uint32_t vbits     = b->bits;
+                    const uint32_t vch       = b->channels;
+                    const float gl           = b->gl;
+                    const float gr           = b->gr;
+                    const int looping        = b->looping;
+                    const int streaming      = b->stream;
+                    int playing              = b->playing;
+                    uint64_t pos             = b->pos_fp;
+                    int64_t fresh            = b->fresh;
 
-                int dry_this_block = 0;
-                for (int s = 0; s < AUDIO_BLOCK_SAMPLES && b->playing; s++) {
-                    if (b->stream && b->fresh <= 0) {
-                        dry_this_block = 1;
-                    } else {
-                        uint32_t f = (uint32_t)(b->pos_fp >> 32);
-                        if (f >= frames) f = frames - 1u;
-                        const uint8_t* p = base + f * fb;
+                    int dry_this_block = 0;
+                    for (int s = 0; s < AUDIO_BLOCK_SAMPLES && playing; s++) {
+                        if (streaming && fresh <= 0) {
+                            dry_this_block = 1;
+                        } else {
+                            uint32_t f = (uint32_t)(pos >> 32);
+                            if (f >= frames) f = frames - 1u;
+                            const uint8_t* p = base + (size_t)f * fb;
 
-                        float l, r;
-                        if (b->bits == 16u) {
-                            int16_t s0 = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-                            l = (float)s0 / 32768.0f;
-                            if (b->channels == 2u) {
-                                int16_t s1 = (int16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
-                                r = (float)s1 / 32768.0f;
+                            float l, r;
+                            if (vbits == 16u) {
+                                int16_t s0 = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+                                l = (float)s0 / 32768.0f;
+                                if (vch == 2u) {
+                                    int16_t s1 = (int16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+                                    r = (float)s1 / 32768.0f;
+                                } else {
+                                    r = l;
+                                }
                             } else {
-                                r = l;
+                                l = ((float)p[0] - 128.0f) / 128.0f;
+                                r = (vch == 2u) ? (((float)p[1] - 128.0f) / 128.0f) : l;
                             }
-                        } else {
-                            l = ((float)p[0] - 128.0f) / 128.0f;
-                            r = (b->channels == 2u) ? (((float)p[1] - 128.0f) / 128.0f) : l;
+
+                            acc[2 * s]     += l * gl;
+                            acc[2 * s + 1] += r * gr;
                         }
 
-                        acc[2 * s]     += l * b->gl;
-                        acc[2 * s + 1] += r * b->gr;
-                    }
-
-                    uint32_t before = (uint32_t)(b->pos_fp >> 32);
-                    b->pos_fp += step_fp;
-                    if (b->stream && b->fresh > 0) {
-                        uint32_t after = (uint32_t)(b->pos_fp >> 32);
-                        if (after > before) {
-                            b->fresh -= (int64_t)(after - before) * (int64_t)fb;
-                            if (b->fresh < 0) b->fresh = 0;
+                        /* Credit accounting is in bytes and runs for every playing
+                         * voice (also during the first lap before `stream` is set),
+                         * so pre-Play credits cannot stay frozen in the mixer. */
+                        uint32_t before = (uint32_t)(pos >> 32);
+                        pos += step_fp;
+                        if (fresh > 0) {
+                            uint32_t after = (uint32_t)(pos >> 32);
+                            if (after > before) {
+                                fresh -= (int64_t)(after - before) * (int64_t)fb;
+                                if (fresh < 0) fresh = 0;
+                            }
+                        }
+                        if (pos >= frames_fp) {
+                            if (looping) {
+                                pos -= frames_fp;
+                                if (pos >= frames_fp) pos = 0ull;
+                            } else {
+                                playing = 0;
+                                pos = 0ull;
+                                fresh = 0;   /* natural end: drop pending credit */
+                            }
                         }
                     }
-                    if (b->pos_fp >= frames_fp) {
-                        if (b->looping) {
-                            b->pos_fp -= frames_fp;
-                            if (b->pos_fp >= frames_fp) b->pos_fp = 0ull;
-                        } else {
-                            b->playing = 0;
-                            b->pos_fp = 0ull;
-                        }
-                    }
-                }
-                if (dry_this_block) {
-                    if (!(g_waits++ & 2047u)) {
-                        rc_log("[DSOUND-SPU] stream ran dry (%u times)\n", g_waits);
+                    b->pos_fp  = pos;
+                    b->playing = playing;
+                    b->fresh   = fresh;
+                    if (dry_this_block) {
+                        g_waits++;
+                        if (((g_waits - 1u) & 2047u) == 0u) log_waits = g_waits;
                     }
                 }
             }
             ds_unlock();
+            if (log_waits) rc_log("[DSOUND-SPU] stream ran dry (%u times)\n", log_waits);
 
             float* dst = (float*)(uintptr_t)cfg.audioDataStart + (size_t)write_idx * (size_t)(AUDIO_BLOCK_SAMPLES * 2);
             for (int s = 0; s < AUDIO_BLOCK_SAMPLES * 2; s++) {
@@ -378,7 +460,7 @@ static void ds_mixer_thread(void* unused) {
 /* ---- Generic IUnknown helpers ---- */
 static void com_AddRef(Ctx* c) {
     uint32_t obj = DS_ARG(c, 0);
-    if (!obj) { c->eax = 0u; return; }
+    if (!obj || !usm_guest_ptr_valid(obj, 12u)) { c->eax = 0u; return; }
     ds_lock();
     uint32_t rc = LD32(obj + 4u) + 1u;
     ST32(obj + 4u, rc);
@@ -386,27 +468,71 @@ static void com_AddRef(Ctx* c) {
     c->eax = rc;
 }
 
-static void com_Release_simple(Ctx* c) {
+static void ds_qi_fail(Ctx* c, uint32_t ppv) {
+    if (ppv) ST32(ppv, 0u);
+    c->eax = DSERR_NOINTERFACE;
+}
+
+/* Release for plain arena COM objects without back-references (IDirectSoundNotify). */
+static void ds_obj_Release(Ctx* c) {
     uint32_t obj = DS_ARG(c, 0);
-    if (!obj) { c->eax = 0u; return; }
+    if (!obj || !usm_guest_ptr_valid(obj, 12u)) { c->eax = 0u; return; }
+    uint32_t free_it = 0u;
     ds_lock();
     uint32_t rc = LD32(obj + 4u);
     if (rc > 0u) rc--;
     ST32(obj + 4u, rc);
+    if (rc == 0u) free_it = obj;
     ds_unlock();
+    if (free_it) win32_arena_free(free_it);
     c->eax = rc;
 }
 
-static void com_QuerySelf(Ctx* c) {
+/* IDirectSound8 root object: full IID validation and real destruction. */
+static void ds_root_QueryInterface(Ctx* c) {
     uint32_t obj = DS_ARG(c, 0);
-    uint32_t out = DS_ARG(c, 2);
-    if (out) ST32(out, obj);
-    if (obj) {
-        ds_lock();
-        ST32(obj + 4u, LD32(obj + 4u) + 1u);
-        ds_unlock();
+    uint32_t riid = DS_ARG(c, 1);
+    uint32_t ppv = DS_ARG(c, 2);
+    if (!obj || !usm_guest_ptr_valid(obj, 12u) || LD32(obj) != g_vt_ds) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
     }
-    c->eax = obj ? DS_OK : DSERR_INVALIDPARAM;
+    if (!ppv || !usm_guest_ptr_valid(ppv, 4u)) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    if (!riid) {
+        ST32(ppv, 0u);
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    if (ds_iid_iunknown(riid) || ds_iid_ds8(riid) || ds_iid_ds(riid)) {
+        ds_lock();
+        uint32_t rc = LD32(obj + 4u) + 1u;
+        ST32(obj + 4u, rc);
+        ds_unlock();
+        ST32(ppv, obj);
+        c->eax = DS_OK;
+        return;
+    }
+    ds_qi_fail(c, ppv);
+}
+
+static void ds_root_Release(Ctx* c) {
+    uint32_t obj = DS_ARG(c, 0);
+    if (!obj || !usm_guest_ptr_valid(obj, 12u) || LD32(obj) != g_vt_ds) {
+        c->eax = 0u;
+        return;
+    }
+    uint32_t free_it = 0u;
+    ds_lock();
+    uint32_t rc = LD32(obj + 4u);
+    if (rc > 0u) rc--;
+    ST32(obj + 4u, rc);
+    if (rc == 0u) free_it = obj;
+    ds_unlock();
+    if (free_it) win32_arena_free(free_it);
+    c->eax = rc;
 }
 
 static void ds_ok(Ctx* c) {
@@ -423,7 +549,7 @@ static void b_AddRef(Ctx* c) {
         ST32(b->obj + 4u, rc);
     } else {
         uint32_t obj = DS_ARG(c, 0);
-        if (obj) { rc = LD32(obj + 4u) + 1u; ST32(obj + 4u, rc); }
+        if (obj && usm_guest_ptr_valid(obj, 8u)) { rc = LD32(obj + 4u) + 1u; ST32(obj + 4u, rc); }
     }
     ds_unlock();
     c->eax = rc;
@@ -446,11 +572,13 @@ static void b_Release(Ctx* c) {
         c->eax = 0u;
         return;
     }
+    uint32_t idx = (uint32_t)(b - g_bufs);
     rc = --b->ref;
     ST32(b->obj + 4u, rc);
     if (rc == 0u) {
         b->playing = 0;
         b->looping = 0;
+        b->fresh = 0;
         if (b->dref_slot >= 0 && (uint32_t)b->dref_slot < DS_MAX_BUFS) {
             DsSharedData* d = &g_drefs[b->dref_slot];
             if (d->in_use && d->refs > 0) {
@@ -468,10 +596,20 @@ static void b_Release(Ctx* c) {
         b->dref_slot = -1;
         b->data_guest = 0u;
         b->bytes = 0u;
+        /* Drop the buffer's reference on its IDirectSound3DBuffer.  A guest
+         * still holding the 3D interface owns its own reference, so free the
+         * object only when its own refcount reaches zero (ds3d_Release). */
+        if (b->obj3d) {
+            uint32_t o3 = b->obj3d;
+            b->obj3d = 0u;
+            uint32_t c3 = LD32(o3 + 4u);
+            if (c3 > 0u) c3--;
+            ST32(o3 + 4u, c3);
+            if (c3 == 0u) free_3d = o3;
+        }
         free_obj = b->obj;
-        free_3d = b->obj3d;
         b->obj = 0u;
-        b->obj3d = 0u;
+        ds_mask_clear(idx);
         b->in_use = 0;
     }
     ds_unlock();
@@ -501,15 +639,22 @@ static void b_Lock(Ctx* c) {
     uint32_t data_guest = b->data_guest;
     uint32_t bytes      = b->bytes;
     uint32_t fb         = ds_frame_bytes(b);
-    uint32_t pos_frames = (uint32_t)(b->pos_fp >> 32);
-    ds_unlock();
+    uint32_t frames     = bytes / fb;
+    if (!frames) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDCALL;
+        return;
+    }
 
     if (fl & DSBLOCK_ENTIREBUFFER) {
         off = 0u;
         n = bytes;
     }
     if (fl & DSBLOCK_FROMWRITECURSOR) {
-        off = (pos_frames * fb + 1024u) % bytes;
+        /* Same cursor GetCurrentPosition reports (play + 512 frames), so a
+         * client refilling around the reported write cursor writes exactly
+         * the region the mixer has not played yet. */
+        off = ds_write_frame(b, frames) * fb;
     }
     if (n > bytes) n = bytes;
     off %= bytes;
@@ -519,34 +664,81 @@ static void b_Lock(Ctx* c) {
     if (n1p) ST32(n1p, first);
     if (p2p) ST32(p2p, (first < n) ? data_guest : 0u);
     if (n2p) ST32(n2p, n - first);
-    c->eax = DS_OK;
-}
-
-static void b_Unlock(Ctx* c) {
-    DsBuf* b = ds_buf_from_arg0(c);
-    if (!b) { c->eax = DS_OK; return; }
-    uint32_t n1 = DS_ARG(c, 2);
-    uint32_t n2 = DS_ARG(c, 4);
-
-    ds_lock();
-    if (b->playing && b->looping && !b->stream) {
-        b->stream = 1;
-        if (g_stream_logs < 8u) {
-            g_stream_logs++;
-            rc_log("[DSOUND-SPU] detected streaming buffer (%u bytes)\n", b->bytes);
-        }
-    }
-    b->fresh += (int64_t)n1 + (int64_t)n2;
-    if (b->fresh > (int64_t)b->bytes) b->fresh = (int64_t)b->bytes;
     ds_unlock();
     c->eax = DS_OK;
 }
 
-static void b_Play(Ctx* c) {
+/* Raise the credit to at least the circular distance from the play cursor to
+ * the end of a region the client just unlocked.  This keeps the dry-run gate
+ * at the real write frontier (no stale replay) without starving a restarted
+ * stream whose first unlock lies beyond the 512-frame safety margin. */
+static void ds_credit_region(DsBuf* b, uint32_t p_off, uint32_t ptr, uint32_t n, uint32_t* best) {
+    if (!n || !ptr) return;
+    uint32_t dg = b->data_guest, bytes = b->bytes;
+    if (ptr < dg || ptr - dg >= bytes) return;
+    uint32_t off = ptr - dg;
+    uint32_t end = (n >= bytes - off) ? bytes : off + n;
+    uint32_t dist = (uint32_t)(((uint64_t)end + (uint64_t)bytes - (uint64_t)p_off) % (uint64_t)bytes);
+    if (dist == 0u) dist = (n >= bytes) ? bytes : 0u; /* ends on the play cursor */
+    if (dist > *best) *best = dist;
+}
+
+static void b_Unlock(Ctx* c) {
+    uint32_t p1 = DS_ARG(c, 1);
+    uint32_t n1 = DS_ARG(c, 2);
+    uint32_t p2 = DS_ARG(c, 3);
+    uint32_t n2 = DS_ARG(c, 4);
+    int log_stream = 0;
+    uint32_t log_bytes = 0u;
+
+    ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
-    if (!b) { c->eax = DSERR_INVALIDCALL; return; }
+    if (!b || !b->data_guest || !b->bytes) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    if (b->playing && b->looping && !b->stream) {
+        b->stream = 1;
+        if (g_stream_logs < 8u) {
+            g_stream_logs++;
+            log_stream = 1;
+            log_bytes = b->bytes;
+        }
+    }
+    b->fresh += (int64_t)n1 + (int64_t)n2;
+    if (b->fresh > (int64_t)b->bytes) b->fresh = (int64_t)b->bytes;
+    uint32_t fb = ds_frame_bytes(b);
+    uint32_t frames = b->bytes / fb;
+    if (frames) {
+        uint32_t p_off = ds_play_frame(b, frames) * fb;
+        uint32_t best = 0u;
+        ds_credit_region(b, p_off, p1, n1, &best);
+        ds_credit_region(b, p_off, p2, n2, &best);
+        if ((int64_t)best > b->fresh) b->fresh = (int64_t)best;
+    }
+    if (b->fresh < 0) b->fresh = 0;
+    ds_unlock();
+    if (log_stream) rc_log("[DSOUND-SPU] detected streaming buffer (%u bytes)\n", log_bytes);
+    c->eax = DS_OK;
+}
+
+static void b_Play(Ctx* c) {
     uint32_t flags = DS_ARG(c, 3);
     ds_lock();
+    DsBuf* b = ds_buf_from_arg0(c);
+    if (!b) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    /* Credit is deliberately NOT reset here: b_Stop and the natural end of a
+     * non-looping buffer already drop stale credit, so whatever b->fresh holds
+     * at this point is (a) the initial pre-fill written before the first Play
+     * or (b) data written while stopped, e.g. Stop -> Lock(whole buffer) ->
+     * Unlock -> Play for a looping track.  Play must not grant or discard it,
+     * and the mixer decrements it for every playing voice from the first
+     * sample on, so pre-Play writes cannot stay frozen at a full buffer. */
     b->looping = (flags & DSBPLAY_LOOPING) ? 1 : 0;
     b->playing = 1;
     ds_unlock();
@@ -554,24 +746,36 @@ static void b_Play(Ctx* c) {
 }
 
 static void b_Stop(Ctx* c) {
+    ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
-    if (b) {
-        ds_lock();
-        b->playing = 0;
+    if (!b) {
         ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
     }
+    if (b->playing) {
+        /* Stopping a playing voice discards its pending credit so a later Play
+         * cannot replay stale PCM.  Stop on an already-stopped buffer is a
+         * no-op (DirectSound contract): keep credit for data written while
+         * stopped so Stop -> write -> Play still plays it. */
+        b->playing = 0;
+        b->fresh = 0;
+    }
+    ds_unlock();
     c->eax = DS_OK;
 }
 
 static void b_GetStatus(Ctx* c) {
-    DsBuf* b = ds_buf_from_arg0(c);
     uint32_t out = DS_ARG(c, 1);
-    uint32_t st = 0u;
-    if (b) {
-        ds_lock();
-        st = b->playing ? (b->looping ? 5u : 1u) : 0u;
+    ds_lock();
+    DsBuf* b = ds_buf_from_arg0(c);
+    if (!b) {
         ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
     }
+    uint32_t st = b->playing ? (b->looping ? 5u : 1u) : 0u;
+    ds_unlock();
     if (out) ST32(out, st);
     c->eax = DS_OK;
 }
@@ -583,15 +787,13 @@ static void b_GetCurrentPosition(Ctx* c) {
     DsBuf* b = ds_buf_from_arg0(c);
     if (!b) {
         ds_unlock();
-        if (pplay) ST32(pplay, 0u);
-        if (pwrite) ST32(pwrite, 0u);
-        c->eax = DS_OK;
+        c->eax = DSERR_INVALIDPARAM;
         return;
     }
     uint32_t fb = ds_frame_bytes(b);
-    uint32_t p = (uint32_t)(b->pos_fp >> 32) * fb;
-    if (b->bytes) p %= b->bytes;
-    uint32_t w = b->bytes ? ((p + 512u * fb) % b->bytes) : 0u;
+    uint32_t frames = b->bytes / fb;
+    uint32_t p = frames ? ds_play_frame(b, frames) * fb : 0u;
+    uint32_t w = frames ? ds_write_frame(b, frames) * fb : 0u;
     ds_unlock();
     if (pplay) ST32(pplay, p);
     if (pwrite) ST32(pwrite, w);
@@ -602,73 +804,119 @@ static void b_SetCurrentPosition(Ctx* c) {
     uint32_t pos_bytes = DS_ARG(c, 1);
     ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
-    if (b) {
-        uint32_t fb = ds_frame_bytes(b);
-        b->pos_fp = ((uint64_t)(pos_bytes / fb)) << 32;
-        b->fresh = (int64_t)b->bytes;
+    if (!b) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
     }
+    uint32_t fb = ds_frame_bytes(b);
+    uint32_t frames = b->bytes / fb;
+    if (!frames) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDCALL;
+        return;
+    }
+    /* A seek invalidates the pending-credit window: if the whole ring was
+     * valid it stays valid from any position; otherwise only seek forward
+     * within the valid window keeps the remaining tail, anything else starts
+     * uncredited until the next Unlock.  (Old code granted a full buffer.) */
+    uint32_t old_f = ds_play_frame(b, frames);
+    uint32_t new_f = (pos_bytes / fb) % frames;
+    uint32_t d     = (new_f + frames - old_f) % frames;
+    if (b->fresh >= (int64_t)b->bytes) {
+        b->fresh = (int64_t)b->bytes;
+    } else {
+        int64_t rem = b->fresh - (int64_t)d * (int64_t)fb;
+        b->fresh = rem > 0 ? rem : 0;
+    }
+    b->pos_fp = ((uint64_t)new_f) << 32;
     ds_unlock();
     c->eax = DS_OK;
 }
 
 static void b_SetVolume(Ctx* c) {
+    int32_t vol = (int32_t)DS_ARG(c, 1);
+    if (vol > 0) vol = 0;            /* DSBVOLUME_MAX */
+    if (vol < -10000) vol = -10000;  /* DSBVOLUME_MIN */
+    ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
     if (b) {
-        ds_lock();
-        b->vol = (int32_t)DS_ARG(c, 1);
+        b->vol = vol;
         ds_update_gains(b);
-        ds_unlock();
     }
-    c->eax = DS_OK;
+    ds_unlock();
+    c->eax = b ? DS_OK : DSERR_INVALIDPARAM;
 }
 
 static void b_GetVolume(Ctx* c) {
     uint32_t out = DS_ARG(c, 1);
     ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
-    uint32_t val = b ? (uint32_t)b->vol : 0u;
+    if (!b) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    uint32_t val = (uint32_t)b->vol;
     ds_unlock();
     if (out) ST32(out, val);
     c->eax = DS_OK;
 }
 
 static void b_SetPan(Ctx* c) {
+    int32_t pan = (int32_t)DS_ARG(c, 1);
+    if (pan > 10000) pan = 10000;     /* DSBPAN_RIGHT */
+    if (pan < -10000) pan = -10000;   /* DSBPAN_LEFT */
+    ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
     if (b) {
-        ds_lock();
-        b->pan = (int32_t)DS_ARG(c, 1);
+        b->pan = pan;
         ds_update_gains(b);
-        ds_unlock();
     }
-    c->eax = DS_OK;
+    ds_unlock();
+    c->eax = b ? DS_OK : DSERR_INVALIDPARAM;
 }
 
 static void b_GetPan(Ctx* c) {
     uint32_t out = DS_ARG(c, 1);
     ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
-    uint32_t val = b ? (uint32_t)b->pan : 0u;
+    if (!b) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    uint32_t val = (uint32_t)b->pan;
     ds_unlock();
     if (out) ST32(out, val);
     c->eax = DS_OK;
 }
 
 static void b_SetFrequency(Ctx* c) {
+    uint32_t f = DS_ARG(c, 1);
+    if (f != 0u && (f < DS_FREQ_MIN || f > DS_FREQ_MAX)) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
     if (b) {
-        uint32_t f = DS_ARG(c, 1);
-        ds_lock();
         b->freq = f ? f : b->base_freq;
-        ds_unlock();
     }
-    c->eax = DS_OK;
+    ds_unlock();
+    c->eax = b ? DS_OK : DSERR_INVALIDPARAM;
 }
 
 static void b_GetFrequency(Ctx* c) {
     uint32_t out = DS_ARG(c, 1);
     ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
-    uint32_t val = b ? b->freq : 22050u;
+    if (!b) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    uint32_t val = b->freq;
     ds_unlock();
     if (out) ST32(out, val);
     c->eax = DS_OK;
@@ -716,29 +964,46 @@ static void b_GetCaps(Ctx* c) {
     uint32_t caps = DS_ARG(c, 1);
     ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
-    uint32_t bytes = b ? b->bytes : 0u;
-    ds_unlock();
-    if (caps) {
-        ST32(caps + 4u, 0x000000E0u);
-        ST32(caps + 8u, bytes);
+    if (!b || !caps) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
     }
+    uint32_t bytes = b->bytes;
+    ds_unlock();
+    ST32(caps + 4u, 0x000000E0u);
+    ST32(caps + 8u, bytes);
     c->eax = DS_OK;
 }
 
 static void b_SetFormat(Ctx* c) {
-    DsBuf* b = ds_buf_from_arg0(c);
     uint32_t wfx = DS_ARG(c, 1);
-    if (b && wfx) {
-        uint16_t ch = LD16(wfx + 2u);
-        uint32_t sr = LD32(wfx + 4u);
-        uint16_t bits = LD16(wfx + 14u);
-        ds_lock();
-        if (ch == 1u || ch == 2u) b->channels = ch;
-        if (sr >= 4000u && sr <= 96000u) b->base_freq = b->freq = sr;
-        if (bits == 8u || bits == 16u) b->bits = bits;
-        ds_unlock();
+    if (!wfx || !usm_guest_ptr_valid(wfx, 16u)) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
     }
-    c->eax = DS_OK;
+    uint16_t fmt  = LD16(wfx + 0u);
+    uint16_t ch   = LD16(wfx + 2u);
+    uint32_t sr   = LD32(wfx + 4u);
+    uint16_t bits = LD16(wfx + 14u);
+    if (fmt != 1u || (ch != 1u && ch != 2u) || (bits != 8u && bits != 16u) ||
+        sr < DS_FREQ_MIN || sr > DS_FREQ_MAX) {
+        c->eax = DSERR_BADFORMAT;
+        return;
+    }
+    ds_lock();
+    DsBuf* b = ds_buf_from_arg0(c);
+    if (b) {
+        b->channels  = ch;
+        b->base_freq = sr;
+        b->freq      = sr;
+        b->bits      = bits;
+        ds_unlock();
+        c->eax = DS_OK;
+        return;
+    }
+    ds_unlock();
+    c->eax = DSERR_INVALIDPARAM;
 }
 
 static void b_GetObjectInPath(Ctx* c) {
@@ -748,12 +1013,109 @@ static void b_GetObjectInPath(Ctx* c) {
 }
 
 /* ---- IDirectSound3DListener / IDirectSound3DBuffer / IDirectSoundNotify ---- */
-static uint32_t new_3d_obj(uint32_t vt, const uint32_t init[16]) {
-    uint32_t o = ds_com_new(vt, 16u + 64u);
+/* 16-byte IUnknown header + DS3D* 64-byte parameter block + 4-byte owner token
+ * (buffer pool token for IDirectSound3DBuffer, 0 for the listener). */
+static uint32_t new_3d_obj(uint32_t vt, const uint32_t init[16], uint32_t owner_tok) {
+    uint32_t o = ds_com_new(vt, 16u + 64u + 8u);
+    if (!o) return 0u;
     for (uint32_t i = 0u; i < 16u; i++) {
         ST32(o + 16u + i * 4u, init[i]);
     }
+    ST32(o + 80u, owner_tok);
     return o;
+}
+
+/* QueryInterface for the 3D listener / 3D buffer objects: only IUnknown and
+ * their own interface can be returned; anything else is E_NOINTERFACE. */
+static void ds3d_QueryInterface(Ctx* c) {
+    uint32_t obj = DS_ARG(c, 0);
+    uint32_t riid = DS_ARG(c, 1);
+    uint32_t ppv = DS_ARG(c, 2);
+    if (!obj || !usm_guest_ptr_valid(obj, 12u)) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    if (!ppv || !usm_guest_ptr_valid(ppv, 4u)) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    uint32_t vt = LD32(obj);
+    int ok = 0;
+    if (riid && ds_iid_iunknown(riid)) ok = 1;
+    else if (riid && vt == g_vt_listener && ds_iid_listener(riid)) ok = 1;
+    else if (riid && vt == g_vt_3dbuf && ds_iid_3dbuffer(riid)) ok = 1;
+    if (!ok) {
+        ds_qi_fail(c, ppv);
+        return;
+    }
+    com_AddRef(c);          /* increments refcount at +4 under ds_lock */
+    if (ppv) ST32(ppv, obj);
+    c->eax = DS_OK;
+}
+
+/* AddRef/Release share the refcount at +4.  Release frees the arena object at
+ * zero and, for a 3D buffer interface, detaches it from its owning DsBuf. */
+static void ds3d_Release(Ctx* c) {
+    uint32_t obj = DS_ARG(c, 0);
+    if (!obj || !usm_guest_ptr_valid(obj, 12u)) { c->eax = 0u; return; }
+    uint32_t free_it = 0u;
+    uint32_t rc = 0u;
+    ds_lock();
+    rc = LD32(obj + 4u);
+    if (rc > 0u) rc--;
+    ST32(obj + 4u, rc);
+    if (rc == 0u) {
+        free_it = obj;
+        uint32_t vt = LD32(obj);
+        if (vt == g_vt_listener) {
+            if (g_listener_obj == obj) g_listener_obj = 0u;
+        } else if (vt == g_vt_3dbuf) {
+            uint32_t tok = LD32(obj + 80u);
+            uint32_t idx = tok & 0x0FFFu;
+            uint32_t gen = tok >> 12;
+            if (idx < DS_MAX_BUFS && g_bufs[idx].in_use && g_bufs[idx].gen == gen &&
+                g_bufs[idx].obj3d == obj) {
+                g_bufs[idx].obj3d = 0u;
+            }
+        }
+    }
+    ds_unlock();
+    if (free_it) win32_arena_free(free_it);
+    c->eax = rc;
+}
+
+/* IDirectSoundNotify: the object exists so QI/AddRef/Release work, but position
+ * notifications are not implemented (the mixer has no event-signalling path).
+ * SetNotificationPositions therefore reports DSERR_NOTIMPL instead of claiming
+ * success while never signalling the guest events. */
+static void notify_QueryInterface(Ctx* c) {
+    uint32_t obj = DS_ARG(c, 0);
+    uint32_t riid = DS_ARG(c, 1);
+    uint32_t ppv = DS_ARG(c, 2);
+    if (!obj || !usm_guest_ptr_valid(obj, 12u) || LD32(obj) != g_vt_notify) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    if (!ppv || !usm_guest_ptr_valid(ppv, 4u)) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    if (riid && (ds_iid_iunknown(riid) || ds_iid_notify(riid))) {
+        com_AddRef(c);
+        if (ppv) ST32(ppv, obj);
+        c->eax = DS_OK;
+        return;
+    }
+    ds_qi_fail(c, ppv);
+}
+
+static void notify_SetNotificationPositions(Ctx* c) {
+    uint32_t obj = DS_ARG(c, 0);
+    if (!obj || !usm_guest_ptr_valid(obj, 12u) || LD32(obj) != g_vt_notify) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    c->eax = DSERR_NOTIMPL;
 }
 
 #define P3D_G(c) (DS_ARG((c), 0) + 16u)
@@ -831,54 +1193,78 @@ static void ds3d_GetConeAngles(Ctx* c) {
 static void b_QueryInterface(Ctx* c) {
     uint32_t riid = DS_ARG(c, 1);
     uint32_t ppv  = DS_ARG(c, 2);
-    uint32_t iid  = riid ? LD32(riid) : 0u;
-    DsBuf* b = ds_buf_from_arg0(c);
+    uint32_t err  = DS_OK;
     uint32_t out_obj = 0u;
+    uint32_t log_iid = 0u;
+    int log_unknown = 0;
 
-    if (iid == 0x6825a449u || iid == 0x279afa85u || iid == 0x00000000u) {
-        out_obj = DS_ARG(c, 0);
-        if (b) {
-            ds_lock();
-            b->ref++;
-            ST32(b->obj + 4u, b->ref);
-            ds_unlock();
-        }
-    } else if (iid == 0x279afa84u) { /* IDirectSound3DListener */
+    if (!ppv || !usm_guest_ptr_valid(ppv, 4u)) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    ds_lock();
+    DsBuf* b = ds_buf_from_arg0(c);
+    if (!b) {
+        ds_unlock();
+        ST32(ppv, 0u);
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    if (!riid || !usm_guest_ptr_valid(riid, 16u)) {
+        err = DSERR_INVALIDPARAM;
+    } else if (ds_iid_iunknown(riid) || ds_iid_buf8(riid) || ds_iid_buf(riid)) {
+        /* IUnknown / IDirectSoundBuffer8 / IDirectSoundBuffer -> same object */
+        b->ref++;
+        ST32(b->obj + 4u, b->ref);
+        out_obj = b->obj;
+    } else if (ds_iid_listener(riid)) { /* IDirectSound3DListener */
         if (!g_listener_obj) {
             uint32_t init[16] = {
                 64u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
                 bits_of(1.0f), 0u, bits_of(1.0f), 0u,
                 bits_of(1.0f), bits_of(1.0f), bits_of(1.0f)
             };
-            g_listener_obj = new_3d_obj(g_vt_listener, init);
+            /* Sole process-wide listener; refcount 1 belongs to this caller
+             * (no global strong reference - ds3d_Release frees at zero). */
+            g_listener_obj = new_3d_obj(g_vt_listener, init, 0u);
         } else {
-            ds_lock();
             ST32(g_listener_obj + 4u, LD32(g_listener_obj + 4u) + 1u);
-            ds_unlock();
         }
         out_obj = g_listener_obj;
-    } else if (iid == 0x279afa86u) { /* IDirectSound3DBuffer */
-        if (b && !b->obj3d) {
+        if (!out_obj) err = DSERR_OUTOFMEMORY;
+    } else if (ds_iid_3dbuffer(riid)) { /* IDirectSound3DBuffer */
+        if (!b->obj3d) {
             uint32_t init[16] = {
                 64u, 0u, 0u, 0u, 0u, 0u, 0u, 360u, 360u,
                 0u, 0u, bits_of(1.0f), 0u,
                 bits_of(1.0f), bits_of(1e9f), 0u
             };
-            b->obj3d = new_3d_obj(g_vt_3dbuf, init);
-        } else if (b && b->obj3d) {
-            ds_lock();
+            /* Refcount 1 is the buffer's own reference (dropped in b_Release),
+             * +1 for the interface pointer returned here. */
+            uint32_t tok = LD32(DS_ARG(c, 0) + 8u);
+            b->obj3d = new_3d_obj(g_vt_3dbuf, init, tok);
+            if (b->obj3d) ST32(b->obj3d + 4u, 2u);
+            else err = DSERR_OUTOFMEMORY;
+        } else {
             ST32(b->obj3d + 4u, LD32(b->obj3d + 4u) + 1u);
-            ds_unlock();
         }
-        out_obj = b ? b->obj3d : 0u;
-    } else if (iid == 0xb0210783u) { /* IDirectSoundNotify */
+        out_obj = b->obj3d;
+    } else if (ds_iid_notify(riid)) { /* IDirectSoundNotify */
         out_obj = ds_com_new(g_vt_notify, 16u);
+        if (!out_obj) err = DSERR_OUTOFMEMORY;
+    } else {
+        err = DSERR_NOINTERFACE;
+        log_iid = LD32(riid);
+        log_unknown = 1;
     }
+    ds_unlock();
 
-    if (!out_obj) {
-        rc_log("[DSOUND-SPU] IDirectSoundBuffer8::QueryInterface unknown IID %08x\n", iid);
+    if (err != DS_OK || !out_obj) {
         if (ppv) ST32(ppv, 0u);
-        c->eax = DSERR_NOINTERFACE;
+        if (log_unknown) {
+            rc_log("[DSOUND-SPU] IDirectSoundBuffer8::QueryInterface unsupported IID %08x\n", log_iid);
+        }
+        c->eax = (err != DS_OK) ? err : DSERR_NOINTERFACE;
         return;
     }
     if (ppv) ST32(ppv, out_obj);
@@ -886,30 +1272,38 @@ static void b_QueryInterface(Ctx* c) {
 }
 
 /* ---- Buffer Pool Allocation ---- */
-static uint32_t ds_alloc_buf_obj(uint32_t data_guest, int dref_slot, uint32_t bytes,
-                                 uint32_t freq, uint32_t ch, uint32_t bits) {
-    ds_lock();
+/* Release a pool slot that was never published to the guest (COM allocation
+ * failed).  Caller holds ds_lock; the slot's own guest objects are untouched. */
+static void ds_release_slot_locked(uint32_t idx) {
+    DsBuf* b = &g_bufs[idx];
+    if (!b->in_use) return;
+    if (b->dref_slot >= 0 && (uint32_t)b->dref_slot < DS_MAX_BUFS) {
+        DsSharedData* d = &g_drefs[b->dref_slot];
+        if (d->in_use && d->refs > 0) d->refs--;
+    }
+    ds_mask_clear(idx);
+    b->in_use = 0;
+    b->ref = 0u;
+    b->dref_slot = -1;
+    b->data_guest = 0u;
+    b->bytes = 0u;
+    b->obj = 0u;
+    b->obj3d = 0u;
+    b->playing = 0;
+    b->fresh = 0;
+}
+
+/* Reserve and initialise a pool slot, then create its guest COM object.
+ * Caller MUST hold ds_lock; on failure nothing is left allocated. */
+static uint32_t ds_buf_alloc_locked(uint32_t data_guest, int dref_slot, uint32_t bytes,
+                                    uint32_t freq, uint32_t ch, uint32_t bits) {
     int chosen = -1;
     for (uint32_t i = 0u; i < DS_MAX_BUFS; i++) {
         if (!g_bufs[i].in_use) { chosen = (int)i; break; }
     }
-    if (chosen < 0) {
-        for (uint32_t i = 0u; i < DS_MAX_BUFS; i++) {
-            if (g_bufs[i].ref == 0u && !g_bufs[i].playing) {
-                chosen = (int)i;
-                break;
-            }
-        }
-    }
-    if (chosen < 0) {
-        ds_unlock();
-        rc_log("[DSOUND-SPU] ERROR: DS_MAX_BUFS (%u) exhausted!\n", DS_MAX_BUFS);
-        return 0u;
-    }
+    if (chosen < 0) return 0u;
 
     DsBuf* b = &g_bufs[chosen];
-    uint32_t old_obj = b->obj;
-    uint32_t old_3d  = b->obj3d;
     uint32_t gen = (b->gen + 1u) & 0xFFFFFu;
     if (gen == 0u) gen = 1u;
 
@@ -931,30 +1325,15 @@ static uint32_t ds_alloc_buf_obj(uint32_t data_guest, int dref_slot, uint32_t by
     if (dref_slot >= 0 && (uint32_t)dref_slot < DS_MAX_BUFS) {
         g_drefs[dref_slot].refs++;
     }
-    ds_unlock();
-
-    if (old_obj) win32_arena_free(old_obj);
-    if (old_3d)  win32_arena_free(old_3d);
 
     uint32_t obj = ds_com_new(g_vt_buf, 16u);
     if (!obj) {
-        ds_lock();
-        if (dref_slot >= 0 && (uint32_t)dref_slot < DS_MAX_BUFS && g_drefs[dref_slot].refs > 0) {
-            g_drefs[dref_slot].refs--;
-        }
-        b->in_use = 0;
-        b->ref = 0u;
-        b->dref_slot = -1;
-        b->data_guest = 0u;
-        b->bytes = 0u;
-        ds_unlock();
+        ds_release_slot_locked((uint32_t)chosen);
         return 0u;
     }
     ST32(obj + 8u, (gen << 12) | (uint32_t)chosen);
-
-    ds_lock();
     b->obj = obj;
-    ds_unlock();
+    ds_mask_set((uint32_t)chosen);
     return obj;
 }
 
@@ -972,15 +1351,18 @@ static int ds_alloc_dref_slot(uint32_t data_guest, uint32_t bytes) {
             break;
         }
     }
+    int log_warn = 0;
+    uint32_t warn_kb = 0u;
     if (slot >= 0 && g_xdr_pcm_bytes > DS_XDR_SOFT_WARN) {
         static int warned = 0;
         if (!warned) {
             warned = 1;
-            rc_log("[DSOUND-SPU] WARNING: Guest PCM allocation reached %u KB\n",
-                   g_xdr_pcm_bytes >> 10);
+            log_warn = 1;
+            warn_kb = g_xdr_pcm_bytes >> 10;
         }
     }
     ds_unlock();
+    if (log_warn) rc_log("[DSOUND-SPU] WARNING: Guest PCM allocation reached %u KB\n", warn_kb);
     return slot;
 }
 
@@ -988,51 +1370,74 @@ static int ds_alloc_dref_slot(uint32_t data_guest, uint32_t bytes) {
 static void ds_CreateSoundBuffer(Ctx* c) {
     uint32_t desc  = DS_ARG(c, 1);
     uint32_t ppbuf = DS_ARG(c, 2);
-    if (!desc || !ppbuf) {
+    if (!desc || !ppbuf || !usm_guest_ptr_valid(desc, 20u) ||
+        !usm_guest_ptr_valid(ppbuf, 4u)) {
         c->eax = DSERR_INVALIDPARAM;
         return;
     }
+    ST32(ppbuf, 0u);
 
     uint32_t flags = LD32(desc + 4u);
     uint32_t bytes = LD32(desc + 8u);
     uint32_t wfx   = LD32(desc + 16u);
+    int primary    = (flags & DSBCAPS_PRIMARYBUFFER) ? 1 : 0;
 
     uint32_t ch = 2u, freq = 22050u, bits = 16u;
-    if (wfx) {
+    if (!primary) {
+        /* Non-primary buffers need a complete, supported PCM format; do not
+         * silently coerce garbage into mono/16-bit/22050 as the old code did. */
+        if (!wfx || !usm_guest_ptr_valid(wfx, 16u) || bytes == 0u) {
+            c->eax = DSERR_INVALIDPARAM;
+            return;
+        }
+        uint16_t fmt = LD16(wfx + 0u);
         ch   = LD16(wfx + 2u);
         freq = LD32(wfx + 4u);
         bits = LD16(wfx + 14u);
+        if (fmt != 1u || (ch != 1u && ch != 2u) || (bits != 8u && bits != 16u) ||
+            freq < DS_FREQ_MIN || freq > DS_FREQ_MAX) {
+            c->eax = DSERR_BADFORMAT;
+            return;
+        }
+    } else {
+        bytes = 4096u;
     }
 
     uint32_t data_guest = 0u;
     int dref_slot = -1;
-    if (flags & DSBCAPS_PRIMARYBUFFER) {
-        bytes = 4096u;
-    } else {
-        uint32_t alloc_sz = bytes ? bytes : 16u;
-        data_guest = win32_arena_calloc(1u, alloc_sz);
+    if (!primary) {
+        data_guest = win32_arena_calloc(1u, bytes);
         if (!data_guest) {
-            ST32(ppbuf, 0u);
             c->eax = DSERR_OUTOFMEMORY;
             return;
         }
-        dref_slot = ds_alloc_dref_slot(data_guest, alloc_sz);
+        dref_slot = ds_alloc_dref_slot(data_guest, bytes);
+        if (dref_slot < 0) {
+            win32_arena_free(data_guest);
+            c->eax = DSERR_OUTOFMEMORY;
+            return;
+        }
     }
 
-    uint32_t obj = ds_alloc_buf_obj(data_guest, dref_slot, bytes, freq, ch, bits);
+    ds_lock();
+    uint32_t obj = ds_buf_alloc_locked(data_guest, dref_slot, bytes, freq, ch, bits);
+    ds_unlock();
     if (!obj) {
         if (data_guest) {
             ds_lock();
             if (dref_slot >= 0) {
-                g_drefs[dref_slot].in_use = 0;
-                if (g_xdr_pcm_bytes >= g_drefs[dref_slot].bytes) {
-                    g_xdr_pcm_bytes -= g_drefs[dref_slot].bytes;
+                DsSharedData* d = &g_drefs[dref_slot];
+                if (d->in_use && d->refs == 0u) {
+                    if (g_xdr_pcm_bytes >= d->bytes) g_xdr_pcm_bytes -= d->bytes;
+                    d->in_use = 0;
+                    d->data_guest = 0u;
+                    d->bytes = 0u;
                 }
             }
             ds_unlock();
             win32_arena_free(data_guest);
         }
-        ST32(ppbuf, 0u);
+        rc_log("[DSOUND-SPU] CreateSoundBuffer failed: buffer pool exhausted or out of memory\n");
         c->eax = DSERR_OUTOFMEMORY;
         return;
     }
@@ -1044,33 +1449,33 @@ static void ds_CreateSoundBuffer(Ctx* c) {
 static void ds_DuplicateSoundBuffer(Ctx* c) {
     uint32_t src_obj = DS_ARG(c, 1);
     uint32_t ppdup   = DS_ARG(c, 2);
-    if (!src_obj || !ppdup) { c->eax = DSERR_INVALIDPARAM; return; }
-
-    uint32_t tok = LD32(src_obj + 8u);
-    uint32_t idx = tok & 0x0FFFu;
-    uint32_t gen = tok >> 12;
-
-    ds_lock();
-    if (idx >= DS_MAX_BUFS || !g_bufs[idx].in_use || g_bufs[idx].gen != gen) {
-        ds_unlock();
-        ST32(ppdup, 0u);
+    if (!src_obj || !ppdup || !usm_guest_ptr_valid(ppdup, 4u)) {
         c->eax = DSERR_INVALIDPARAM;
         return;
     }
+    ST32(ppdup, 0u);
 
-    DsBuf* src = &g_bufs[idx];
-    uint32_t data_guest = src->data_guest;
-    int      dref_slot  = src->dref_slot;
-    uint32_t bytes      = src->bytes;
-    uint32_t base_freq  = src->base_freq;
-    uint32_t channels   = src->channels;
-    uint32_t bits       = src->bits;
+    ds_lock();
+    DsBuf* src = ds_buf_from_obj(src_obj);
+    if (!src || !src->ref || !src->data_guest) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    int dref_slot = src->dref_slot;
+    if (dref_slot < 0 || (uint32_t)dref_slot >= DS_MAX_BUFS || !g_drefs[dref_slot].in_use ||
+        g_drefs[dref_slot].refs <= 0) {
+        ds_unlock();
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    /* Same lock hold as the source lookup: ds_buf_alloc_locked() pins the
+     * shared PCM (g_drefs[].refs++) and snapshots the format, so a concurrent
+     * source Release cannot free the data in between. */
+    uint32_t dup = ds_buf_alloc_locked(src->data_guest, dref_slot, src->bytes,
+                                       src->base_freq, src->channels, src->bits);
     ds_unlock();
-
-    uint32_t dup = ds_alloc_buf_obj(data_guest, dref_slot, bytes,
-                                    base_freq, channels, bits);
     if (!dup) {
-        ST32(ppdup, 0u);
         c->eax = DSERR_OUTOFMEMORY;
         return;
     }
@@ -1090,12 +1495,18 @@ static void ds_GetSpeakerConfig(Ctx* c) {
     c->eax = DS_OK;
 }
 
-static void ds_ensure_vtables_and_mixer(void) {
-    if (!g_mix_mtx_ready) {
+/* Returns 1 when DirectSound objects may be handed out (mutex + vtables ready).
+ * A mutex-creation failure refuses DirectSound instead of silently running the
+ * game thread and the mixer without synchronization. */
+static int ds_ensure_vtables_and_mixer(void) {
+    if (!__atomic_load_n(&g_mix_mtx_ready, __ATOMIC_ACQUIRE)) {
         sys_mutex_attr_t attr;
         sysMutexAttrInitialize(attr);
         if (sysMutexCreate(&g_mix_mtx, &attr) == 0) {
-            g_mix_mtx_ready = 1;
+            __atomic_store_n(&g_mix_mtx_ready, 1, __ATOMIC_RELEASE);
+        } else {
+            rc_log("[DSOUND-SPU] ERROR: sysMutexCreate failed; DirectSound unavailable\n");
+            return 0;
         }
     }
 
@@ -1107,7 +1518,7 @@ static void ds_ensure_vtables_and_mixer(void) {
             "Initialize", "VerifyCertification"
         };
         static const usm_shim_fn kDsFns[12] = {
-            com_QuerySelf, com_AddRef, com_Release_simple, ds_CreateSoundBuffer,
+            ds_root_QueryInterface, com_AddRef, ds_root_Release, ds_CreateSoundBuffer,
             ds_GetCaps, ds_DuplicateSoundBuffer, ds_ok,
             ds_ok, ds_GetSpeakerConfig, ds_ok,
             ds_ok, ds_ok
@@ -1149,7 +1560,7 @@ static void ds_ensure_vtables_and_mixer(void) {
             "SetVelocity", "CommitDeferredSettings"
         };
         static const usm_shim_fn kListFns[18] = {
-            com_QuerySelf, com_AddRef, com_Release_simple, ds3d_GetAll,
+            ds3d_QueryInterface, com_AddRef, ds3d_Release, ds3d_GetAll,
             ds3d_GetDistanceFactor, ds3d_GetDopplerFactor, ds3d_GetOrientation, ds3d_GetLPosition,
             ds3d_GetRolloffFactor, ds3d_GetLVelocity, ds3d_SetAll, ds3d_SetDistanceFactor,
             ds3d_SetDopplerFactor, ds3d_SetOrientation, ds3d_SetLPosition, ds3d_SetRolloffFactor,
@@ -1173,7 +1584,7 @@ static void ds_ensure_vtables_and_mixer(void) {
             "SetVelocity"
         };
         static const usm_shim_fn k3dFns[21] = {
-            com_QuerySelf, com_AddRef, com_Release_simple, ds3d_GetAll,
+            ds3d_QueryInterface, com_AddRef, ds3d_Release, ds3d_GetAll,
             ds3d_GetConeAngles, ds3d_GetConeOrientation, ds3d_GetConeOutsideVolume, ds3d_GetMaxDistance,
             ds3d_GetMinDistance, ds3d_GetMode, ds3d_GetBPosition, ds3d_GetBVelocity,
             ds3d_SetAll, ds3d_SetConeAngles, ds3d_SetConeOrientation, ds3d_SetConeOutsideVolume,
@@ -1194,33 +1605,50 @@ static void ds_ensure_vtables_and_mixer(void) {
             "QueryInterface", "AddRef", "Release", "SetNotificationPositions"
         };
         static const usm_shim_fn kNotFns[4] = {
-            com_QuerySelf, com_AddRef, com_Release_simple, ds_ok
+            notify_QueryInterface, com_AddRef, ds_obj_Release, notify_SetNotificationPositions
         };
         static const int kNotPops[4] = { 12, 4, 4, 12 };
         g_vt_notify = ds_vtable_build("IDirectSoundNotify", kNotNames, kNotFns, kNotPops, 4u);
     }
+    if (!g_vt_ds || !g_vt_buf || !g_vt_listener || !g_vt_3dbuf || !g_vt_notify) {
+        rc_log("[DSOUND-SPU] ERROR: vtable construction failed\n");
+        return 0;
+    }
 
-    if (!g_mixer_started) {
-        g_mixer_started = 1;
+    if (!__atomic_load_n(&g_mixer_started, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_mixer_started, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_mixer_stop, 0, __ATOMIC_RELEASE);
         sys_ppu_thread_t tid = 0;
         s32 rc = sysThreadCreate(&tid, ds_mixer_thread, NULL, 1000, 65536u, THREAD_JOINABLE, "usm_dsound_mix");
         if (rc == 0) {
             g_mixer_tid = tid;
         } else {
-            g_mixer_started = 0;
+            __atomic_store_n(&g_mixer_started, 0, __ATOMIC_RELEASE);
             rc_log("[DSOUND-SPU] sysThreadCreate failed: 0x%08x\n", (uint32_t)rc);
         }
     }
+    return 1;
 }
 
 static void sh_DirectSoundCreate8(Ctx* c) {
     uint32_t ppds = DS_ARG(c, 1);
-    ds_ensure_vtables_and_mixer();
+    if (!ppds || !usm_guest_ptr_valid(ppds, 4u)) {
+        c->eax = DSERR_INVALIDPARAM;
+        return;
+    }
+    ST32(ppds, 0u);
+    if (!ds_ensure_vtables_and_mixer()) {
+        c->eax = DSERR_GENERIC;
+        return;
+    }
     uint32_t obj = ds_com_new(g_vt_ds, 16u);
-    if (ppds) ST32(ppds, obj);
+    if (!obj) {
+        c->eax = DSERR_OUTOFMEMORY;
+        return;
+    }
+    ST32(ppds, obj);
     rc_log("[DSOUND-SPU] DirectSoundCreate8 -> 0x%08x\n", obj);
-    c->eax = obj ? DS_OK : DSERR_OUTOFMEMORY;
+    c->eax = DS_OK;
 }
 
 void dsound_spu_register_shims(void) {
@@ -1231,15 +1659,15 @@ void dsound_spu_register_shims(void) {
 }
 
 void dsound_spu_shutdown(void) {
-    if (g_mixer_started) {
+    if (__atomic_load_n(&g_mixer_started, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&g_mixer_stop, 1, __ATOMIC_RELEASE);
         u64 retval = 0ull;
         sysThreadJoin(g_mixer_tid, &retval);
         g_mixer_tid = 0;
-        g_mixer_started = 0;
+        __atomic_store_n(&g_mixer_started, 0, __ATOMIC_RELEASE);
     }
-    if (g_mix_mtx_ready) {
-        g_mix_mtx_ready = 0;
+    if (__atomic_load_n(&g_mix_mtx_ready, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_mix_mtx_ready, 0, __ATOMIC_RELEASE);
         sysMutexDestroy(g_mix_mtx);
     }
 }
@@ -1247,7 +1675,7 @@ void dsound_spu_shutdown(void) {
 void dsound_spu_get_stats(UsmAudioStats* out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->mixer_active  = g_mixer_started;
+    out->mixer_active  = __atomic_load_n(&g_mixer_started, __ATOMIC_ACQUIRE);
     out->xdr_pcm_bytes = g_xdr_pcm_bytes;
     out->dry_underruns = g_waits;
     out->blocks_mixed  = __atomic_load_n(&g_blocks_mixed, __ATOMIC_RELAXED);

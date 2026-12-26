@@ -3,7 +3,7 @@
  * Strict binary rule:
  *   - Original .PAK files remain 100% unmodified Little-Endian so recompiled x86 code reads
  *     all structures natively via LD16/LD32.
- *   - Before opening any asset inside /dev_hdd0/game/USM000001/USRDIR/ (including data/*.PAK),
+ *   - Before opening any asset inside /dev_hdd0/game/USM000001/USRDIR/ (including *.PAK under data/),
  *     when g_loose_loader_enabled != 0, this loader probes /dev_hdd0/game/USM000001/USRDIR/mods/
  *     first (preserving relative hierarchy and supporting case-insensitive PC path lookup).
  *   - All Win32 HANDLEs (file & FindFirstFile) live in handle_table (bit 31 = 0x80000000,
@@ -352,9 +352,9 @@ static int resolve_ci_under(const char* base_dir, const char* rel, char* out, si
                 u64 nread = 0;
                 while (sysLv2FsReadDir(dfd, &ent, &nread) == 0 && nread > 0) {
                     if (strcasecmp(ent.d_name, cur) == 0) {
-                        char next_acc[USM_MAX_PATH];
+                        char next_acc[2048];
                         snprintf(next_acc, sizeof(next_acc), "%s/%s", acc, ent.d_name);
-                        snprintf(acc, sizeof(acc), "%s", next_acc);
+                        snprintf(acc, sizeof(acc), "%.*s", (int)(USM_MAX_PATH - 1u), next_acc);
                         matched = 1;
                         break;
                     }
@@ -417,7 +417,7 @@ int fs_resolve_ps3_path(const char* win32_path, int for_write, char* out_path, s
             if (resolve_ci_under(USM_MODS_ROOT, rel, out_path, out_cap)) {
                 return 1;
             }
-            /* 2. Also allow placing files from data/* directly under /USRDIR/mods/* */
+            /* 2. Also allow placing files from data/ directly under /USRDIR/mods/ */
             if (strncasecmp(rel, "data/", 5) == 0) {
                 if (resolve_ci_under(USM_MODS_ROOT, rel + 5, out_path, out_cap)) {
                     return 1;
@@ -430,10 +430,10 @@ int fs_resolve_ps3_path(const char* win32_path, int for_write, char* out_path, s
         return 1;
     }
 
-    /* Non-existent target (for file creation): construct lowercase-friendly path under USRDIR. */
-    if (rel[0] != '\0') {
-        snprintf(out_path, out_cap, "%s/%s", USM_USRDIR_ROOT, rel);
-    } else {
+    /* Non-existent target (for file creation): resolve_ci_under already filled out_path with
+     * the best-effort path using the case-corrected existing prefix (WIN11). Keep it so
+     * creating a file under a mixed-case directory works on the case-sensitive PS3 HDD. */
+    if (rel[0] == '\0') {
         snprintf(out_path, out_cap, "%s", USM_USRDIR_ROOT);
     }
     return 0;
@@ -521,12 +521,77 @@ int fs_apc_run(Ctx* c) {
  * ============================================================================ */
 
 typedef struct Ps3FileObj {
+    sys_mutex_t lock;
+    int      lock_ok;
     s32      fd;
     uint32_t access;
     uint64_t pos;
     uint64_t size;
     char     path[USM_MAX_PATH];
 } Ps3FileObj;
+
+/* Per-handle mutex: serialises I/O on the shared LV2 fd (WIN10). FILE I/O is blocking,
+ * so callers must drop the handle-table lookup before waiting on this lock. */
+static int ps3_file_lock_init(Ps3FileObj* f) {
+    sys_mutex_attr_t attr;
+    sysMutexAttrInitialize(attr);
+    f->lock_ok = (sysMutexCreate(&f->lock, &attr) == 0) ? 1 : 0;
+    return f->lock_ok ? 0 : -1;
+}
+
+static uint64_t ps3_file_read_locked(Ps3FileObj* f, int have_off, uint64_t off,
+                                     uint8_t* dst, uint64_t want, s32* io_err) {
+    u64 total = 0;
+    *io_err = 0;
+    if (want == 0u) return 0;
+    if (have_off) {
+        u64 saved = 0, new_pos = 0;
+        if (sysLv2FsLSeek64(f->fd, 0, SEEK_CUR, &saved) != 0) { *io_err = 1; return 0; }
+        if (sysLv2FsLSeek64(f->fd, off, SEEK_SET, &new_pos) != 0) { *io_err = 1; return 0; }
+        while (total < want) {
+            u64 chunk = 0;
+            if (sysLv2FsRead(f->fd, dst + total, want - total, &chunk) != 0) { *io_err = 1; break; }
+            if (chunk == 0) break;
+            total += chunk;
+        }
+        if (sysLv2FsLSeek64(f->fd, saved, SEEK_SET, &new_pos) != 0) *io_err = 1;
+        return total;
+    }
+    while (total < want) {
+        u64 chunk = 0;
+        if (sysLv2FsRead(f->fd, dst + total, want - total, &chunk) != 0) { *io_err = 1; break; }
+        if (chunk == 0) break;
+        total += chunk;
+    }
+    return total;
+}
+
+static uint64_t ps3_file_write_locked(Ps3FileObj* f, int have_off, uint64_t off,
+                                      const uint8_t* src, uint64_t want, s32* io_err) {
+    u64 total = 0;
+    *io_err = 0;
+    if (want == 0u) return 0;
+    if (have_off) {
+        u64 saved = 0, new_pos = 0;
+        if (sysLv2FsLSeek64(f->fd, 0, SEEK_CUR, &saved) != 0) { *io_err = 1; return 0; }
+        if (sysLv2FsLSeek64(f->fd, off, SEEK_SET, &new_pos) != 0) { *io_err = 1; return 0; }
+        while (total < want) {
+            u64 chunk = 0;
+            if (sysLv2FsWrite(f->fd, src + total, want - total, &chunk) != 0) { *io_err = 1; break; }
+            if (chunk == 0) break;
+            total += chunk;
+        }
+        if (sysLv2FsLSeek64(f->fd, saved, SEEK_SET, &new_pos) != 0) *io_err = 1;
+        return total;
+    }
+    while (total < want) {
+        u64 chunk = 0;
+        if (sysLv2FsWrite(f->fd, src + total, want - total, &chunk) != 0) { *io_err = 1; break; }
+        if (chunk == 0) break;
+        total += chunk;
+    }
+    return total;
+}
 
 typedef struct Ps3FindObj {
     s32  dfd;
@@ -541,8 +606,15 @@ int fs_close_file_handle(uint32_t h) {
         return -1;
     }
     Ps3FileObj* f = (Ps3FileObj*)ptr;
+    if (f->lock_ok) sysMutexLock(f->lock, 0);
     if (f->fd >= 0) {
         sysLv2FsClose(f->fd);
+        f->fd = -1;
+    }
+    if (f->lock_ok) {
+        sysMutexUnlock(f->lock);
+        sysMutexDestroy(f->lock);
+        f->lock_ok = 0;
     }
     free(f);
     return 0;
@@ -663,6 +735,12 @@ static uint32_t open_win32_file_common(const char* wpath, uint32_t access, uint3
         telemetry_record_fs_open(wpath, ps3_path, 0, 0, 0ull);
         return USM_INVALID_HANDLE_VALUE;
     }
+    if (ps3_file_lock_init(f) != 0) {
+        sysLv2FsClose(fd);
+        free(f);
+        telemetry_record_fs_open(wpath, ps3_path, 0, 0, 0ull);
+        return USM_INVALID_HANDLE_VALUE;
+    }
     f->fd     = fd;
     f->access = access;
     f->pos    = 0u;
@@ -672,6 +750,7 @@ static uint32_t open_win32_file_common(const char* wpath, uint32_t access, uint3
     uint32_t h = handle_alloc(f, USM_HANDLE_FILE);
     if (h == USM_INVALID_HANDLE_VALUE) {
         sysLv2FsClose(fd);
+        sysMutexDestroy(f->lock);
         free(f);
         telemetry_record_fs_open(wpath, ps3_path, 0, 0, 0ull);
         return USM_INVALID_HANDLE_VALUE;
@@ -727,8 +806,10 @@ static void sh_CreateFileMappingA(Ctx* c) {
     }
     Ps3FileMapObj* m = (Ps3FileMapObj*)calloc(1, sizeof(Ps3FileMapObj));
     if (!m) { c->eax = 0u; return; }
+    sysMutexLock(f->lock, 0);
     snprintf(m->path, sizeof(m->path), "%s", f->path);
     m->size = f->size;
+    sysMutexUnlock(f->lock);
     uint32_t h = handle_alloc(m, USM_HANDLE_FILEMAP);
     if (h == USM_INVALID_HANDLE_VALUE) {
         free(m);
@@ -795,33 +876,21 @@ static void sh_WriteFileEx(Ctx* c) {
     }
 
     uint64_t off = (uint64_t)LD32(ov_addr + 8u) | ((uint64_t)LD32(ov_addr + 12u) << 32);
-    u64 new_pos = 0;
-    sysLv2FsLSeek64(f->fd, off, SEEK_SET, &new_pos);
-    f->pos = new_pos;
-
     if (to_write > 0u && !usm_check_guest_ptr(c, buf_g, to_write, "WriteFileEx")) {
         rc_trap(c, buf_g, "WriteFileEx invalid guest buffer");
     }
     const uint8_t* src = (const uint8_t*)RC_H(buf_g);
+    sysMutexLock(f->lock, 0);
     u64 total = 0;
     s32 io_err = 0;
-    while (total < to_write) {
-        u64 chunk = 0;
-        s32 rc = sysLv2FsWrite(f->fd, src + total, (u64)to_write - total, &chunk);
-        if (rc != 0) {
-            io_err = 1;
-            break;
-        }
-        if (chunk == 0) {
-            break;
-        }
-        total += chunk;
+    if (to_write > 0u) {
+        total = ps3_file_write_locked(f, 1, off, src, (u64)to_write, &io_err);
+        /* OVERLAPPED I/O writes at `off` without moving the file pointer (WIN10). */
+        uint64_t end = (off > UINT64_MAX - total) ? UINT64_MAX : off + total;
+        if (end > f->size) f->size = end;
     }
+    sysMutexUnlock(f->lock);
     telemetry_record_fs_io(1, total, io_err);
-    f->pos += total;
-    if (f->pos > f->size) {
-        f->size = f->pos;
-    }
 
     ST32(ov_addr + 0u, io_err ? 0xC0000001u : 0u);
     ST32(ov_addr + 4u, (uint32_t)total);
@@ -857,13 +926,6 @@ static void sh_ReadFile(Ctx* c) {
         return;
     }
 
-    if (ov_addr) {
-        uint64_t off = (uint64_t)LD32(ov_addr + 8u) | ((uint64_t)LD32(ov_addr + 12u) << 32);
-        u64 new_pos = 0;
-        sysLv2FsLSeek64(f->fd, off, SEEK_SET, &new_pos);
-        f->pos = new_pos;
-    }
-
     /* Raw byte copy: .PAK and binary assets remain 100% Little-Endian in guest RAM. */
     if (to_read > 0u && !usm_check_guest_ptr(c, buf_g, to_read, "ReadFile")) {
         rc_trap(c, buf_g, "ReadFile invalid guest buffer");
@@ -872,25 +934,19 @@ static void sh_ReadFile(Ctx* c) {
         telemetry_thread_enter_wait(USM_WAIT_FILE_IO, to_read, h, "ReadFile");
     }
     uint8_t* dst = (uint8_t*)RC_H(buf_g);
+    uint64_t off = ov_addr ? ((uint64_t)LD32(ov_addr + 8u) | ((uint64_t)LD32(ov_addr + 12u) << 32)) : 0u;
+    sysMutexLock(f->lock, 0);
     u64 total = 0;
     s32 io_err = 0;
-    while (total < to_read) {
-        u64 chunk = 0;
-        s32 rc = sysLv2FsRead(f->fd, dst + total, (u64)to_read - total, &chunk);
-        if (rc != 0) {
-            io_err = 1;
-            break;
-        }
-        if (chunk == 0) {
-            break;
-        }
-        total += chunk;
+    if (to_read > 0u) {
+        total = ps3_file_read_locked(f, ov_addr != 0u, off, dst, (u64)to_read, &io_err);
     }
+    if (!ov_addr) f->pos += total;
+    sysMutexUnlock(f->lock);
     if (to_read >= 65536u) {
         telemetry_thread_leave_wait();
     }
     telemetry_record_fs_io(0, total, io_err);
-    f->pos += total;
 
     if (out_n) {
         ST32(out_n, (uint32_t)total);
@@ -925,30 +981,18 @@ static void sh_ReadFileEx(Ctx* c) {
     }
 
     uint64_t off = (uint64_t)LD32(ov_addr + 8u) | ((uint64_t)LD32(ov_addr + 12u) << 32);
-    u64 new_pos = 0;
-    sysLv2FsLSeek64(f->fd, off, SEEK_SET, &new_pos);
-    f->pos = new_pos;
-
     if (to_read > 0u && !usm_check_guest_ptr(c, buf_g, to_read, "ReadFileEx")) {
         rc_trap(c, buf_g, "ReadFileEx invalid guest buffer");
     }
     uint8_t* dst = (uint8_t*)RC_H(buf_g);
+    sysMutexLock(f->lock, 0);
     u64 total = 0;
     s32 io_err = 0;
-    while (total < to_read) {
-        u64 chunk = 0;
-        s32 rc = sysLv2FsRead(f->fd, dst + total, (u64)to_read - total, &chunk);
-        if (rc != 0) {
-            io_err = 1;
-            break;
-        }
-        if (chunk == 0) {
-            break;
-        }
-        total += chunk;
+    if (to_read > 0u) {
+        total = ps3_file_read_locked(f, 1, off, dst, (u64)to_read, &io_err);
     }
+    sysMutexUnlock(f->lock);
     telemetry_record_fs_io(0, total, io_err);
-    f->pos += total;
 
     ST32(ov_addr + 0u, io_err ? 0xC0000001u : 0u);
     ST32(ov_addr + 4u, (uint32_t)total);
@@ -981,36 +1025,29 @@ static void sh_WriteFile(Ctx* c) {
         return;
     }
 
-    if (ov_addr) {
-        uint64_t off = (uint64_t)LD32(ov_addr + 8u) | ((uint64_t)LD32(ov_addr + 12u) << 32);
-        u64 new_pos = 0;
-        sysLv2FsLSeek64(f->fd, off, SEEK_SET, &new_pos);
-        f->pos = new_pos;
-    }
-
     if (to_write > 0u && !usm_check_guest_ptr(c, buf_g, to_write, "WriteFile")) {
         rc_trap(c, buf_g, "WriteFile invalid guest buffer");
     }
     const uint8_t* src = (const uint8_t*)RC_H(buf_g);
+    uint64_t off = ov_addr ? ((uint64_t)LD32(ov_addr + 8u) | ((uint64_t)LD32(ov_addr + 12u) << 32)) : 0u;
+    sysMutexLock(f->lock, 0);
     u64 total = 0;
     s32 io_err = 0;
-    while (total < to_write) {
-        u64 chunk = 0;
-        s32 rc = sysLv2FsWrite(f->fd, src + total, (u64)to_write - total, &chunk);
-        if (rc != 0) {
-            io_err = 1;
-            break;
+    if (to_write > 0u) {
+        total = ps3_file_write_locked(f, ov_addr != 0u, off, src, (u64)to_write, &io_err);
+        if (ov_addr) {
+            /* OVERLAPPED write: never move the logical file pointer (WIN10). */
+            uint64_t end = (off > UINT64_MAX - total) ? UINT64_MAX : off + total;
+            if (end > f->size) f->size = end;
+        } else {
+            u64 new_pos = 0;
+            if (sysLv2FsLSeek64(f->fd, 0, SEEK_CUR, &new_pos) == 0) f->pos = (uint64_t)new_pos;
+            else f->pos += total;
+            if (f->pos > f->size) f->size = f->pos;
         }
-        if (chunk == 0) {
-            break;
-        }
-        total += chunk;
     }
+    sysMutexUnlock(f->lock);
     telemetry_record_fs_io(1, total, io_err);
-    f->pos += total;
-    if (f->pos > f->size) {
-        f->size = f->pos;
-    }
     if (out_n) {
         ST32(out_n, (uint32_t)total);
     }
@@ -1046,11 +1083,14 @@ static void sh_SetFilePointer(Ctx* c) {
 
     s32 whence = (method == 1u) ? SEEK_CUR : (method == 2u ? SEEK_END : SEEK_SET);
     u64 pos = 0;
+    sysMutexLock(f->lock, 0);
     if (sysLv2FsLSeek64(f->fd, (u64)offset, whence, &pos) != 0) {
+        sysMutexUnlock(f->lock);
         c->eax = 0xFFFFFFFFu;
         return;
     }
     f->pos = pos;
+    sysMutexUnlock(f->lock);
     if (dist_hi_p) {
         ST32(dist_hi_p, (uint32_t)(pos >> 32));
     }
@@ -1070,11 +1110,14 @@ static void sh_SetFilePointerEx(Ctx* c) {
     }
     s32 whence = (method == 1u) ? SEEK_CUR : (method == 2u ? SEEK_END : SEEK_SET);
     u64 pos = 0;
+    sysMutexLock(f->lock, 0);
     if (sysLv2FsLSeek64(f->fd, off, whence, &pos) != 0) {
+        sysMutexUnlock(f->lock);
         c->eax = 0u;
         return;
     }
     f->pos = pos;
+    sysMutexUnlock(f->lock);
     if (out_p) {
         ST32(out_p + 0u, (uint32_t)(pos & 0xFFFFFFFFull));
         ST32(out_p + 4u, (uint32_t)(pos >> 32));
@@ -1094,14 +1137,17 @@ static void sh_GetFileSize(Ctx* c) {
     }
     sysFSStat st;
     memset(&st, 0, sizeof(st));
+    sysMutexLock(f->lock, 0);
     if (sysLv2FsFStat(f->fd, &st) == 0) {
         f->size = (uint64_t)st.st_size;
     }
+    uint64_t size = f->size;
+    sysMutexUnlock(f->lock);
     if (hi_p) {
-        ST32(hi_p, (uint32_t)(f->size >> 32));
+        ST32(hi_p, (uint32_t)(size >> 32));
     }
     win32_set_last_error(0u);
-    c->eax = (uint32_t)(f->size & 0xFFFFFFFFull);
+    c->eax = (uint32_t)(size & 0xFFFFFFFFull);
 }
 
 static void sh_GetFileSizeEx(Ctx* c) {
@@ -1114,11 +1160,14 @@ static void sh_GetFileSizeEx(Ctx* c) {
     }
     sysFSStat st;
     memset(&st, 0, sizeof(st));
+    sysMutexLock(f->lock, 0);
     if (sysLv2FsFStat(f->fd, &st) == 0) {
         f->size = (uint64_t)st.st_size;
     }
-    ST32(out_p + 0u, (uint32_t)(f->size & 0xFFFFFFFFull));
-    ST32(out_p + 4u, (uint32_t)(f->size >> 32));
+    uint64_t size = f->size;
+    sysMutexUnlock(f->lock);
+    ST32(out_p + 0u, (uint32_t)(size & 0xFFFFFFFFull));
+    ST32(out_p + 4u, (uint32_t)(size >> 32));
     c->eax = 1u;
 }
 
@@ -1130,10 +1179,19 @@ static void sh_SetEndOfFile(Ctx* c) {
         c->eax = 0u;
         return;
     }
-    if (sysLv2FsFtruncate(f->fd, f->pos) == 0) {
+    sysMutexLock(f->lock, 0);
+    u64 pos = 0;
+    int ok = (sysLv2FsLSeek64(f->fd, 0, SEEK_CUR, &pos) == 0);
+    if (ok) {
+        f->pos = (uint64_t)pos;
+        ok = (sysLv2FsFtruncate(f->fd, pos) == 0);
+    }
+    if (ok) {
         f->size = f->pos;
+        sysMutexUnlock(f->lock);
         c->eax = 1u;
     } else {
+        sysMutexUnlock(f->lock);
         c->eax = 0u;
     }
 }
@@ -1141,7 +1199,9 @@ static void sh_SetEndOfFile(Ctx* c) {
 static void sh_FlushFileBuffers(Ctx* c) {
     Ps3FileObj* f = (Ps3FileObj*)handle_get(ARG(0), USM_HANDLE_FILE);
     if (f) {
+        sysMutexLock(f->lock, 0);
         sysLv2FsFsync(f->fd);
+        sysMutexUnlock(f->lock);
         c->eax = 1u;
     } else {
         c->eax = 0u;
@@ -1281,7 +1341,7 @@ static void fill_find_data_le(uint32_t dst, const char* full_dir, const sysFSDir
     memset(RC_H(dst), 0, 320u); /* sizeof(WIN32_FIND_DATAA) == 320 */
 
     int is_dot = (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0);
-    char full[USM_MAX_PATH];
+    char full[2048];
     if (is_dot) {
         snprintf(full, sizeof(full), "%s", full_dir);
     } else {

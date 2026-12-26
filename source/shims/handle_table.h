@@ -56,6 +56,35 @@ int           handle_free(uint32_t handle, UsmHandleType expected_type, void** o
 int           handle_is_valid(uint32_t handle);
 uint32_t      handle_active_count(void);
 
+/* ---- Reference-counted object lifetime (WIN2) ----
+ * Waitable/synchronization objects (THREAD, MUTEX, EVENT, SEMAPHORE, CRITSEC)
+ * MUST start with a UsmRefHeader at offset 0.  The creator initialises it with
+ * refs == 1 via usm_ref_init() -- that reference is the one owned by the handle
+ * table slot.  handle_acquire() validates the handle and returns the object with
+ * an extra reference; handle_release() drops it and runs the destroy callback
+ * when the last reference goes away.
+ *
+ * handle_free() only removes the table slot (anti-ABA generation bump) and
+ * returns the pointer WITHOUT dropping the table's reference, so every caller
+ * that frees a refcounted handle must pair it with handle_release(ptr).  This
+ * lets CloseHandle/DeleteCriticalSection drop their reference while another
+ * thread is still blocked in a wait holding its own, so cond/mutex/struct are
+ * never destroyed underneath an in-flight wait. */
+#define USM_REF_MAGIC_LIVE 0x55534D52u /* 'USMR' */
+#define USM_REF_MAGIC_DEAD 0xDEAD554Du
+
+typedef struct UsmRefHeader {
+    volatile int32_t refs;
+    uint32_t         magic;
+    void           (*destroy)(void* self);
+} UsmRefHeader;
+
+void  usm_ref_init(UsmRefHeader* header, void (*destroy)(void* self));
+void  usm_ref_retain(UsmRefHeader* header);
+void  usm_ref_release(UsmRefHeader* header);
+void* handle_acquire(uint32_t handle, UsmHandleType expected_type);
+void  handle_release(void* host_obj);
+
 /* ---- icall Dispatch Table API (32-bit guest PC -> 64-bit PPC64 OPD rc_fn) ---- */
 #define USM_ICALL_CACHE_SIZE     16384u
 #define USM_ICALL_FAST_SIZE      4096u

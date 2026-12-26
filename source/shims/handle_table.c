@@ -183,6 +183,84 @@ UsmHandleType handle_get_type(uint32_t handle) {
     return (UsmHandleType)(uint16_t)(m1 >> 16);
 }
 
+/* ---- Reference-counted object lifetime helpers (WIN2) ---- */
+
+static int handle_type_is_refcounted(UsmHandleType t) {
+    return t == USM_HANDLE_THREAD || t == USM_HANDLE_MUTEX || t == USM_HANDLE_EVENT ||
+           t == USM_HANDLE_SEMAPHORE || t == USM_HANDLE_CRITSEC;
+}
+
+void usm_ref_init(UsmRefHeader* header, void (*destroy)(void* self)) {
+    if (!header) {
+        return;
+    }
+    header->destroy = destroy;
+    __atomic_store_n(&header->magic, USM_REF_MAGIC_LIVE, __ATOMIC_RELAXED);
+    __atomic_store_n(&header->refs, 1, __ATOMIC_RELEASE);
+}
+
+void usm_ref_retain(UsmRefHeader* header) {
+    if (!header) {
+        return;
+    }
+    __atomic_fetch_add(&header->refs, 1, __ATOMIC_RELAXED);
+}
+
+void usm_ref_release(UsmRefHeader* header) {
+    if (!header) {
+        return;
+    }
+    if (__atomic_fetch_sub(&header->refs, 1, __ATOMIC_ACQ_REL) == 1) {
+        void (*destroy)(void*) = header->destroy;
+        header->destroy = NULL;
+        __atomic_store_n(&header->magic, USM_REF_MAGIC_DEAD, __ATOMIC_RELEASE);
+        if (destroy) {
+            destroy(header);
+        }
+    }
+}
+
+void* handle_acquire(uint32_t handle, UsmHandleType expected_type) {
+    uint32_t idx, gen;
+    if (!__atomic_load_n(&g_ht_ready, __ATOMIC_ACQUIRE) || !decode_handle(handle, &idx, &gen)) {
+        return NULL;
+    }
+
+    /* Validate + retain under the table lock: handle_free() also takes this
+     * lock and only bumps the generation afterwards, so an acquired object
+     * cannot have its table reference released before our increment lands. */
+    usm_lock_acquire(&g_ht_lock);
+    HandleSlot* s = &g_slots[idx];
+    uint64_t m = __atomic_load_n(&s->meta, __ATOMIC_ACQUIRE);
+    UsmHandleType cur_type = (UsmHandleType)(uint16_t)(m >> 16);
+    if ((m & 1ull) == 0ull || (uint32_t)(m >> 32) != gen ||
+        (expected_type != USM_HANDLE_ANY && cur_type != expected_type)) {
+        usm_lock_release(&g_ht_lock);
+        return NULL;
+    }
+    void* p = __atomic_load_n(&s->ptr, __ATOMIC_RELAXED);
+    if (!p) {
+        usm_lock_release(&g_ht_lock);
+        return NULL;
+    }
+    if (handle_type_is_refcounted(cur_type)) {
+        UsmRefHeader* rh = (UsmRefHeader*)p;
+        if (__atomic_load_n(&rh->magic, __ATOMIC_ACQUIRE) != USM_REF_MAGIC_LIVE) {
+            usm_lock_release(&g_ht_lock);
+            return NULL;
+        }
+        __atomic_fetch_add(&rh->refs, 1, __ATOMIC_RELAXED);
+    }
+    usm_lock_release(&g_ht_lock);
+    return p;
+}
+
+void handle_release(void* host_obj) {
+    if (host_obj) {
+        usm_ref_release((UsmRefHeader*)host_obj);
+    }
+}
+
 int handle_free(uint32_t handle, UsmHandleType expected_type, void** out_host_ptr) {
     uint32_t idx, gen;
     if (out_host_ptr) {
@@ -272,6 +350,45 @@ volatile uint32_t      g_icall_override_active = 0u;
 static IcallOverride   g_overrides[USM_ICALL_MAX_OVERRIDES];
 static uint32_t        g_override_count = 0u;
 
+/* Direct-mapped lock-free override cache (WIN20).  It stores a *copy* of the
+ * override mapping so icall_resolve() does not need the global icall mutex or
+ * a linear scan for overridden addresses.  Entries are published fn-then-addr
+ * (release) and invalidated addr-then-fn, symmetric with the baseline fast
+ * cache.  Non-overridden addresses fall through to the baseline cache. */
+#define USM_ICALL_OVERRIDE_FAST_SIZE 1024u
+typedef struct IcallOverrideFastEntry {
+    uint32_t addr;
+    rc_fn    fn;
+} IcallOverrideFastEntry;
+static IcallOverrideFastEntry g_override_fast[USM_ICALL_OVERRIDE_FAST_SIZE];
+
+static inline uint32_t icall_override_slot(uint32_t guest_addr) {
+    return ((guest_addr >> 4) ^ (guest_addr >> 15)) & (USM_ICALL_OVERRIDE_FAST_SIZE - 1u);
+}
+
+static void icall_override_fast_publish(uint32_t guest_addr, rc_fn fn) {
+    IcallOverrideFastEntry* e = &g_override_fast[icall_override_slot(guest_addr)];
+    __atomic_store_n(&e->fn, fn, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->addr, guest_addr, __ATOMIC_RELEASE);
+}
+
+static void icall_override_fast_invalidate(uint32_t guest_addr) {
+    for (uint32_t i = 0; i < USM_ICALL_OVERRIDE_FAST_SIZE; i++) {
+        IcallOverrideFastEntry* e = &g_override_fast[i];
+        if (__atomic_load_n(&e->addr, __ATOMIC_RELAXED) == guest_addr) {
+            __atomic_store_n(&e->addr, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&e->fn, NULL, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+static void icall_override_fast_clear(void) {
+    for (uint32_t i = 0; i < USM_ICALL_OVERRIDE_FAST_SIZE; i++) {
+        __atomic_store_n(&g_override_fast[i].addr, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_override_fast[i].fn, NULL, __ATOMIC_RELAXED);
+    }
+}
+
 static rc_fn           g_host_callbacks[USM_ICALL_MAX_CALLBACKS];
 static uint32_t        g_host_cb_count = 0u;
 
@@ -292,15 +409,16 @@ int icall_init(void) {
     }
     memset(g_icall_cache, 0, sizeof(g_icall_cache));
     memset(g_icall_fast_cache, 0, sizeof(g_icall_fast_cache));
-    g_icall_override_active = 0u;
+    __atomic_store_n(&g_icall_override_active, 0u, __ATOMIC_RELEASE);
     memset(g_overrides, 0, sizeof(g_overrides));
+    memset(g_override_fast, 0, sizeof(g_override_fast));
     memset(g_host_callbacks, 0, sizeof(g_host_callbacks));
     g_rc_addrs       = NULL;
     g_rc_impls       = NULL;
     g_rc_count       = 0u;
     g_override_count = 0u;
     g_host_cb_count  = 0u;
-    g_icall_ready    = 1;
+    __atomic_store_n(&g_icall_ready, 1, __ATOMIC_RELEASE);
     return 0;
 }
 
@@ -309,9 +427,9 @@ void icall_shutdown(void) {
         return;
     }
     usm_lock_acquire(&g_icall_lock);
-    memset(g_icall_cache, 0, sizeof(g_icall_cache));
-    memset(g_icall_fast_cache, 0, sizeof(g_icall_fast_cache));
-    g_icall_override_active = 0u;
+    icall_flush_cache();
+    icall_override_fast_clear();
+    __atomic_store_n(&g_icall_override_active, 0u, __ATOMIC_RELEASE);
     memset(g_overrides, 0, sizeof(g_overrides));
     memset(g_host_callbacks, 0, sizeof(g_host_callbacks));
     g_rc_addrs       = NULL;
@@ -319,7 +437,7 @@ void icall_shutdown(void) {
     g_rc_count       = 0u;
     g_override_count = 0u;
     g_host_cb_count  = 0u;
-    g_icall_ready    = 0;
+    __atomic_store_n(&g_icall_ready, 0, __ATOMIC_RELEASE);
     usm_lock_release(&g_icall_lock);
     usm_lock_destroy(&g_icall_lock);
 }
@@ -328,8 +446,10 @@ void icall_flush_cache(void) {
     for (uint32_t i = 0; i < USM_ICALL_CACHE_SIZE; i++) {
         __atomic_store_n(&g_icall_cache[i], 0u, __ATOMIC_RELAXED);
     }
+    /* Publish invalidation: clear addr with RELEASE before fn, so an acquire
+     * reader that still saw the old addr must re-check fn (NULL => miss). */
     for (uint32_t i = 0; i < USM_ICALL_FAST_SIZE; i++) {
-        __atomic_store_n(&g_icall_fast_cache[i].addr, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_icall_fast_cache[i].addr, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&g_icall_fast_cache[i].fn, NULL, __ATOMIC_RELAXED);
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -355,7 +475,9 @@ int icall_register_override(uint32_t guest_addr, rc_fn fn) {
     for (uint32_t i = 0; i < g_override_count; i++) {
         if (g_overrides[i].guest_addr == guest_addr) {
             g_overrides[i].fn = fn;
+            icall_override_fast_publish(guest_addr, fn);
             icall_flush_cache();
+            __atomic_store_n(&g_icall_override_active, 1u, __ATOMIC_RELEASE);
             usm_lock_release(&g_icall_lock);
             return 0;
         }
@@ -367,8 +489,12 @@ int icall_register_override(uint32_t guest_addr, rc_fn fn) {
     g_overrides[g_override_count].guest_addr = guest_addr;
     g_overrides[g_override_count].fn         = fn;
     __atomic_store_n(&g_override_count, g_override_count + 1u, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_icall_override_active, 1u, __ATOMIC_RELEASE);
+    icall_override_fast_publish(guest_addr, fn);
+    /* Invalidate the baseline fast cache BEFORE publishing active=1 so a
+     * reader that acquire-loads active==1 cannot use a stale entry, and a
+     * reader that acquire-loads active==0 must see the flushed cache. */
     icall_flush_cache();
+    __atomic_store_n(&g_icall_override_active, 1u, __ATOMIC_RELEASE);
     usm_lock_release(&g_icall_lock);
     return 0;
 }
@@ -385,8 +511,11 @@ int icall_unregister_override(uint32_t guest_addr) {
             g_overrides[last].guest_addr = 0u;
             g_overrides[last].fn = NULL;
             __atomic_store_n(&g_override_count, last, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_icall_override_active, (last != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
+            icall_override_fast_invalidate(guest_addr);
+            /* Flush baseline entries BEFORE dropping active to 0; a reader
+             * acquiring active==0 then sees an empty fast cache. */
             icall_flush_cache();
+            __atomic_store_n(&g_icall_override_active, (last != 0u) ? 1u : 0u, __ATOMIC_RELEASE);
             usm_lock_release(&g_icall_lock);
             return 0;
         }
@@ -426,7 +555,7 @@ static uint32_t icall_bsearch(uint32_t addr) {
 }
 
 __attribute__((hot)) rc_fn icall_resolve(uint32_t guest_addr) {
-    if (!g_icall_ready || guest_addr == 0u) {
+    if (!__atomic_load_n(&g_icall_ready, __ATOMIC_ACQUIRE) || guest_addr == 0u) {
         return NULL;
     }
 
@@ -445,13 +574,25 @@ __attribute__((hot)) rc_fn icall_resolve(uint32_t guest_addr) {
         return NULL;
     }
 
-    /* Check dynamic overrides when any are registered (native.c / vanilla+ runtime hooks). */
-    uint32_t nov = __atomic_load_n(&g_override_count, __ATOMIC_RELAXED);
+    /* Lock-free override fast cache first (overrides take precedence). */
+    IcallOverrideFastEntry* ofe = &g_override_fast[icall_override_slot(guest_addr)];
+    if (__atomic_load_n(&ofe->addr, __ATOMIC_ACQUIRE) == guest_addr) {
+        rc_fn ofn = __atomic_load_n(&ofe->fn, __ATOMIC_ACQUIRE);
+        if (ofn) {
+            return ofn;
+        }
+    }
+
+    /* Check dynamic overrides when any are registered (native.c / vanilla+ runtime hooks).
+     * Only a fast-cache miss reaches the locked scan, and only overrides are
+     * scanned under the lock (baseline lookups stay lock-free). */
+    uint32_t nov = __atomic_load_n(&g_override_count, __ATOMIC_ACQUIRE);
     if (__builtin_expect(nov != 0u, 0)) {
         usm_lock_acquire(&g_icall_lock);
         for (uint32_t i = 0; i < g_override_count; i++) {
             if (g_overrides[i].guest_addr == guest_addr) {
                 rc_fn fn = g_overrides[i].fn;
+                icall_override_fast_publish(guest_addr, fn);
                 usm_lock_release(&g_icall_lock);
                 return fn;
             }
@@ -476,6 +617,17 @@ __attribute__((hot)) rc_fn icall_resolve(uint32_t guest_addr) {
         return fn;
     }
 
+    /* Fast cache hit (kept coherent across icall_shutdown/override changes by
+     * the addr-then-fn invalidation protocol). */
+    uint32_t fh = ((guest_addr >> 4) ^ (guest_addr >> 15)) & (USM_ICALL_FAST_SIZE - 1u);
+    if (__atomic_load_n(&g_icall_fast_cache[fh].addr, __ATOMIC_ACQUIRE) == guest_addr) {
+        rc_fn ffn = __atomic_load_n(&g_icall_fast_cache[fh].fn, __ATOMIC_ACQUIRE);
+        if (ffn) {
+            g_icall_hits++;
+            return ffn;
+        }
+    }
+
     g_icall_misses++;
     k = icall_bsearch(guest_addr);
     if (k == 0u) {
@@ -484,7 +636,6 @@ __attribute__((hot)) rc_fn icall_resolve(uint32_t guest_addr) {
     }
     __atomic_store_n(&g_icall_cache[h], k, __ATOMIC_RELAXED);
     rc_fn fn = g_rc_impls[k - 1u];
-    uint32_t fh = ((guest_addr >> 4) ^ (guest_addr >> 15)) & (USM_ICALL_FAST_SIZE - 1u);
     __atomic_store_n(&g_icall_fast_cache[fh].fn, fn, __ATOMIC_RELAXED);
     __atomic_store_n(&g_icall_fast_cache[fh].addr, guest_addr, __ATOMIC_RELEASE);
     return fn;

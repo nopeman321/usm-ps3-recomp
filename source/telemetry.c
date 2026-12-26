@@ -56,9 +56,7 @@ typedef struct TelemThreadSlot {
     uint32_t         wait_handle;
     char             wait_label[32];
     uint64_t         wait_since_tb;
-    uint32_t         last_guest_fn;
-    uint32_t         last_caller;
-    const char*      last_shim_ptr;
+    UsmThreadTrace   trace;
 } TelemThreadSlot;
 
 typedef struct TelemEvent {
@@ -83,6 +81,7 @@ typedef struct StubRecord {
 static sys_mutex_t g_telem_mtx;
 static int         g_telem_mtx_ok = 0;
 static int         g_telem_inited = 0;
+static int         g_telem_closing = 0;
 static uint64_t    g_telem_tb0    = 0ull;
 static uint32_t    g_log_bytes    = 0u;
 static s32         g_log_fd       = -1;
@@ -96,6 +95,8 @@ static UsmTelemConfig        g_cfg = { 1, 0, "255.255.255.255", 9999u, 0, 0, 0, 
 
 static TelemThreadSlot g_tthreads[MAX_TELEM_THREADS];
 static __thread TelemThreadSlot* g_tls_telem_slot = NULL;
+__thread UsmThreadTrace* g_usm_tls_trace = NULL;
+static uint32_t        g_retired_calls = 0u;
 static TelemEvent      g_events[MAX_TELEM_EVENTS];
 static uint32_t        g_event_head = 0u;
 static uint32_t        g_event_total = 0u;
@@ -110,6 +111,7 @@ static uint32_t        g_stub_total_hits = 0u;
 
 static char            g_missing_files[MAX_MISSING_FILES][96];
 static uint32_t        g_missing_count = 0u;
+static uint32_t        g_missing_overflow = 0u;
 static UsmFsStats      g_fs_stats;
 
 static uint32_t        g_last_miss_target = 0u;
@@ -431,6 +433,10 @@ void telemetry_init_network_if_configured(void) {
 }
 
 void telemetry_shutdown(void) {
+    /* Idempotent: only the first caller performs the teardown. */
+    if (__atomic_exchange_n(&g_telem_closing, 1, __ATOMIC_ACQ_REL)) {
+        return;
+    }
     telemetry_set_phase(USM_PHASE_SHUTDOWN, "clean shutdown");
     telemetry_dump_snapshot(USM_DIAG_PATH, "SHUTDOWN");
     tlock();
@@ -439,13 +445,15 @@ void telemetry_shutdown(void) {
         sysLv2FsClose(g_log_fd);
         g_log_fd = -1;
     }
-    tunlock();
 #ifdef USM_ENABLE_UDP_TELEMETRY
     if (g_udp_sock >= 0) {
         closesocket(g_udp_sock);
         g_udp_sock = -1;
     }
     g_udp_ready = 0;
+#endif
+    tunlock();
+#ifdef USM_ENABLE_UDP_TELEMETRY
     if (g_net_inited) {
         netDeinitialize();
         g_net_inited = 0;
@@ -455,10 +463,11 @@ void telemetry_shutdown(void) {
         g_net_mod_loaded = 0;
     }
 #endif
-    if (g_telem_mtx_ok) {
-        g_telem_mtx_ok = 0;
-        sysMutexDestroy(g_telem_mtx);
-    }
+    __atomic_store_n(&g_telem_closing, 2, __ATOMIC_RELEASE);
+    /* Deliberately keep g_telem_mtx alive: other PPU threads may be blocked on
+     * it or enter telemetry_log() while the process tears down.  Destroying the
+     * LV2 mutex under a waiter is a use-after-free; the object dies with the
+     * process.  telemetry_log_vprintf()/tlock() still reference it safely. */
 }
 
 const UsmTelemConfig* telemetry_get_config(void) { return &g_cfg; }
@@ -472,7 +481,7 @@ int  telemetry_get_vsync_override(void) { return __atomic_load_n(&g_cfg.vsync_ov
 int  telemetry_get_fps_cap_override(void) { return __atomic_load_n(&g_cfg.fps_cap_override, __ATOMIC_ACQUIRE); }
 
 void telemetry_log_vprintf(const char* fmt, va_list ap) {
-    if (!fmt) return;
+    if (!fmt || __atomic_load_n(&g_telem_closing, __ATOMIC_ACQUIRE) == 2) return;
     /* Heartbeat lines expand to ~600+ chars (61 conversions); 512 truncated
      * the tail (np=... and part of perf=) on every emit. */
     char msg[1024];
@@ -607,6 +616,7 @@ void telemetry_thread_register(sys_ppu_thread_t ppu_tid, uint32_t win32_tid, con
         record_event_locked(USM_EV_THREAD, entry_addr, win32_tid, s->role);
         if (ppu_tid == self_tid) {
             g_tls_telem_slot = s;
+            g_usm_tls_trace   = &s->trace;
         }
     }
     tunlock();
@@ -618,10 +628,13 @@ void telemetry_thread_unregister(sys_ppu_thread_t ppu_tid) {
     if (ppu_tid == 0) ppu_tid = self_tid;
     if (ppu_tid == self_tid) {
         g_tls_telem_slot = NULL;
+        g_usm_tls_trace   = NULL;
     }
     tlock();
     for (uint32_t i = 0u; i < MAX_TELEM_THREADS; i++) {
         if (g_tthreads[i].in_use && g_tthreads[i].ppu_tid == ppu_tid) {
+            g_retired_calls += __atomic_load_n(&g_tthreads[i].trace.call_count, __ATOMIC_RELAXED);
+            g_tthreads[i].trace.call_count = 0u;
             g_tthreads[i].in_use = 0;
             break;
         }
@@ -630,11 +643,35 @@ void telemetry_thread_unregister(sys_ppu_thread_t ppu_tid) {
 }
 
 void telemetry_thread_set_call(uint32_t guest_fn, uint32_t caller, const char* shim_name) {
-    TelemThreadSlot* s = g_tls_telem_slot;
-    if (!s) return;
-    if (guest_fn)  __atomic_store_n(&s->last_guest_fn, guest_fn, __ATOMIC_RELAXED);
-    if (caller)    __atomic_store_n(&s->last_caller, caller, __ATOMIC_RELAXED);
-    if (shim_name) __atomic_store_n(&s->last_shim_ptr, shim_name, __ATOMIC_RELAXED);
+    UsmThreadTrace* tr = g_usm_tls_trace;
+    if (!tr) return;
+    if (guest_fn)  __atomic_store_n(&tr->last_guest_fn, guest_fn, __ATOMIC_RELAXED);
+    if (caller)    __atomic_store_n(&tr->last_caller, caller, __ATOMIC_RELAXED);
+    if (shim_name) __atomic_store_n(&tr->last_shim, shim_name, __ATOMIC_RELAXED);
+}
+
+void telemetry_get_call_summary(uint32_t* out_icalls, uint32_t* out_last_fn, uint32_t* out_last_caller) {
+    uint32_t total = __atomic_load_n(&g_retired_calls, __ATOMIC_RELAXED);
+    uint32_t last_fn = 0u, last_caller = 0u;
+    uint32_t best_calls = 0u;
+    for (uint32_t i = 0u; i < MAX_TELEM_THREADS; i++) {
+        TelemThreadSlot* s = &g_tthreads[i];
+        if (!s->in_use) continue;
+        uint32_t calls = __atomic_load_n(&s->trace.call_count, __ATOMIC_RELAXED);
+        total += calls;
+        uint32_t fn = __atomic_load_n(&s->trace.last_guest_fn, __ATOMIC_RELAXED);
+        if (fn == 0u) continue;
+        /* Sample the busiest registered thread: a good "where is the guest now"
+         * attribution without any cross-thread shared write in the hot path. */
+        if (last_fn == 0u || calls >= best_calls) {
+            last_fn = fn;
+            last_caller = __atomic_load_n(&s->trace.last_caller, __ATOMIC_RELAXED);
+            best_calls = calls;
+        }
+    }
+    if (out_icalls)     *out_icalls     = total;
+    if (out_last_fn)    *out_last_fn    = last_fn;
+    if (out_last_caller) *out_last_caller = last_caller;
 }
 
 void telemetry_thread_enter_wait(UsmWaitKind kind, uint32_t target_addr, uint32_t handle, const char* label) {
@@ -732,6 +769,7 @@ static int str_ends_ci(const char* s, const char* suf) {
 void telemetry_record_fs_open(const char* win_path, const char* ps3_path, int ok, int is_loose, uint64_t size) {
     int log_miss = 0;
     int log_ok   = 0;
+    int log_full = 0;
     tlock();
     if (ok) {
         g_fs_stats.opens_ok++;
@@ -747,19 +785,26 @@ void telemetry_record_fs_open(const char* win_path, const char* ps3_path, int ok
     } else {
         g_fs_stats.opens_fail++;
         const char* key = win_path && win_path[0] ? win_path : (ps3_path ? ps3_path : "?");
-        int seen = 0;
-        for (uint32_t i = 0u; i < g_missing_count; i++) {
-            if (strcasecmp(g_missing_files[i], key) == 0) {
-                seen = 1;
-                break;
+        if (g_missing_count >= MAX_MISSING_FILES) {
+            /* Table full: do not re-log every attempt for paths that do not fit.
+             * Count the overflow for the snapshot and emit one notice. */
+            uint32_t ov = g_missing_overflow++;
+            if (ov == 0u) {
+                log_full = 1;
             }
-        }
-        if (!seen) {
-            if (g_missing_count < MAX_MISSING_FILES) {
+        } else {
+            int seen = 0;
+            for (uint32_t i = 0u; i < g_missing_count; i++) {
+                if (strcasecmp(g_missing_files[i], key) == 0) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen) {
                 snprintf(g_missing_files[g_missing_count++], sizeof(g_missing_files[0]), "%s", key);
+                log_miss = 1;
+                record_event_locked(USM_EV_FILE_MISS, 0u, 0u, key);
             }
-            log_miss = 1;
-            record_event_locked(USM_EV_FILE_MISS, 0u, 0u, key);
         }
     }
     tunlock();
@@ -774,6 +819,9 @@ void telemetry_record_fs_open(const char* win_path, const char* ps3_path, int ok
         telemetry_log("fs MISS (first): '%s' (resolved '%s')\n",
                       win_path ? win_path : "?",
                       ps3_path ? ps3_path : "?");
+    } else if (log_full) {
+        telemetry_log("fs MISS: missing-file table full (%u entries); further first-miss logs suppressed\n",
+                      (unsigned)MAX_MISSING_FILES);
     }
 }
 
@@ -941,7 +989,12 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
                       g_m10_sk_dvtx_last, g_m10_sk_vtx_last, me);
     }
 
-    telemetry_dump_snapshot(USM_DIAG_PATH, "HEARTBEAT");
+    /* The diag snapshot rebuilds 16 KB and rewrites a file under the telemetry
+     * mutex; do it on every early-boot heartbeat, then every other heartbeat
+     * (10 s steady state).  Crash/stall/shutdown paths always dump. */
+    if (hb_idx <= 6u || (hb_idx & 1u) == 0u) {
+        telemetry_dump_snapshot(USM_DIAG_PATH, "HEARTBEAT");
+    }
     if (hb_idx == 20u) {
         extern void win32_log_top_shims(void) __attribute__((weak));
         if (win32_log_top_shims) win32_log_top_shims();
@@ -1051,9 +1104,9 @@ void telemetry_dump_snapshot(const char* path, const char* reason) {
             uint64_t w_tb  = __atomic_load_n(&t->wait_since_tb, __ATOMIC_RELAXED);
             uint32_t w_h   = __atomic_load_n(&t->wait_handle, __ATOMIC_RELAXED);
             uint32_t w_tgt = __atomic_load_n(&t->wait_target, __ATOMIC_RELAXED);
-            uint32_t l_fn  = __atomic_load_n(&t->last_guest_fn, __ATOMIC_RELAXED);
-            uint32_t l_clr = __atomic_load_n(&t->last_caller, __ATOMIC_RELAXED);
-            const char* l_shim = __atomic_load_n(&t->last_shim_ptr, __ATOMIC_ACQUIRE);
+            uint32_t l_fn  = __atomic_load_n(&t->trace.last_guest_fn, __ATOMIC_RELAXED);
+            uint32_t l_clr = __atomic_load_n(&t->trace.last_caller, __ATOMIC_RELAXED);
+            const char* l_shim = __atomic_load_n(&t->trace.last_shim, __ATOMIC_ACQUIRE);
             uint64_t wms = (wk != USM_WAIT_NONE && w_tb)
                          ? ((now_tb - w_tb) / 79800ull) : 0ull;
             n = snprintf(snap + pos, cap - pos,
@@ -1096,7 +1149,9 @@ void telemetry_dump_snapshot(const char* path, const char* reason) {
 
     /* Missing files (up to 16) */
     if (pos + 64u < cap && g_missing_count > 0u) {
-        n = snprintf(snap + pos, cap - pos, "\n[MISSING FILES (%u)]\n", g_missing_count);
+        n = snprintf(snap + pos, cap - pos, "\n[MISSING FILES (%u, table full=%u, suppressed=%u)]\n",
+                     g_missing_count,
+                     (g_missing_count >= MAX_MISSING_FILES) ? 1u : 0u, g_missing_overflow);
         if (n > 0) pos += ((size_t)n < cap - pos) ? (size_t)n : (cap - pos - 1u);
         uint32_t show = g_missing_count < 16u ? g_missing_count : 16u;
         for (uint32_t i = 0u; i < show && pos + 110u < cap; i++) {
@@ -1134,9 +1189,8 @@ void telemetry_dump_snapshot(const char* path, const char* reason) {
         }
     }
 
-    if (g_log_fd >= 0) {
-        sysLv2FsFsync(g_log_fd);
-    }
+    /* No per-snapshot Fsync: the boot log is fsync'd once in telemetry_shutdown();
+     * snapshot files are closed (which flushes) by lv2_write_file_full(). */
     lv2_write_file_full(path ? path : USM_DIAG_PATH, snap, pos, 0);
     tunlock();
 }

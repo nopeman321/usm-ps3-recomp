@@ -98,6 +98,14 @@ void rc_st80(void* p, double v) {
 }
 
 void rc_fldcw(Ctx* c, uint16_t cw) {
+    /* Fast path: nearly every generated fldcw pair saves the control word and
+     * restores the same value it already had.  c->fcw is the last value applied
+     * on this PPU thread (one Ctx per thread), so an unchanged word needs neither
+     * an mtfsb/mtfsb0 pair nor the distinct-word log scan / atomic. */
+    uint16_t prev = c->fcw;
+    if (prev == cw) {
+        return;
+    }
     c->fcw = cw;
     unsigned rm = ((unsigned)cw >> 10) & 3u;
 
@@ -127,20 +135,26 @@ void rc_fldcw(Ctx* c, uint16_t cw) {
     fesetround(mode[rm]);
 #endif
 
-    /* Log each distinct x87 control word once (lock-free across PPU threads). */
+    /* Log each distinct x87 control word once (lock-free across PPU threads).
+     * The PC field (bits 8-9) is recorded but arithmetic is always performed in
+     * double (53-bit significand): true for the x87 default 0x027F and for any
+     * 24-bit/single setting this is more precise, never less. */
     static uint32_t seen[32];
     static uint32_t nseen = 0;
     uint32_t count = __atomic_load_n(&nseen, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < count && i < 32u; i++) {
+    if (count > 32u) count = 32u;
+    for (uint32_t i = 0; i < count; i++) {
         if (__atomic_load_n(&seen[i], __ATOMIC_RELAXED) == (uint32_t)cw) {
             return;
         }
     }
-    uint32_t idx = __atomic_fetch_add(&nseen, 1u, __ATOMIC_ACQ_REL);
-    if (idx < 32u) {
-        __atomic_store_n(&seen[idx], (uint32_t)cw, __ATOMIC_RELEASE);
-        rc_log("fldcw 0x%04x (rounding=%u, precision=%u)\n",
-               (unsigned)cw, rm, ((unsigned)cw >> 8) & 3u);
+    if (count < 32u) {
+        uint32_t idx = __atomic_fetch_add(&nseen, 1u, __ATOMIC_ACQ_REL);
+        if (idx < 32u) {
+            __atomic_store_n(&seen[idx], (uint32_t)cw, __ATOMIC_RELEASE);
+            rc_log("fldcw 0x%04x (rounding=%u, precision=%u; emulated=53-bit)\n",
+                   (unsigned)cw, rm, ((unsigned)cw >> 8) & 3u);
+        }
     }
 }
 
@@ -163,7 +177,18 @@ int64_t rc_fist64(f80 v) {
 f80 rc_frndint(f80 v) { return rint(v); }
 f80 rc_fsin(f80 v)    { return sin(v); }
 f80 rc_fcos(f80 v)    { return cos(v); }
-f80 rc_fsqrt(f80 v)   { return sqrt(v); }
+/* Inline the PPC double square root so the 838 lifted fsqrt sites do not go
+ * through libm's errno-setting sqrt() wrapper.  Uses the hardware default
+ * rounding; sqrt is correctly rounded for the active FPSCR RN mode. */
+f80 rc_fsqrt(f80 v) {
+#if defined(__PPC__) || defined(__powerpc__) || defined(__PPU__)
+    double r;
+    __asm__("fsqrt %0, %1" : "=f"(r) : "f"(v));
+    return r;
+#else
+    return sqrt(v);
+#endif
+}
 f80 rc_fptan(f80 v)   { return tan(v); }
 f80 rc_fpatan(f80 y, f80 x) { return atan2(y, x); }
 f80 rc_fyl2x(f80 y, f80 x)  { return y * log2(x); }

@@ -291,7 +291,8 @@ static void query_xmb_video(Ps3VideoInfo* out) {
  * ============================================================================ */
 
 #define MAX_CTX_THREADS 16
-#define NJMP            32
+#define RC_JMP_INIT_CAP 64u
+#define RC_JMP_MAX_CAP  4096u
 
 typedef struct ThreadCtxSlot {
     sys_ppu_thread_t tid;
@@ -306,9 +307,16 @@ static int           g_ctx_mutex_ok = 0;
 static uint32_t g_bootstrap_bump = (GUEST_IMAGE_SIZE + 0xFFFFu) & ~0xFFFFu;
 
 static uint32_t bootstrap_guest_alloc(uint32_t size) {
+    /* The bump starts just above the PE image inside g_mem_base and may use the
+     * whole reserved arena (g_mem_size), not a hard-coded 0x600000 ceiling that
+     * left only 64 KiB above the image for 512 KiB stacks. */
+    if (size > g_mem_size - 15u) {
+        boot_log("FATAL: bootstrap_guest_alloc(%u) exceeds arena (%u bytes)\n", size, g_mem_size);
+        sysProcessExit(1);
+    }
     uint32_t aligned = (size + 15u) & ~15u;
     uint32_t off = __atomic_fetch_add(&g_bootstrap_bump, aligned, __ATOMIC_ACQ_REL);
-    if (off + aligned > 0x00600000u || off + aligned > g_mem_size) {
+    if (aligned > g_mem_size || off > g_mem_size - aligned) {
         boot_log("FATAL: bootstrap_guest_alloc(%u) exceeded arena (%u bytes)\n", size, g_mem_size);
         sysProcessExit(1);
     }
@@ -353,14 +361,24 @@ __attribute__((weak)) Ctx* rc_ctx(void) {
             return found;
         }
     }
-    Ctx* c = create_thread_ctx(GUEST_MAIN_STACK_SIZE);
+    /* Pick a free slot BEFORE allocating a Ctx/guest stack: the old order leaked
+     * a Ctx + 512 KiB guest stack per call once all 16 slots were occupied. */
+    int slot = -1;
     for (int i = 0; i < MAX_CTX_THREADS; i++) {
         if (!g_ctx_slots[i].ctx) {
-            g_ctx_slots[i].tid = tid;
-            g_ctx_slots[i].ctx = c;
+            slot = i;
             break;
         }
     }
+    if (slot < 0) {
+        if (g_ctx_mutex_ok) sysMutexUnlock(g_ctx_mutex);
+        boot_log("FATAL: rc_ctx: all %d thread context slots are in use\n", MAX_CTX_THREADS);
+        sysProcessExit(1);
+        return NULL;
+    }
+    Ctx* c = create_thread_ctx(GUEST_MAIN_STACK_SIZE);
+    g_ctx_slots[slot].tid = tid;
+    g_ctx_slots[slot].ctx = c;
     if (g_ctx_mutex_ok) {
         sysMutexUnlock(g_ctx_mutex);
     }
@@ -383,26 +401,55 @@ __attribute__((weak)) void rc_native(Ctx* c, uint32_t target) {
 
 extern volatile const char* g_usm_last_shim;
 extern volatile uint32_t g_usm_shim_calls;
+/* Legacy shared diagnostics (read by debug_hud / win32_core).  The hot path no
+ * longer writes these per call; it updates the per-thread UsmThreadTrace slot
+ * (telemetry.h) instead.  g_usm_icall_count is refreshed by the watchdog from
+ * telemetry_get_call_summary(); g_usm_last_* are only written on the shim
+ * branch (where win32_core attributes unimplemented stubs). */
 volatile uint32_t g_usm_last_guest_fn = 0u;
 volatile uint32_t g_usm_last_caller   = 0u;
 volatile uint32_t g_usm_icall_count   = 0u;
+static volatile uint32_t g_usm_unreg_icalls = 0u;
 static volatile int g_logic_exited    = 0;
 
+static inline void usm_note_call(uint32_t target, uint32_t ret) {
+    UsmThreadTrace* tr = g_usm_tls_trace;
+    if (__builtin_expect(tr != NULL, 1)) {
+        tr->last_guest_fn = target;
+        tr->last_caller   = ret;
+        tr->call_count    = tr->call_count + 1u;
+    } else {
+        /* Unregistered PPU thread: keep a fallback activity counter. */
+        g_usm_unreg_icalls = g_usm_unreg_icalls + 1u;
+        g_usm_last_guest_fn = target;
+        g_usm_last_caller   = ret;
+    }
+}
+
 static inline rc_fn icall_resolve_fast(uint32_t target) {
-    if (__builtin_expect(!g_icall_override_active && target < SHIM_BASE && target != 0u, 1)) {
+    /* Acquire-load the override guard: handle_table publishes active=1 with
+     * RELEASE only after flushing the baseline fast cache (and flushes it before
+     * dropping active back to 0).  Acquire-loading addr and fn matches the
+     * fn-then-addr RELEASE publication / addr-then-fn invalidation protocol. */
+    if (__builtin_expect(__atomic_load_n(&g_icall_override_active, __ATOMIC_ACQUIRE) == 0u &&
+                         target < SHIM_BASE && target != 0u, 1)) {
         uint32_t fh = ((target >> 4) ^ (target >> 15)) & (USM_ICALL_FAST_SIZE - 1u);
-        if (g_icall_fast_cache[fh].addr == target) {
-            return g_icall_fast_cache[fh].fn;
+        if (__atomic_load_n(&g_icall_fast_cache[fh].addr, __ATOMIC_ACQUIRE) == target) {
+            rc_fn fn = __atomic_load_n(&g_icall_fast_cache[fh].fn, __ATOMIC_ACQUIRE);
+            if (__builtin_expect(fn != NULL, 1)) {
+                return fn;
+            }
         }
     }
     return icall_resolve(target);
 }
 
 __attribute__((weak)) void rc_call(Ctx* c, uint32_t target, uint32_t ret) {
-    g_usm_last_guest_fn = target;
-    g_usm_last_caller   = ret;
-    g_usm_icall_count++;
+    usm_note_call(target, ret);
     if (target >= SHIM_BASE && target < USM_ICALL_CALLBACK_BASE) {
+        /* win32_core attributes unimplemented stub hits from g_usm_last_caller. */
+        g_usm_last_guest_fn = target;
+        g_usm_last_caller   = ret;
         if (!usm_shim_dispatch(c, target)) {
             rc_native(c, target);
         }
@@ -419,11 +466,12 @@ __attribute__((weak)) void rc_call(Ctx* c, uint32_t target, uint32_t ret) {
 }
 
 __attribute__((weak)) void rc_tail(Ctx* c, uint32_t target) {
-    g_usm_last_guest_fn = target;
-    g_usm_icall_count++;
+    usm_note_call(target, 0u);
     if (target >= SHIM_BASE && target < USM_ICALL_CALLBACK_BASE) {
         uint32_t ra = LD32(c->esp);
         c->esp += 4u;
+        g_usm_last_guest_fn = target;
+        g_usm_last_caller   = ra;
         if (!usm_shim_dispatch(c, target)) {
             rc_native(c, target);
         }
@@ -435,9 +483,12 @@ __attribute__((weak)) void rc_tail(Ctx* c, uint32_t target) {
         f(c);
         return;
     }
+    /* CORE15: keep the return address on the guest stack while rc_native()
+     * reports it as the caller (rc_native reads LD32(c->esp)); pop afterwards
+     * so c->target is still consistent if the handler returns. */
     uint32_t ra = LD32(c->esp);
-    c->esp += 4u;
     rc_native(c, target);
+    c->esp += 4u;
     c->target = ra;
 }
 
@@ -460,27 +511,81 @@ __attribute__((weak)) void rc_trap(Ctx* c, uint32_t at, const char* why) {
 }
 
 /* Host-side setjmp/longjmp storage: rc_jmprec contains host jmp_buf and NEVER touches g_mem_base. */
+/* Open-addressing hash table keyed by the 32-bit guest jmp_buf address.  Live
+ * records are never evicted: the table grows (64 -> 128 -> ... -> 4096 slots)
+ * and the old allocation is released only after rehashing.  A record is reused
+ * only when the same jb key is seen again (repeated setjmp in the same frame or
+ * after a longjmp), which preserves repeated longjmp to the same live jmp_buf. */
+static inline uint32_t rc_jmp_hash(uint32_t jb) {
+    return (jb * 2654435761u) ^ (jb >> 16);
+}
+
+static int rc_jmp_table_grow(Ctx* c) {
+    uint32_t old_cap = c->jmp_cap;
+    uint32_t new_cap = old_cap ? (old_cap << 1) : RC_JMP_INIT_CAP;
+    if (new_cap > RC_JMP_MAX_CAP) new_cap = RC_JMP_MAX_CAP;
+    if (new_cap <= old_cap) return 0;
+    rc_jmprec* nt = (rc_jmprec*)calloc(new_cap, sizeof(rc_jmprec));
+    if (!nt) return 0;
+    uint32_t mask = new_cap - 1u;
+    for (uint32_t i = 0; i < old_cap; i++) {
+        rc_jmprec* old = &c->jmp[i];
+        if (old->jb == 0u) continue;
+        uint32_t h = rc_jmp_hash(old->jb);
+        for (uint32_t k = 0; k < new_cap; k++) {
+            rc_jmprec* dst = &nt[(h + k) & mask];
+            if (dst->jb == 0u) {
+                *dst = *old;
+                break;
+            }
+        }
+    }
+    free(c->jmp);
+    c->jmp = nt;
+    c->jmp_cap = new_cap;
+    return 1;
+}
+
 __attribute__((weak)) rc_jmprec* rc_setjmp_rec(Ctx* c, uint32_t jb) {
     if (!c->jmp) {
-        c->jmp = (rc_jmprec*)calloc(NJMP, sizeof(rc_jmprec));
+        c->jmp = (rc_jmprec*)calloc(RC_JMP_INIT_CAP, sizeof(rc_jmprec));
         if (!c->jmp) {
             rc_trap(c, jb, "out of host memory for rc_jmprec");
+            return NULL;
+        }
+        c->jmp_cap  = RC_JMP_INIT_CAP;
+        c->jmp_used = 0u;
+    }
+    for (;;) {
+        uint32_t cap  = c->jmp_cap;
+        uint32_t mask = cap - 1u;
+        uint32_t h    = rc_jmp_hash(jb);
+        uint32_t empty = UINT32_MAX;
+        for (uint32_t i = 0; i < cap; i++) {
+            rc_jmprec* r = &c->jmp[(h + i) & mask];
+            if (r->jb == jb) {
+                return r;
+            }
+            if (r->jb == 0u) {
+                empty = (h + i) & mask;
+                break;
+            }
+        }
+        if (empty != UINT32_MAX &&
+            ((c->jmp_used + 1u) * 2u <= cap || cap >= RC_JMP_MAX_CAP)) {
+            rc_jmprec* r = &c->jmp[empty];
+            memset(r, 0, sizeof(*r));
+            r->jb = jb;
+            c->jmp_used++;
+            return r;
+        }
+        /* Load factor >= 50% (or table completely full): grow.  Never evict a
+         * live record by index; fairness/correctness does not depend on hashes. */
+        if (!rc_jmp_table_grow(c)) {
+            rc_trap(c, jb, "rc_setjmp_rec table full / out of host memory");
+            return NULL;
         }
     }
-    rc_jmprec* free_slot = NULL;
-    for (int i = 0; i < NJMP; i++) {
-        if (c->jmp[i].jb == jb) {
-            return &c->jmp[i];
-        }
-        if (c->jmp[i].jb == 0u && !free_slot) {
-            free_slot = &c->jmp[i];
-        }
-    }
-    if (!free_slot) {
-        free_slot = &c->jmp[jb % NJMP];
-    }
-    free_slot->jb = jb;
-    return free_slot;
 }
 
 __attribute__((weak)) void rc_setjmp_save(Ctx* c, rc_jmprec* r) {
@@ -490,11 +595,17 @@ __attribute__((weak)) void rc_setjmp_save(Ctx* c, rc_jmprec* r) {
 
 __attribute__((weak)) int rc_longjmp(uint32_t jb, int v) {
     Ctx* c = rc_ctx();
-    if (!c->jmp) {
+    if (!c->jmp || c->jmp_cap == 0u || jb == 0u) {
         return 0;
     }
-    for (int i = 0; i < NJMP; i++) {
-        rc_jmprec* r = &c->jmp[i];
+    uint32_t cap  = c->jmp_cap;
+    uint32_t mask = cap - 1u;
+    uint32_t h    = rc_jmp_hash(jb);
+    for (uint32_t i = 0; i < cap; i++) {
+        rc_jmprec* r = &c->jmp[(h + i) & mask];
+        if (r->jb == 0u) {
+            break;
+        }
         if (r->jb != jb || r->regs[4] < c->esp) {
             continue;
         }
@@ -568,7 +679,9 @@ static uint32_t load_usm_pe(void) {
     }
 
     uint32_t pe = pe_rd32_le(file + 0x3cu);
-    if (pe + 0x100u > fsize || file[pe] != 'P' || file[pe + 1u] != 'E') {
+    /* 64-bit bounds first: "pe + 0x100u" wrapped for pe >= 0xFFFFFF00 and let a
+     * malformed e_lfanew slip through to out-of-bounds reads on the host. */
+    if ((uint64_t)pe + 0x100ull > fsize || file[pe] != 'P' || file[pe + 1u] != 'E') {
         boot_log("loader: invalid PE signature at 0x%x\n", pe);
         free(file);
         return 0u;
@@ -604,7 +717,9 @@ static uint32_t load_usm_pe(void) {
         uint32_t raw   = pe_rd32_le(sh + 16u);
         uint32_t off   = pe_rd32_le(sh + 20u);
         uint32_t copy  = raw < vsize ? raw : vsize;
-        if (va + copy <= img_size && off + copy <= fsize) {
+        /* Compare in 64-bit: va+copy / off+copy wrapped in 32-bit arithmetic. */
+        if ((uint64_t)va + (uint64_t)copy <= (uint64_t)img_size &&
+            (uint64_t)off + (uint64_t)copy <= fsize) {
             memcpy(g_mem_base + va, file + off, copy);
         }
     }
@@ -744,13 +859,24 @@ static void logic_thread_entry(void* arg) {
 
 static volatile int g_exit_requested = 0;
 volatile int        g_usm_xmb_open   = 0;
+/* DRAW_BEGIN/END and MENU_OPEN/CLOSE are independent, overlapping pairs; a
+ * single boolean cleared by the first END event reopened the watchdog early. */
+static volatile int g_usm_draw_active = 0;
+static volatile int g_usm_menu_active = 0;
 static volatile uint32_t g_exit_events_blocked = 0u;
 
+static void usm_xmb_refresh(void) {
+    int open = __atomic_load_n(&g_usm_draw_active, __ATOMIC_ACQUIRE) ||
+               __atomic_load_n(&g_usm_menu_active, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&g_usm_xmb_open, open ? 1 : 0, __ATOMIC_RELEASE);
+}
+
 /* Polled by the d3d9 RSX shim on the guest thread that calls Device::Present.
- * This is deliberately the only place that performs the final process exit:
- * sysProcessExit(0) from the PPU main thread freezes VSH on this PS3HEN
- * console, while the same call from the recompiled logic thread (the path the
- * game's own CRT exit already uses) returns to the XMB cleanly. */
+ * That guest-thread exit (the path the game's own CRT exit already uses) is the
+ * primary Home->Quit path; exiting from PPU thread 0 while RSX/audio threads are
+ * live froze VSH on this PS3HEN console (USM000012/013/014).  main() therefore
+ * only falls back to stopping those threads and calling sysProcessExit(0) when
+ * no guest progress/Present occurs for 5 s after the exit request. */
 int usm_home_exit_pending(void) {
     return __atomic_load_n(&g_exit_requested, __ATOMIC_ACQUIRE);
 }
@@ -772,11 +898,37 @@ static void sysutil_event_cb(u64 status, u64 param, void* usrdata) {
             return;
         }
         __atomic_store_n(&g_exit_requested, 1, __ATOMIC_RELEASE);
-    } else if (status == SYSUTIL_DRAW_BEGIN || status == SYSUTIL_MENU_OPEN) {
-        __atomic_store_n(&g_usm_xmb_open, 1, __ATOMIC_RELEASE);
-    } else if (status == SYSUTIL_DRAW_END || status == SYSUTIL_MENU_CLOSE) {
-        __atomic_store_n(&g_usm_xmb_open, 0, __ATOMIC_RELEASE);
+    } else if (status == SYSUTIL_DRAW_BEGIN) {
+        __atomic_store_n(&g_usm_draw_active, 1, __ATOMIC_RELEASE);
+        usm_xmb_refresh();
+    } else if (status == SYSUTIL_DRAW_END) {
+        __atomic_store_n(&g_usm_draw_active, 0, __ATOMIC_RELEASE);
+        usm_xmb_refresh();
+    } else if (status == SYSUTIL_MENU_OPEN) {
+        __atomic_store_n(&g_usm_menu_active, 1, __ATOMIC_RELEASE);
+        usm_xmb_refresh();
+    } else if (status == SYSUTIL_MENU_CLOSE) {
+        __atomic_store_n(&g_usm_menu_active, 0, __ATOMIC_RELEASE);
+        usm_xmb_refresh();
     }
+}
+
+/* Fatal startup error: dump diagnostics, stop every subsystem, exit non-zero.
+ * Never fall through to the normal M0/clean path (which exits 0). */
+static void startup_fail_exit(const char* reason) {
+    telemetry_dump_snapshot("/dev_hdd0/tmp/usm_crash.txt", reason);
+    dsound_spu_shutdown();
+    d3d9_rsx_shutdown();
+    dinput_ds3_shutdown();
+    icall_shutdown();
+    handle_table_shutdown();
+    release_guest_arena();
+    if (g_ctx_mutex_ok) {
+        sysMutexDestroy(g_ctx_mutex);
+    }
+    sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0);
+    telemetry_shutdown();
+    sysProcessExit(1);
 }
 
 int main(int argc, char* argv[]) {
@@ -791,7 +943,7 @@ int main(int argc, char* argv[]) {
     boot_log("build: timestamp=%s\n", USM_BUILD_TIMESTAMP);
     boot_log("home: clean XMB exit by PS/Home %s\n", telemetry_is_home_guard_enabled()
              ? "SUPPRESSED by opt-in home_guard=1 (diagnostic only)"
-             : "ENABLED (SYSUTIL_EXIT_GAME -> Device::Present guest thread -> telemetry_shutdown + sysProcessExit(0))");
+             : "ENABLED (SYSUTIL_EXIT_GAME -> Device::Present guest thread; main watchdog owns a 5 s no-progress fallback)");
 
     sys_ppu_thread_t main_tid = 0;
     sysThreadGetId(&main_tid);
@@ -858,7 +1010,15 @@ int main(int argc, char* argv[]) {
         boot_log("win32: bound %u PE32 IAT entries at 0x%08x\n", bound, GUEST_BASE);
     }
 
-    if (entry != 0u && rc_count > 0u && icall_resolve(entry) != NULL) {
+    if (entry != 0u) {
+        /* A loaded USM.exe must resolve to a recompiled entry point.  Failing
+         * that is a fatal startup error (exit 1), not M0 bootstrap mode. */
+        if (rc_count == 0u || icall_resolve(entry) == NULL) {
+            boot_log("FATAL: recompiled entry point 0x%08x unresolved (rc_count=%u)\n",
+                     entry, (unsigned)rc_count);
+            startup_fail_exit("ENTRY_UNRESOLVED");
+            return 1;
+        }
         sys_ppu_thread_t logic_tid = 0;
         s32 rc = sysThreadCreate(
             &logic_tid,
@@ -869,104 +1029,150 @@ int main(int argc, char* argv[]) {
             THREAD_JOINABLE,
             "usm_logic"
         );
-        if (rc == 0) {
-            uint32_t hb = 0u;
-            uint32_t tick_500ms = 0u;
-            uint32_t prev_icalls = 0u;
-            uint32_t prev_shims  = 0u;
-            uint32_t prev_frames = 0u;
-            uint32_t no_activity_ticks = 0u;
-            uint32_t no_frame_ticks    = 0u;
-            int      stall_reported    = 0;
+        if (rc != 0) {
+            boot_log("FATAL: sysThreadCreate(usm_logic) failed: 0x%08x\n", (unsigned)rc);
+            startup_fail_exit("LOGIC_THREAD_CREATE_FAILED");
+            return 1;
+        }
 
-            uint32_t sub_25ms = 0u;
-            while (!g_logic_exited && !__atomic_load_n(&g_exit_requested, __ATOMIC_ACQUIRE)) {
+        uint32_t hb = 0u;
+        uint32_t tick_500ms = 0u;
+        uint32_t prev_icalls = 0u;
+        uint32_t prev_shims  = 0u;
+        uint32_t prev_frames = 0u;
+        uint32_t no_activity_ticks = 0u;
+        uint32_t no_frame_ticks    = 0u;
+        int      stall_reported    = 0;
+
+        uint32_t sub_25ms = 0u;
+        while (!g_logic_exited && !__atomic_load_n(&g_exit_requested, __ATOMIC_ACQUIRE)) {
+            usleep(25000);
+            sysUtilCheckCallback();
+            if (g_logic_exited || __atomic_load_n(&g_exit_requested, __ATOMIC_ACQUIRE)) break;
+            sub_25ms++;
+            if (sub_25ms < 20u) continue;
+            sub_25ms = 0u;
+            tick_500ms++;
+
+            uint32_t cur_icalls = 0u, cur_last_fn = 0u, cur_last_caller = 0u;
+            telemetry_get_call_summary(&cur_icalls, &cur_last_fn, &cur_last_caller);
+            cur_icalls += __atomic_load_n(&g_usm_unreg_icalls, __ATOMIC_RELAXED);
+            /* Publish the legacy total for debug_hud / external diagnostics. */
+            g_usm_icall_count = cur_icalls;
+            if (cur_last_fn == 0u) {
+                cur_last_fn = g_usm_last_guest_fn;
+                cur_last_caller = g_usm_last_caller;
+            }
+            uint32_t cur_shims  = __atomic_load_n(&g_usm_shim_calls, __ATOMIC_RELAXED);
+            uint32_t cur_frames = d3d9_rsx_get_frame_count();
+
+            if (cur_icalls == prev_icalls && cur_shims == prev_shims && cur_frames == prev_frames) {
+                no_activity_ticks++;
+            } else {
+                no_activity_ticks = 0u;
+                if (stall_reported) {
+                    boot_log("watchdog: activity resumed (ic=%u sh=%u frames=%u)\n",
+                             cur_icalls, cur_shims, cur_frames);
+                    stall_reported = 0;
+                }
+            }
+
+            UsmBootPhase ph = telemetry_get_phase();
+            if (ph >= USM_PHASE_D3D9_CREATE && cur_frames == prev_frames) {
+                no_frame_ticks++;
+            } else {
+                no_frame_ticks = 0u;
+            }
+
+            prev_icalls = cur_icalls;
+            prev_shims  = cur_shims;
+            prev_frames = cur_frames;
+
+            if (__atomic_load_n(&g_usm_xmb_open, __ATOMIC_ACQUIRE)) {
+                no_activity_ticks = 0u;
+                no_frame_ticks    = 0u;
+                prev_icalls       = cur_icalls;
+                prev_shims        = cur_shims;
+                prev_frames       = cur_frames;
+                continue;
+            }
+
+            /* Stall / deadlock detector: 5s complete freeze or 10s frame freeze after D3D9 init */
+            if (!stall_reported &&
+                (no_activity_ticks >= 10u || no_frame_ticks >= 20u)) {
+                uint32_t stall_s = (no_activity_ticks >= 10u) ? (no_activity_ticks / 2u)
+                                                              : (no_frame_ticks / 2u);
+                telemetry_on_stall(stall_s, cur_icalls, cur_shims,
+                                   cur_last_fn, cur_last_caller,
+                                   (const char*)g_usm_last_shim);
+                stall_reported = 1;
+            }
+
+            /* Fast 1s cadence during early boot (first 10s / pre-RUNNING), 5s steady-state */
+            uint32_t interval_ticks = (hb < 10u || ph < USM_PHASE_RUNNING) ? 2u : 10u;
+            if ((tick_500ms % interval_ticks) == 0u) {
+                hb++;
+                telemetry_emit_heartbeat(hb, cur_icalls, cur_shims,
+                                         cur_last_fn, cur_last_caller,
+                                         (const char*)g_usm_last_shim);
+            }
+        }
+
+        if (!__atomic_load_n(&g_logic_exited, __ATOMIC_ACQUIRE)) {
+            /* PS/Home -> Quit.  Primary path: the recompiled "usm_logic" thread
+             * polls usm_home_exit_pending() inside Device::Present and runs the
+             * game's CRT-style exit (stops audio/pad/render, then sysProcessExit).
+             * Keep servicing sysutil callbacks while we wait, and bound the wait:
+             * if the guest produces no call/shim/frame progress for 5 s (boot,
+             * loading, no Present, stuck guest), stop the host threads from here
+             * and exit.  Exiting from PPU thread 0 with live RSX/audio threads
+             * froze VSH in USM000012/013/014, so this is only the last resort and
+             * only after the shutdown helpers have quiesced those threads. */
+            boot_log("home: SYSUTIL_EXIT_GAME received; waiting for guest Present thread to exit cleanly\n");
+            uint32_t wait_ms = 0u, idle_ms = 0u;
+            uint32_t w_frames = d3d9_rsx_get_frame_count();
+            uint32_t w_icalls = 0u, w_fn = 0u, w_caller = 0u;
+            telemetry_get_call_summary(&w_icalls, &w_fn, &w_caller);
+            w_icalls += __atomic_load_n(&g_usm_unreg_icalls, __ATOMIC_RELAXED);
+            uint32_t w_shims = __atomic_load_n(&g_usm_shim_calls, __ATOMIC_RELAXED);
+            while (!__atomic_load_n(&g_logic_exited, __ATOMIC_ACQUIRE)) {
                 usleep(25000);
                 sysUtilCheckCallback();
-                if (g_logic_exited || __atomic_load_n(&g_exit_requested, __ATOMIC_ACQUIRE)) break;
-                sub_25ms++;
-                if (sub_25ms < 20u) continue;
-                sub_25ms = 0u;
-                tick_500ms++;
-
-                uint32_t cur_icalls = __atomic_load_n(&g_usm_icall_count, __ATOMIC_RELAXED);
-                uint32_t cur_shims  = __atomic_load_n(&g_usm_shim_calls, __ATOMIC_RELAXED);
-                uint32_t cur_frames = d3d9_rsx_get_frame_count();
-
-                if (cur_icalls == prev_icalls && cur_shims == prev_shims && cur_frames == prev_frames) {
-                    no_activity_ticks++;
+                wait_ms += 25u;
+                if (__atomic_load_n(&g_logic_exited, __ATOMIC_ACQUIRE)) break;
+                uint32_t f2 = d3d9_rsx_get_frame_count();
+                uint32_t i2 = 0u, fn2 = 0u, clr2 = 0u;
+                telemetry_get_call_summary(&i2, &fn2, &clr2);
+                i2 += __atomic_load_n(&g_usm_unreg_icalls, __ATOMIC_RELAXED);
+                uint32_t s2 = __atomic_load_n(&g_usm_shim_calls, __ATOMIC_RELAXED);
+                if (f2 != w_frames || i2 != w_icalls || s2 != w_shims) {
+                    idle_ms = 0u;
                 } else {
-                    no_activity_ticks = 0u;
-                    if (stall_reported) {
-                        boot_log("watchdog: activity resumed (ic=%u sh=%u frames=%u)\n",
-                                 cur_icalls, cur_shims, cur_frames);
-                        stall_reported = 0;
-                    }
+                    idle_ms += 25u;
                 }
-
-                UsmBootPhase ph = telemetry_get_phase();
-                if (ph >= USM_PHASE_D3D9_CREATE && cur_frames == prev_frames) {
-                    no_frame_ticks++;
-                } else {
-                    no_frame_ticks = 0u;
-                }
-
-                prev_icalls = cur_icalls;
-                prev_shims  = cur_shims;
-                prev_frames = cur_frames;
-
-                if (__atomic_load_n(&g_usm_xmb_open, __ATOMIC_ACQUIRE)) {
-                    no_activity_ticks = 0u;
-                    no_frame_ticks    = 0u;
-                    prev_icalls       = cur_icalls;
-                    prev_shims        = cur_shims;
-                    prev_frames       = cur_frames;
-                    continue;
-                }
-
-                /* Stall / deadlock detector: 5s complete freeze or 10s frame freeze after D3D9 init */
-                if (!stall_reported &&
-                    (no_activity_ticks >= 10u || no_frame_ticks >= 20u)) {
-                    uint32_t stall_s = (no_activity_ticks >= 10u) ? (no_activity_ticks / 2u)
-                                                                  : (no_frame_ticks / 2u);
-                    telemetry_on_stall(stall_s, cur_icalls, cur_shims,
-                                       g_usm_last_guest_fn, g_usm_last_caller,
-                                       (const char*)g_usm_last_shim);
-                    stall_reported = 1;
-                }
-
-                /* Fast 1s cadence during early boot (first 10s / pre-RUNNING), 5s steady-state */
-                uint32_t interval_ticks = (hb < 10u || ph < USM_PHASE_RUNNING) ? 2u : 10u;
-                if ((tick_500ms % interval_ticks) == 0u) {
-                    hb++;
-                    telemetry_emit_heartbeat(hb, cur_icalls, cur_shims,
-                                             g_usm_last_guest_fn, g_usm_last_caller,
-                                             (const char*)g_usm_last_shim);
-                }
+                w_frames = f2; w_icalls = i2; w_shims = s2;
+                if (idle_ms >= 5000u) break;
             }
-            if (g_logic_exited) {
-                u64 retval = 0;
-                sysThreadJoin(logic_tid, &retval);
-            } else {
-                /* PS/Home -> Quit. Do NOT call sysProcessExit(0) here: main is
-                 * PPU thread 0 and exiting from it while RSX/audio threads are
-                 * live froze VSH in USM000012/013/014. The recompiled "usm_logic"
-                 * thread polls usm_home_exit_pending() inside Device::Present
-                 * (including while the PS overlay is open) and performs the
-                 * CRT-style exit: telemetry_shutdown(); sysProcessExit(0). */
-                boot_log("home: SYSUTIL_EXIT_GAME received; main yields, guest Present thread will exit cleanly to XMB\n");
-                for (;;) {
-                    usleep(10000);
-                }
+            if (!__atomic_load_n(&g_logic_exited, __ATOMIC_ACQUIRE)) {
+                boot_log("home: no guest progress for %u ms (waited %u ms); stopping host subsystems and exiting\n",
+                         idle_ms, wait_ms);
+                dsound_spu_shutdown();
+                d3d9_rsx_shutdown();
+                dinput_ds3_shutdown();
+                sysUtilUnregisterCallback(SYSUTIL_EVENT_SLOT0);
+                telemetry_shutdown();
+                sysProcessExit(0);
+                return 0;
             }
-        } else {
-            boot_log("FATAL: sysThreadCreate(usm_logic) failed: 0x%08x\n", (unsigned)rc);
+        }
+        if (__atomic_load_n(&g_logic_exited, __ATOMIC_ACQUIRE)) {
+            u64 retval = 0;
+            sysThreadJoin(logic_tid, &retval);
         }
     } else {
         boot_log("M0_BOOT_OK: core memory, endianness, video (%ux%u), handle_table and icall verified\n",
                  vinfo.width, vinfo.height);
     }
-
     /* Normal path only: usm_logic returned by itself, so the render thread is
      * quiescent and its queue can be joined safely. */
     dsound_spu_shutdown();

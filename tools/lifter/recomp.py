@@ -1187,8 +1187,11 @@ def main():
 
     code_ranges = []
     standalone_only = set()
-    for old in glob.glob(os.path.join(out, 'recomp_[0-9][0-9][0-9].c')):
-        os.remove(old)
+    # Remove every previously generated TU, including recomp_1000.c and above
+    # when RC_FUNCS_PER_TU is lowered (the Makefile globs recomp_*.c).
+    for old in sorted(glob.glob(os.path.join(out, 'recomp_[0-9][0-9][0-9]*.c'))):
+        if re.fullmatch(r'recomp_[0-9]{3,}\.c', os.path.basename(old)):
+            os.remove(old)
 
     tu_count = 0
     for n in range(0, len(addrs), per):

@@ -220,9 +220,26 @@ const char* telemetry_phase_name(UsmBootPhase phase);
 void telemetry_record_event(UsmTelemEventKind kind, uint32_t addr, uint32_t caller, const char* tag);
 
 /* Per-thread tracking */
+/* Lock-free per-thread call trace.  Each PPU thread owns one slot and writes
+ * only its own cache line from the generated indirect-call path (main.c
+ * usm_note_call); the watchdog reads all slots with atomic loads.  This
+ * replaces the shared volatile g_usm_last_* / g_usm_icall_count stores that
+ * every indirect call used to perform. */
+typedef struct UsmThreadTrace {
+    volatile uint32_t call_count;
+    volatile uint32_t last_guest_fn;
+    volatile uint32_t last_caller;
+    const char* last_shim;
+} UsmThreadTrace;
+
+extern __thread UsmThreadTrace* g_usm_tls_trace;
+
 void telemetry_thread_register(sys_ppu_thread_t ppu_tid, uint32_t win32_tid, const char* role, uint32_t entry_addr);
 void telemetry_thread_unregister(sys_ppu_thread_t ppu_tid);
 void telemetry_thread_set_call(uint32_t guest_fn, uint32_t caller, const char* shim_name);
+/* Sum per-thread call counters (monotonic across thread exit) and return the
+ * most recently active thread's guest function / caller. */
+void telemetry_get_call_summary(uint32_t* out_icalls, uint32_t* out_last_fn, uint32_t* out_last_caller);
 void telemetry_thread_enter_wait(UsmWaitKind kind, uint32_t target_addr, uint32_t handle, const char* label);
 void telemetry_thread_leave_wait(void);
 

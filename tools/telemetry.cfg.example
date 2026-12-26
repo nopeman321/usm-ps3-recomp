@@ -1,33 +1,37 @@
 # USM-PS3 Hardware Telemetry Configuration
 # Copy to /dev_hdd0/game/USM000001/USRDIR/telemetry.cfg
-# or      /dev_hdd0/tmp/usm_telemetry.cfg
-
-# On-screen debug HUD (1 = enabled at boot, 0 = hidden; toggle anytime with SELECT + L3)
+#     or /dev_hdd0/tmp/usm_telemetry.cfg (tmp keys override USRDIR keys).
+# The game parses only the first 8192 bytes (source/telemetry.c: buf[8193]), so
+# ALL active keys come first; reference comments follow below them.
+# Keep new keys above the reference block (ideally within the first 1023 bytes
+# as well, for older parsers).
 hud=1
-
-# Live LAN UDP log & heartbeat streaming (0 = off to save ~2-3 MB XDR, 1 = enabled)
 udp=0
 udp_ip=255.255.255.255
 udp_port=9999
-
-# Log every successful CreateFile open (0 = key files/mods + first-hit misses only, 1 = all)
 verbose_fs=0
-
-# Optional Home/exit guard for diagnostic runs only.
-# 0 (default) = PS/Home -> Quit returns cleanly to XMB (SYSUTIL_EXIT_GAME is
-#               honoured; audio/input stop and sysProcessExit(0) releases RSX).
-# 1           = ignore SYSUTIL_EXIT_GAME so accidental PS/Home presses do not
-#               interrupt the test (you must then close via the game/console).
-# The firmware-drawn PS overlay itself is always outside app control.
 home_guard=0
-
-# --- Diagnostic RSX ROP overrides (E4; diagnostic shim only, default OFF) ---
-# Scope: only Mode 0 draws (game scene pass, u_ps_ctrl.x == 0). Depth test/write,
-# depth func, stencil and color mask are never altered. With both set to 0 the
-# shim executes the exact original state path and logs identically.
-# rsx_diag_alpha_test_off=1 : force RSX alpha test OFF (keeps blend as-is).   [E4 variant B]
-# rsx_diag_blend_off=1      : force RSX blend OFF (source written unchanged,   [E4 variant C]
-#                             equivalent to ONE/ZERO). Use together with alpha_test_off.
-# Never enable in a non-diagnostic build; leave both at 0 for normal runs.
 rsx_diag_alpha_test_off=0
 rsx_diag_blend_off=0
+
+# ---- Reference (comments only below this line) ----
+# hud: on-screen debug HUD (1 = enabled at boot, 0 = hidden; toggle with SELECT+L3)
+# udp / udp_ip / udp_port: live LAN UDP log & heartbeat streaming (udp=0 saves
+#   ~2-3 MB XDR; 0 = off, 1 = enabled; use your PC's LAN IP or 255.255.255.255
+#   and tools/telemetry_listen.py)
+# verbose_fs: log every successful CreateFile open (0 = key files/mods +
+#   first-hit misses only, 1 = all)
+# home_guard: 0 (default) = PS/Home -> Quit returns cleanly to XMB
+#   (SYSUTIL_EXIT_GAME is honoured; audio/input stop and sysProcessExit(0)
+#   releases RSX). 1 = ignore SYSUTIL_EXIT_GAME so accidental PS/Home presses
+#   do not interrupt the test (you must then close via the game/console). The
+#   firmware-drawn PS overlay itself is always outside app control.
+# rsx_diag_alpha_test_off / rsx_diag_blend_off: diagnostic RSX ROP overrides
+#   (E4; diagnostic shim only, default OFF). Scope: only Mode 0 draws (game
+#   scene pass, u_ps_ctrl.x == 0); depth test/write, depth func, stencil and
+#   color mask are never altered. With both set to 0 the shim executes the
+#   exact original state path and logs identically.
+#   rsx_diag_alpha_test_off=1: force RSX alpha test OFF (keeps blend as-is)  [E4 variant B]
+#   rsx_diag_blend_off=1: force RSX blend OFF (source written unchanged,
+#   equivalent to ONE/ZERO); use together with alpha_test_off          [E4 variant C]
+#   Never enable in a non-diagnostic build; leave both at 0 for normal runs.

@@ -13,8 +13,10 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, r"C:\Users\Juanjo\.dsh\script-progress")
-from progress import Progress
+try:  # optional author-side helper; fallback keeps the script self-contained
+    from progress import Progress
+except ImportError:
+    from progress_compat import Progress
 
 import rpcs3_worker as w
 

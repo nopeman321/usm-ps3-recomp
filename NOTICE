@@ -1,0 +1,72 @@
+USM-PS3 Recomp — NOTICE / Attributions
+======================================
+
+Copyright (c) 2026 nopeman321 (https://github.com/nopeman321/usm-ps3-recomp)
+and contributors.
+
+License
+-------
+Original source code and documentation in this repository are released under
+the MIT License (see LICENSE). Third-party material and upstream-derived work
+remain subject to their own authors' rights, as described below. This notice
+is not legal advice.
+
+Upstream projects: status verified on 2026-12-25
+------------------------------------------------
+* boomannotjeff/usm_vita — https://github.com/boomannotjeff/usm_vita
+  tools/lifter/recomp.py is adapted from this project: its module docstring
+  lists the changes made here (fabs() instead of __builtin_fabsl(),
+  Big-Endian locked xchg via rc_xchg32(), the RC_SETJMP setjmp bridge, and
+  output partitioned into ~200 translation units).
+  License status observed on 2026-12-25: NO license declared. GitHub API
+  GET /repos/boomannotjeff/usm_vita returned license=null, GET /license
+  returned 404, GET /repos/boomannotjeff/usm_vita/license returned 404, and
+  raw .../main/LICENSE returned 404. A recursive git-tree listing found no
+  LICENSE, COPYING or NOTICE file except vendor/ffmpeg/COPYING.LGPLv2.1 for
+  the vendored FFmpeg. The upstream README does not state a license. Credit
+  for the original static-recompilation pipeline and ideas belongs to its
+  authors.
+* the-deshpande/usm_switch — https://github.com/the-deshpande/usm_switch
+  Consulted for comparison; its README credits usm_vita for the x86-to-C
+  recompilation pipeline, control-flow-graph analysis and D3D translation
+  research. License status observed on 2026-12-25: NO license declared (API
+  license=null, /license 404, raw LICENSE 404; no LICENSE/COPYING/NOTICE in
+  the tree apart from vendored FFmpeg). No code from usm_switch is
+  intentionally copied here; credit is given for the shared lineage of the
+  approach.
+
+What this means
+---------------
+Because the upstream repositories published no license terms when checked,
+this repository does not claim to relicense upstream-derived material. The
+MIT license covers the original work of this repository only and is not a
+grant of rights to any upstream code. Anyone reusing tools/lifter/recomp.py or
+other upstream-derived parts should obtain permission from the upstream
+authors or comply with whatever terms they publish later. If an upstream
+license is added or clarified, that license governs the adapted portions.
+
+Original project content
+------------------------
+* Build system, shims, recompilation runtime, telemetry, RSX-loop tools and
+  documentation were written for this project by nopeman321 and contributors.
+* tools/lifter/*.txt and tools/lifter/data/*.txt are address/symbol analysis
+  configuration lists for the user's own copy of the game; they contain no
+  game code or assets.
+* No game binaries, data files, PKGs with proprietary content, or artwork are
+  distributed in this repository. Ultimate Spider-Man (2005) and its
+  characters are trademarks of their respective owners; this is an
+  unofficial fan recompilation, not affiliated with or endorsed by them.
+
+Third-party tools (NOT redistributed in this repository)
+--------------------------------------------------------
+* RPCS3 emulator (GPLv2) — cloned locally by the benchmark harness; not
+  bundled.
+* PSL1GHT / ps3dev toolchain and the ghcr.io/altps3/ps3dev image (their own
+  licenses) — used inside Docker; not bundled.
+* NVIDIA Cg Toolkit 3.1 (proprietary NVIDIA license) — downloaded and
+  checksum-verified when building tools/docker/Dockerfile; not redistributed
+  here. The base image and Cg tarball are pinned by digest / SHA-256.
+* Python packages listed in tools/requirements.txt (psutil, Pillow,
+  cryptography, capstone) — installed by the user under their own licenses;
+  only the Python standard library is required inside the build container for
+  the package counter.

@@ -520,6 +520,10 @@ static uint32_t         g_tls_bitmap_hi = 0u;
 static uint32_t         g_next_win32_tid = 100u;
 static sys_mutex_t      g_thread_tbl_mutex;
 static int              g_thread_tbl_ready = 0;
+/* WIN19: hot-path cache of this host thread's state.  A Win32 thread slot is
+ * owned by exactly one PPU thread and is never reused by another PPU thread,
+ * so the pointer stays valid until the owning host thread exits. */
+static __thread Win32ThreadState* g_tls_thread_state = NULL;
 
 static void thread_tbl_init(void) {
     if (g_thread_tbl_ready) {
@@ -533,6 +537,12 @@ static void thread_tbl_init(void) {
 }
 
 static Win32ThreadState* get_current_thread_state(void) {
+    if (__builtin_expect(g_thread_tbl_ready != 0, 1)) {
+        Win32ThreadState* self = g_tls_thread_state;
+        if (__builtin_expect(self != NULL, 1)) {
+            return self;
+        }
+    }
     if (!g_thread_tbl_ready) {
         thread_tbl_init();
     }
@@ -543,6 +553,7 @@ static Win32ThreadState* get_current_thread_state(void) {
     for (int i = 0; i < MAX_PPU_THREADS; i++) {
         if (g_threads[i].in_use && g_threads[i].tid == tid) {
             Win32ThreadState* st = &g_threads[i];
+            g_tls_thread_state = st;
             sysMutexUnlock(g_thread_tbl_mutex);
             return st;
         }
@@ -600,6 +611,7 @@ static Win32ThreadState* get_current_thread_state(void) {
     rc_fldcw(c, 0x027Fu);
     rc_tls_init(c);
 
+    g_tls_thread_state = st;
     sysMutexUnlock(g_thread_tbl_mutex);
     return st;
 }
@@ -716,6 +728,7 @@ uint32_t win32_shim_new(const char* name, usm_shim_fn fn, int pops) {
 
 volatile const char* g_usm_last_shim = "none";
 volatile uint32_t g_usm_shim_calls = 0u;
+static void win32_thread_checkpoint(void);
 
 /* Strong override of main.c's weak usm_shim_dispatch(). */
 int usm_shim_dispatch(Ctx* c, uint32_t target) {
@@ -726,6 +739,8 @@ int usm_shim_dispatch(Ctx* c, uint32_t target) {
     if (__builtin_expect(idx >= g_nshims, 0)) {
         return 0;
     }
+    /* WIN9: cooperative suspend/terminate takes effect at shim boundaries. */
+    win32_thread_checkpoint();
     ShimSlot* s = &g_shims[idx];
     g_usm_last_shim = s->name;
     g_usm_shim_calls++;
@@ -846,6 +861,7 @@ uint32_t win32_bind_pe_imports(uint32_t image_base) {
  * ============================================================================ */
 
 typedef struct Win32CriticalSection {
+    UsmRefHeader     hdr;      /* MUST be first: refcounted via handle_table (WIN2) */
     sys_mutex_t      mutex;
     sys_cond_t       cond;
     uint64_t         owner;
@@ -854,6 +870,7 @@ typedef struct Win32CriticalSection {
 } Win32CriticalSection;
 
 typedef struct Win32SyncObj {
+    UsmRefHeader     hdr;      /* MUST be first: refcounted via handle_table (WIN2) */
     UsmHandleType    type;
     sys_mutex_t      mutex;
     sys_cond_t       cond;
@@ -863,10 +880,13 @@ typedef struct Win32SyncObj {
     int32_t          sem_max;
     sys_ppu_thread_t owner;
     uint32_t         owner_depth;
+    uint32_t         pulse_gen;    /* bumped by PulseEvent (WIN7) */
+    uint32_t         pulse_budget; /* remaining waiters a pulse may release */
     char             name[64];
 } Win32SyncObj;
 
 typedef struct Win32ThreadObj {
+    UsmRefHeader     hdr;      /* MUST be first: refcounted via handle_table (WIN2) */
     sys_ppu_thread_t ppu_tid;
     uint32_t         win32_tid;
     uint32_t         start_addr;
@@ -874,21 +894,78 @@ typedef struct Win32ThreadObj {
     uint32_t         exit_code;
     int              finished;
     int              closed;
+    int32_t          suspend_count;        /* WIN9: cooperative suspend counter */
+    int32_t          terminate_requested; /* WIN9: checked at shim boundaries */
+    uint32_t         terminate_code;
     sys_mutex_t      mutex;
     sys_cond_t       cond;
 } Win32ThreadObj;
 
 static sys_mutex_t g_cs_init_mutex;
 
+/* ---- Global wait machinery (WIN6/WIN7) ----
+ * g_sync_claim_mutex serialises "check readiness + claim object(s)" so
+ * WaitForMultipleObjects(bWaitAll) is atomic across the whole handle set.
+ * g_sync_gen/g_sync_wait_cond are an eventcount: woken waiters re-scan every
+ * waitable object instead of polling with usleep(500). */
+static sys_mutex_t g_sync_claim_mutex;
+static sys_mutex_t g_sync_wait_mutex;
+static sys_cond_t  g_sync_wait_cond;
+static uint32_t    g_sync_gen = 0u;
+static int         g_sync_globals_ready = 0;
+
+static void sync_globals_init(void) {
+    if (g_sync_globals_ready) {
+        return;
+    }
+    sys_mutex_attr_t ma;
+    sysMutexAttrInitialize(ma);
+    sysMutexCreate(&g_sync_claim_mutex, &ma);
+    sysMutexCreate(&g_sync_wait_mutex, &ma);
+    sys_cond_attr_t ca;
+    sysCondAttrInitialize(ca);
+    sysCondCreate(&g_sync_wait_cond, g_sync_wait_mutex, &ca);
+    g_sync_gen = 0u;
+    g_sync_globals_ready = 1;
+}
+
+static uint32_t sync_gen_snapshot(void) {
+    sync_globals_init();
+    sysMutexLock(g_sync_wait_mutex, 0);
+    uint32_t g = g_sync_gen;
+    sysMutexUnlock(g_sync_wait_mutex);
+    return g;
+}
+
+/* Called by signallers AFTER mutating object state, never while holding the
+ * object mutex's wait-condition; must NOT be called with g_sync_wait_mutex held. */
+static void sync_wake_all(void) {
+    sync_globals_init();
+    sysMutexLock(g_sync_wait_mutex, 0);
+    g_sync_gen++;
+    sysCondBroadcast(g_sync_wait_cond);
+    sysMutexUnlock(g_sync_wait_mutex);
+}
+
+static void cs_destroy_cb(void* self) {
+    Win32CriticalSection* cs = (Win32CriticalSection*)self;
+    sysCondDestroy(cs->cond);
+    sysMutexDestroy(cs->mutex);
+    free(cs);
+}
+
 static Win32CriticalSection* cs_get_or_init(uint32_t guest_cs) {
+    if (!guest_cs) {
+        return NULL;
+    }
     uint32_t h = LD32(guest_cs);
-    Win32CriticalSection* cs = (Win32CriticalSection*)handle_get(h, USM_HANDLE_CRITSEC);
+    Win32CriticalSection* cs = (Win32CriticalSection*)handle_acquire(h, USM_HANDLE_CRITSEC);
     if (cs) {
         return cs;
     }
     sysMutexLock(g_cs_init_mutex, 0);
     h = LD32(guest_cs);
-    cs = (Win32CriticalSection*)handle_get(h, USM_HANDLE_CRITSEC);
+    cs = (Win32CriticalSection*)handle_acquire(h, USM_HANDLE_CRITSEC);
     if (cs) {
         sysMutexUnlock(g_cs_init_mutex);
         return cs;
@@ -900,10 +977,20 @@ static Win32CriticalSection* cs_get_or_init(uint32_t guest_cs) {
     }
     sys_mutex_attr_t mattr;
     sysMutexAttrInitialize(mattr);
-    sysMutexCreate(&cs->mutex, &mattr);
+    if (sysMutexCreate(&cs->mutex, &mattr) != 0) {
+        free(cs);
+        sysMutexUnlock(g_cs_init_mutex);
+        return NULL;
+    }
     sys_cond_attr_t cattr;
     sysCondAttrInitialize(cattr);
-    sysCondCreate(&cs->cond, cs->mutex, &cattr);
+    if (sysCondCreate(&cs->cond, cs->mutex, &cattr) != 0) {
+        sysMutexDestroy(cs->mutex);
+        free(cs);
+        sysMutexUnlock(g_cs_init_mutex);
+        return NULL;
+    }
+    usm_ref_init(&cs->hdr, cs_destroy_cb);
     h = handle_alloc(cs, USM_HANDLE_CRITSEC);
     if (h == USM_INVALID_HANDLE_VALUE) {
         sysCondDestroy(cs->cond);
@@ -913,20 +1000,29 @@ static Win32CriticalSection* cs_get_or_init(uint32_t guest_cs) {
         return NULL;
     }
     ST32(guest_cs, h);
+    /* handle_alloc leaves the table owning refs==1; hand the caller its own ref. */
+    usm_ref_retain(&cs->hdr);
     sysMutexUnlock(g_cs_init_mutex);
     return cs;
 }
 
 static void sh_InitializeCriticalSection(Ctx* c) {
     uint32_t pcs = ARG(0);
+    if (!pcs) {
+        return;
+    }
     ST32(pcs, 0u);
-    (void)cs_get_or_init(pcs);
+    Win32CriticalSection* cs = cs_get_or_init(pcs);
+    if (cs) handle_release(cs);
 }
 
 static void sh_InitializeCriticalSectionAndSpinCount(Ctx* c) {
     uint32_t pcs = ARG(0);
-    ST32(pcs, 0u);
-    (void)cs_get_or_init(pcs);
+    if (pcs) {
+        ST32(pcs, 0u);
+        Win32CriticalSection* cs = cs_get_or_init(pcs);
+        if (cs) handle_release(cs);
+    }
     c->eax = 1u;
 }
 
@@ -947,11 +1043,13 @@ static void sh_EnterCriticalSection(Ctx* c) {
     uint64_t me = usm_self_ppu_tid();
     if (__atomic_load_n(&cs->owner, __ATOMIC_RELAXED) == me) {
         cs->depth++;
+        handle_release(cs);
         return;
     }
     uint64_t exp = 0ull;
     if (__atomic_compare_exchange_n(&cs->owner, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         cs->depth = 1u;
+        handle_release(cs);
         return;
     }
     sysMutexLock(cs->mutex, 0);
@@ -968,6 +1066,9 @@ static void sh_EnterCriticalSection(Ctx* c) {
     __atomic_fetch_sub(&cs->waiters, 1u, __ATOMIC_SEQ_CST);
     cs->depth = 1u;
     sysMutexUnlock(cs->mutex);
+    /* The acquired reference was held across the whole wait, so deleting the
+     * critical section in another thread cannot destroy cs/cond/mutex here. */
+    handle_release(cs);
 }
 
 static void sh_TryEnterCriticalSection(Ctx* c) {
@@ -977,29 +1078,34 @@ static void sh_TryEnterCriticalSection(Ctx* c) {
     if (__atomic_load_n(&cs->owner, __ATOMIC_RELAXED) == me) {
         cs->depth++;
         c->eax = 1u;
+        handle_release(cs);
         return;
     }
     uint64_t exp = 0ull;
     if (__atomic_compare_exchange_n(&cs->owner, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         cs->depth = 1u;
         c->eax = 1u;
+        handle_release(cs);
         return;
     }
     c->eax = 0u;
+    handle_release(cs);
 }
 
 static void sh_LeaveCriticalSection(Ctx* c) {
     uint32_t h = LD32(ARG(0));
-    Win32CriticalSection* cs = (Win32CriticalSection*)handle_get(h, USM_HANDLE_CRITSEC);
+    Win32CriticalSection* cs = (Win32CriticalSection*)handle_acquire(h, USM_HANDLE_CRITSEC);
     if (!cs) {
         return;
     }
     uint64_t me = usm_self_ppu_tid();
     if (__atomic_load_n(&cs->owner, __ATOMIC_RELAXED) != me) {
+        handle_release(cs);
         return;
     }
     if (cs->depth > 1u) {
         cs->depth--;
+        handle_release(cs);
         return;
     }
     cs->depth = 0u;
@@ -1010,19 +1116,41 @@ static void sh_LeaveCriticalSection(Ctx* c) {
         sysCondSignal(cs->cond);
         sysMutexUnlock(cs->mutex);
     }
+    handle_release(cs);
 }
 
 static void sh_DeleteCriticalSection(Ctx* c) {
     uint32_t pcs = ARG(0);
-    uint32_t h = LD32(pcs);
-    void* ptr = NULL;
-    if (handle_free(h, USM_HANDLE_CRITSEC, &ptr) == 0 && ptr) {
-        Win32CriticalSection* cs = (Win32CriticalSection*)ptr;
-        sysCondDestroy(cs->cond);
-        sysMutexDestroy(cs->mutex);
-        free(cs);
+    if (!pcs) {
+        return;
     }
+    void* ptr = NULL;
+    /* Zero the guest slot under the init lock first, so a concurrent
+     * Enter/Initialize falls into the slow path and waits until we are done. */
+    sysMutexLock(g_cs_init_mutex, 0);
+    uint32_t h = LD32(pcs);
     ST32(pcs, 0u);
+    int freed = handle_free(h, USM_HANDLE_CRITSEC, &ptr);
+    sysMutexUnlock(g_cs_init_mutex);
+    /* Drop the table's owner reference; in-flight users hold their own refs
+     * (acquired through handle_acquire) and the object is destroyed when the
+     * last waiter leaves. */
+    if (freed == 0 && ptr) {
+        handle_release(ptr);
+    }
+}
+
+static void sync_obj_destroy_cb(void* self) {
+    Win32SyncObj* o = (Win32SyncObj*)self;
+    sysCondDestroy(o->cond);
+    sysMutexDestroy(o->mutex);
+    free(o);
+}
+
+static void sync_obj_release(Win32SyncObj* o) {
+    if (o) {
+        usm_ref_release(&o->hdr);
+    }
 }
 
 static Win32SyncObj* sync_obj_create(UsmHandleType type) {
@@ -1033,31 +1161,39 @@ static Win32SyncObj* sync_obj_create(UsmHandleType type) {
     o->type = type;
     sys_mutex_attr_t mattr;
     sysMutexAttrInitialize(mattr);
-    sysMutexCreate(&o->mutex, &mattr);
+    if (sysMutexCreate(&o->mutex, &mattr) != 0) {
+        free(o);
+        return NULL;
+    }
     sys_cond_attr_t cattr;
     sysCondAttrInitialize(cattr);
-    sysCondCreate(&o->cond, o->mutex, &cattr);
+    if (sysCondCreate(&o->cond, o->mutex, &cattr) != 0) {
+        sysMutexDestroy(o->mutex);
+        free(o);
+        return NULL;
+    }
+    usm_ref_init(&o->hdr, sync_obj_destroy_cb);
     return o;
 }
 
-static void sync_obj_destroy(Win32SyncObj* o) {
-    if (!o) return;
-    sysCondDestroy(o->cond);
-    sysMutexDestroy(o->mutex);
-    free(o);
+static inline void sync_obj_signal_locked(Win32SyncObj* o) {
+    /* caller holds o->mutex and has already updated the object state */
+    if (o->type == USM_HANDLE_EVENT && o->manual_reset) {
+        sysCondBroadcast(o->cond);
+    } else {
+        sysCondSignal(o->cond);
+    }
+    sync_wake_all();
 }
 
 void win32_event_signal_handle(uint32_t h_event) {
-    Win32SyncObj* ev = (Win32SyncObj*)handle_get(h_event, USM_HANDLE_EVENT);
+    Win32SyncObj* ev = (Win32SyncObj*)handle_acquire(h_event, USM_HANDLE_EVENT);
     if (!ev) return;
     sysMutexLock(ev->mutex, 0);
     ev->signaled = 1;
-    if (ev->manual_reset) {
-        sysCondBroadcast(ev->cond);
-    } else {
-        sysCondSignal(ev->cond);
-    }
+    sync_obj_signal_locked(ev);
     sysMutexUnlock(ev->mutex);
+    handle_release(ev);
 }
 
 static void sh_CreateEventA(Ctx* c) {
@@ -1076,7 +1212,7 @@ static void sh_CreateEventA(Ctx* c) {
     }
     uint32_t h = handle_alloc(ev, USM_HANDLE_EVENT);
     if (h == USM_INVALID_HANDLE_VALUE) {
-        sync_obj_destroy(ev);
+        sync_obj_release(ev);
         c->eax = 0u;
         return;
     }
@@ -1084,34 +1220,64 @@ static void sh_CreateEventA(Ctx* c) {
 }
 
 static void sh_SetEvent(Ctx* c) {
-    win32_event_signal_handle(ARG(0));
+    Win32SyncObj* ev = (Win32SyncObj*)handle_acquire(ARG(0), USM_HANDLE_EVENT);
+    if (!ev) {
+        win32_set_last_error(6u); /* ERROR_INVALID_HANDLE */
+        c->eax = 0u;
+        return;
+    }
+    sysMutexLock(ev->mutex, 0);
+    ev->signaled = 1;
+    sync_obj_signal_locked(ev);
+    sysMutexUnlock(ev->mutex);
+    handle_release(ev);
     c->eax = 1u;
 }
 
 static void sh_ResetEvent(Ctx* c) {
-    Win32SyncObj* ev = (Win32SyncObj*)handle_get(ARG(0), USM_HANDLE_EVENT);
-    if (ev) {
-        sysMutexLock(ev->mutex, 0);
-        ev->signaled = 0;
-        sysMutexUnlock(ev->mutex);
-        c->eax = 1u;
-    } else {
+    Win32SyncObj* ev = (Win32SyncObj*)handle_acquire(ARG(0), USM_HANDLE_EVENT);
+    if (!ev) {
+        win32_set_last_error(6u);
         c->eax = 0u;
+        return;
     }
+    /* claim lock keeps ResetEvent from clearing an event between a wait-all's
+     * readiness check and its claim phase. */
+    sync_globals_init();
+    sysMutexLock(g_sync_claim_mutex, 0);
+    sysMutexLock(ev->mutex, 0);
+    ev->signaled = 0;
+    sync_wake_all();
+    sysMutexUnlock(ev->mutex);
+    sysMutexUnlock(g_sync_claim_mutex);
+    handle_release(ev);
+    c->eax = 1u;
 }
 
 static void sh_PulseEvent(Ctx* c) {
-    Win32SyncObj* ev = (Win32SyncObj*)handle_get(ARG(0), USM_HANDLE_EVENT);
-    if (ev) {
-        sysMutexLock(ev->mutex, 0);
-        ev->signaled = 1;
-        sysCondBroadcast(ev->cond);
-        ev->signaled = 0;
-        sysMutexUnlock(ev->mutex);
-        c->eax = 1u;
-    } else {
+    Win32SyncObj* ev = (Win32SyncObj*)handle_acquire(ARG(0), USM_HANDLE_EVENT);
+    if (!ev) {
+        win32_set_last_error(6u);
         c->eax = 0u;
+        return;
     }
+    /* WIN7: a pulse is only for threads already waiting.  Waiters snapshot
+     * pulse_gen on entry; waking them while signaled was immediately reset
+     * always lost the pulse.  Now a pulse bumps pulse_gen and grants a release
+     * budget (all waiting threads for manual-reset, one for auto-reset); the
+     * event ends non-signaled like Windows' PulseEvent.  New waiters snapshot
+     * the new generation and never consume an old pulse. */
+    sync_globals_init();
+    sysMutexLock(g_sync_claim_mutex, 0);
+    sysMutexLock(ev->mutex, 0);
+    ev->signaled = 0;
+    ev->pulse_gen++;
+    ev->pulse_budget = ev->manual_reset ? 0x7FFFFFFFu : 1u;
+    sync_wake_all();
+    sysMutexUnlock(ev->mutex);
+    sysMutexUnlock(g_sync_claim_mutex);
+    handle_release(ev);
+    c->eax = 1u;
 }
 
 static void sh_CreateMutexA(Ctx* c) {
@@ -1131,7 +1297,7 @@ static void sh_CreateMutexA(Ctx* c) {
     }
     uint32_t h = handle_alloc(m, USM_HANDLE_MUTEX);
     if (h == USM_INVALID_HANDLE_VALUE) {
-        sync_obj_destroy(m);
+        sync_obj_release(m);
         c->eax = 0u;
         return;
     }
@@ -1139,8 +1305,9 @@ static void sh_CreateMutexA(Ctx* c) {
 }
 
 static void sh_ReleaseMutex(Ctx* c) {
-    Win32SyncObj* m = (Win32SyncObj*)handle_get(ARG(0), USM_HANDLE_MUTEX);
+    Win32SyncObj* m = (Win32SyncObj*)handle_acquire(ARG(0), USM_HANDLE_MUTEX);
     if (!m) {
+        win32_set_last_error(6u);
         c->eax = 0u;
         return;
     }
@@ -1149,10 +1316,12 @@ static void sh_ReleaseMutex(Ctx* c) {
         m->owner_depth--;
         if (m->owner_depth == 0u) {
             m->owner = 0;
-            sysCondSignal(m->cond);
+            sysCondBroadcast(m->cond);
+            sync_wake_all();
         }
     }
     sysMutexUnlock(m->mutex);
+    handle_release(m);
     c->eax = 1u;
 }
 
@@ -1160,6 +1329,7 @@ static void sh_CreateSemaphoreA(Ctx* c) {
     int32_t init_cnt = (int32_t)ARG(1);
     int32_t max_cnt  = (int32_t)ARG(2);
     if (init_cnt < 0 || max_cnt <= 0 || init_cnt > max_cnt) {
+        win32_set_last_error(87u); /* ERROR_INVALID_PARAMETER */
         c->eax = 0u;
         return;
     }
@@ -1172,7 +1342,7 @@ static void sh_CreateSemaphoreA(Ctx* c) {
     s->sem_max   = max_cnt;
     uint32_t h = handle_alloc(s, USM_HANDLE_SEMAPHORE);
     if (h == USM_INVALID_HANDLE_VALUE) {
-        sync_obj_destroy(s);
+        sync_obj_release(s);
         c->eax = 0u;
         return;
     }
@@ -1180,178 +1350,252 @@ static void sh_CreateSemaphoreA(Ctx* c) {
 }
 
 static void sh_ReleaseSemaphore(Ctx* c) {
-    Win32SyncObj* s = (Win32SyncObj*)handle_get(ARG(0), USM_HANDLE_SEMAPHORE);
+    Win32SyncObj* s = (Win32SyncObj*)handle_acquire(ARG(0), USM_HANDLE_SEMAPHORE);
     int32_t count   = (int32_t)ARG(1);
     uint32_t prev_p = ARG(2);
-    if (!s || count <= 0) {
+    if (!s) {
+        win32_set_last_error(6u);
+        c->eax = 0u;
+        return;
+    }
+    if (count <= 0) {
+        win32_set_last_error(87u);
+        handle_release(s);
         c->eax = 0u;
         return;
     }
     sysMutexLock(s->mutex, 0);
-    if (count > s->sem_max - s->sem_count) {
+    int64_t next = (int64_t)s->sem_count + (int64_t)count;
+    if (next > (int64_t)s->sem_max) {
         /* Win32 fails with ERROR_TOO_MANY_POSTS instead of clamping. */
         sysMutexUnlock(s->mutex);
+        win32_set_last_error(298u);
+        handle_release(s);
         c->eax = 0u;
         return;
     }
     if (prev_p) {
         ST32(prev_p, (uint32_t)s->sem_count);
     }
-    s->sem_count += count;
+    s->sem_count = (int32_t)next;
     sysCondBroadcast(s->cond);
+    sync_wake_all();
     sysMutexUnlock(s->mutex);
+    handle_release(s);
     c->eax = 1u;
 }
 
-static uint32_t wait_single_impl(uint32_t handle, uint32_t timeout_ms) {
+/* ---- Wait engine (WIN6/WIN7) ---- */
+
+typedef struct WaitEntry {
+    uint32_t      handle;
+    UsmHandleType type;
+    void*         obj;        /* acquired reference: Win32SyncObj* or Win32ThreadObj* */
+    uint32_t      pulse_seen; /* event pulse_gen observed when the wait began */
+} WaitEntry;
+
+static void wait_entry_release(WaitEntry* e) {
+    if (e->obj) {
+        handle_release(e->obj);
+        e->obj = NULL;
+    }
+}
+
+static uint32_t wait_entry_pulse_gen(Win32SyncObj* o) {
+    sysMutexLock(o->mutex, 0);
+    uint32_t g = o->pulse_gen;
+    sysMutexUnlock(o->mutex);
+    return g;
+}
+
+/* Acquire a reference to a waitable object for the lifetime of a wait.
+ * Returns 0 and sets ERROR_INVALID_HANDLE when the handle is invalid, stale,
+ * of a non-waitable type, or a thread handle that is not waitable. */
+static int wait_entry_prepare(uint32_t handle, WaitEntry* e) {
     UsmHandleType type = handle_get_type(handle);
+    if (type != USM_HANDLE_EVENT && type != USM_HANDLE_MUTEX &&
+        type != USM_HANDLE_SEMAPHORE && type != USM_HANDLE_THREAD) {
+        win32_set_last_error(6u);
+        return 0;
+    }
+    void* obj = handle_acquire(handle, type);
+    if (!obj) {
+        win32_set_last_error(6u);
+        return 0;
+    }
+    e->handle = handle;
+    e->type   = type;
+    e->obj    = obj;
+    e->pulse_seen = (type == USM_HANDLE_EVENT) ? wait_entry_pulse_gen((Win32SyncObj*)obj) : 0u;
+    return 1;
+}
+
+/* state checks: caller holds g_sync_claim_mutex; object mutex taken inside */
+static int sync_obj_ready_locked(const Win32SyncObj* o, UsmHandleType type,
+                                 uint64_t me, uint32_t pulse_seen) {
     if (type == USM_HANDLE_EVENT) {
-        Win32SyncObj* ev = (Win32SyncObj*)handle_get(handle, USM_HANDLE_EVENT);
-        if (!ev) return WAIT_FAILED;
-        sysMutexLock(ev->mutex, 0);
-        if (ev->signaled) {
-            if (!ev->manual_reset) ev->signaled = 0;
-            sysMutexUnlock(ev->mutex);
-            return WAIT_OBJECT_0;
+        if (o->signaled) {
+            return 1;
+        }
+        return (o->pulse_gen != pulse_seen && o->pulse_budget > 0u);
+    }
+    if (type == USM_HANDLE_MUTEX) {
+        /* A mutex already owned by the waiting thread is signaled for it. */
+        return (o->owner_depth == 0u || (uint64_t)o->owner == me);
+    }
+    if (type == USM_HANDLE_SEMAPHORE) {
+        return (o->sem_count > 0);
+    }
+    return 0;
+}
+
+static int wait_entry_ready_locked(const WaitEntry* e, uint64_t me) {
+    int ready;
+    if (e->type == USM_HANDLE_THREAD) {
+        Win32ThreadObj* t = (Win32ThreadObj*)e->obj;
+        sysMutexLock(t->mutex, 0);
+        ready = t->finished;
+        sysMutexUnlock(t->mutex);
+        return ready;
+    }
+    Win32SyncObj* o = (Win32SyncObj*)e->obj;
+    sysMutexLock(o->mutex, 0);
+    ready = sync_obj_ready_locked(o, e->type, me, e->pulse_seen);
+    sysMutexUnlock(o->mutex);
+    return ready;
+}
+
+/* caller holds g_sync_claim_mutex and has verified wait_entry_ready_locked */
+static void wait_entry_claim_locked(WaitEntry* e, uint64_t me) {
+    if (e->type == USM_HANDLE_THREAD) {
+        return;
+    }
+    Win32SyncObj* o = (Win32SyncObj*)e->obj;
+    sysMutexLock(o->mutex, 0);
+    if (e->type == USM_HANDLE_EVENT) {
+        if (o->signaled) {
+            if (!o->manual_reset) {
+                o->signaled = 0;
+            }
+        } else if (o->pulse_gen != e->pulse_seen && o->pulse_budget > 0u) {
+            o->pulse_budget--;
+        }
+    } else if (e->type == USM_HANDLE_MUTEX) {
+        o->owner = (sys_ppu_thread_t)me;
+        o->owner_depth++;
+    } else if (e->type == USM_HANDLE_SEMAPHORE) {
+        o->sem_count--;
+    }
+    sysMutexUnlock(o->mutex);
+}
+
+/* Wait for any (WAIT_OBJECT_0 + i) or all (WAIT_OBJECT_0) entries.  Claims are
+ * performed under g_sync_claim_mutex so wait-all either acquires every object
+ * or none; blocked waits sleep on the eventcount condvar rather than polling. */
+static uint32_t sync_wait_entries(WaitEntry* entries, uint32_t count, int wait_all, uint32_t timeout_ms) {
+    sync_globals_init();
+    uint64_t me = usm_self_ppu_tid() & 0x7FFFFFFFFFFFFFFFull;
+    uint64_t deadline = (timeout_ms == INFINITE_MS)
+                            ? 0ull
+                            : (read_mftb() + (uint64_t)timeout_ms * PPU_TB_PER_MS);
+    for (;;) {
+        uint32_t gen = sync_gen_snapshot();
+        uint32_t result = WAIT_TIMEOUT;
+        sysMutexLock(g_sync_claim_mutex, 0);
+        if (wait_all) {
+            int all = 1;
+            for (uint32_t i = 0; i < count; i++) {
+                if (!wait_entry_ready_locked(&entries[i], me)) {
+                    all = 0;
+                    break;
+                }
+            }
+            if (all) {
+                for (uint32_t i = 0; i < count; i++) {
+                    wait_entry_claim_locked(&entries[i], me);
+                }
+                result = WAIT_OBJECT_0;
+            }
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                if (wait_entry_ready_locked(&entries[i], me)) {
+                    wait_entry_claim_locked(&entries[i], me);
+                    result = WAIT_OBJECT_0 + i;
+                    break;
+                }
+            }
+        }
+        sysMutexUnlock(g_sync_claim_mutex);
+        if (result != WAIT_TIMEOUT) {
+            return result;
         }
         if (timeout_ms == 0u) {
-            sysMutexUnlock(ev->mutex);
             return WAIT_TIMEOUT;
         }
-        telemetry_thread_enter_wait(USM_WAIT_EVENT, 0u, handle, ev->name[0] ? ev->name : "Event");
-        uint64_t deadline = (timeout_ms == INFINITE_MS)
-                                ? 0ull
-                                : (read_mftb() + (uint64_t)timeout_ms * PPU_TB_PER_MS);
-        while (!ev->signaled) {
+        uint32_t remaining_ms = INFINITE_MS;
+        if (timeout_ms != INFINITE_MS) {
+            uint64_t now = read_mftb();
+            if (now >= deadline) {
+                return WAIT_TIMEOUT;
+            }
+            remaining_ms = (uint32_t)((deadline - now + PPU_TB_PER_MS - 1u) / PPU_TB_PER_MS);
+            if (remaining_ms == 0u) {
+                remaining_ms = 1u;
+            }
+        }
+        sysMutexLock(g_sync_wait_mutex, 0);
+        if (g_sync_gen == gen) {
             u64 wait_us = 0;
             if (timeout_ms != INFINITE_MS) {
-                uint64_t now = read_mftb();
-                if (now >= deadline) {
-                    sysMutexUnlock(ev->mutex);
-                    telemetry_thread_leave_wait();
-                    return WAIT_TIMEOUT;
+                wait_us = (u64)remaining_ms * 1000ull;
+                if (wait_us == 0) {
+                    wait_us = 1u;
                 }
-                wait_us = (deadline - now) / PPU_TB_PER_US;
-                if (wait_us == 0) wait_us = 1;
             }
-            s32 rc = sysCondWait(ev->cond, wait_us);
-            if (rc != 0 && timeout_ms != INFINITE_MS && read_mftb() >= deadline && !ev->signaled) {
-                sysMutexUnlock(ev->mutex);
-                telemetry_thread_leave_wait();
-                return WAIT_TIMEOUT;
-            }
+            sysCondWait(g_sync_wait_cond, wait_us);
         }
+        sysMutexUnlock(g_sync_wait_mutex);
+    }
+}
+
+static uint32_t wait_single_impl(uint32_t handle, uint32_t timeout_ms) {
+    WaitEntry e;
+    memset(&e, 0, sizeof(e));
+    if (!wait_entry_prepare(handle, &e)) {
+        return WAIT_FAILED;
+    }
+
+    uint32_t kind = USM_WAIT_EVENT;
+    uint32_t detail = 0u;
+    const char* name = "Event";
+    if (e.type == USM_HANDLE_EVENT) {
+        Win32SyncObj* o = (Win32SyncObj*)e.obj;
+        kind = USM_WAIT_EVENT;
+        name = o->name[0] ? o->name : "Event";
+    } else if (e.type == USM_HANDLE_MUTEX) {
+        Win32SyncObj* o = (Win32SyncObj*)e.obj;
+        kind = USM_WAIT_MUTEX;
+        name = o->name[0] ? o->name : "Mutex";
+    } else if (e.type == USM_HANDLE_SEMAPHORE) {
+        kind = USM_WAIT_SEMAPHORE;
+        name = "Semaphore";
+    } else {
+        Win32ThreadObj* t = (Win32ThreadObj*)e.obj;
+        kind = USM_WAIT_THREAD;
+        detail = t->start_addr;
+        name = "ThreadJoin";
+    }
+
+    int use_tel = (timeout_ms != 0u);
+    if (use_tel) {
+        telemetry_thread_enter_wait(kind, detail, handle, name);
+    }
+    uint32_t r = sync_wait_entries(&e, 1u, 0, timeout_ms);
+    if (use_tel) {
         telemetry_thread_leave_wait();
-        if (!ev->manual_reset) ev->signaled = 0;
-        sysMutexUnlock(ev->mutex);
-        return WAIT_OBJECT_0;
     }
-
-    if (type == USM_HANDLE_MUTEX) {
-        Win32SyncObj* m = (Win32SyncObj*)handle_get(handle, USM_HANDLE_MUTEX);
-        if (!m) return WAIT_FAILED;
-        sys_ppu_thread_t me = 0;
-        sysThreadGetId(&me);
-        sysMutexLock(m->mutex, 0);
-        uint64_t deadline = (timeout_ms == INFINITE_MS)
-                                ? 0ull
-                                : (read_mftb() + (uint64_t)timeout_ms * PPU_TB_PER_MS);
-        if (m->owner_depth > 0u && m->owner != me) {
-            if (timeout_ms == 0u) {
-                sysMutexUnlock(m->mutex);
-                return WAIT_TIMEOUT;
-            }
-            telemetry_thread_enter_wait(USM_WAIT_MUTEX, 0u, handle, m->name[0] ? m->name : "Mutex");
-            while (m->owner_depth > 0u && m->owner != me) {
-                u64 wait_us = 0;
-                if (timeout_ms != INFINITE_MS) {
-                    uint64_t now = read_mftb();
-                    if (now >= deadline) {
-                        sysMutexUnlock(m->mutex);
-                        telemetry_thread_leave_wait();
-                        return WAIT_TIMEOUT;
-                    }
-                    wait_us = (deadline - now) / PPU_TB_PER_US;
-                    if (wait_us == 0) wait_us = 1;
-                }
-                sysCondWait(m->cond, wait_us);
-            }
-            telemetry_thread_leave_wait();
-        }
-        m->owner = me;
-        m->owner_depth++;
-        sysMutexUnlock(m->mutex);
-        return WAIT_OBJECT_0;
-    }
-
-    if (type == USM_HANDLE_SEMAPHORE) {
-        Win32SyncObj* s = (Win32SyncObj*)handle_get(handle, USM_HANDLE_SEMAPHORE);
-        if (!s) return WAIT_FAILED;
-        sysMutexLock(s->mutex, 0);
-        uint64_t deadline = (timeout_ms == INFINITE_MS)
-                                ? 0ull
-                                : (read_mftb() + (uint64_t)timeout_ms * PPU_TB_PER_MS);
-        if (s->sem_count <= 0) {
-            if (timeout_ms == 0u) {
-                sysMutexUnlock(s->mutex);
-                return WAIT_TIMEOUT;
-            }
-            telemetry_thread_enter_wait(USM_WAIT_SEMAPHORE, 0u, handle, "Semaphore");
-            while (s->sem_count <= 0) {
-                u64 wait_us = 0;
-                if (timeout_ms != INFINITE_MS) {
-                    uint64_t now = read_mftb();
-                    if (now >= deadline) {
-                        sysMutexUnlock(s->mutex);
-                        telemetry_thread_leave_wait();
-                        return WAIT_TIMEOUT;
-                    }
-                    wait_us = (deadline - now) / PPU_TB_PER_US;
-                    if (wait_us == 0) wait_us = 1;
-                }
-                sysCondWait(s->cond, wait_us);
-            }
-            telemetry_thread_leave_wait();
-        }
-        s->sem_count--;
-        sysMutexUnlock(s->mutex);
-        return WAIT_OBJECT_0;
-    }
-
-    if (type == USM_HANDLE_THREAD) {
-        Win32ThreadObj* t = (Win32ThreadObj*)handle_get(handle, USM_HANDLE_THREAD);
-        if (!t) return WAIT_FAILED;
-        sysMutexLock(t->mutex, 0);
-        uint64_t deadline = (timeout_ms == INFINITE_MS)
-                                ? 0ull
-                                : (read_mftb() + (uint64_t)timeout_ms * PPU_TB_PER_MS);
-        if (!t->finished) {
-            if (timeout_ms == 0u) {
-                sysMutexUnlock(t->mutex);
-                return WAIT_TIMEOUT;
-            }
-            telemetry_thread_enter_wait(USM_WAIT_THREAD, t->start_addr, handle, "ThreadJoin");
-            while (!t->finished) {
-                u64 wait_us = 0;
-                if (timeout_ms != INFINITE_MS) {
-                    uint64_t now = read_mftb();
-                    if (now >= deadline) {
-                        sysMutexUnlock(t->mutex);
-                        telemetry_thread_leave_wait();
-                        return WAIT_TIMEOUT;
-                    }
-                    wait_us = (deadline - now) / PPU_TB_PER_US;
-                    if (wait_us == 0) wait_us = 1;
-                }
-                sysCondWait(t->cond, wait_us);
-            }
-            telemetry_thread_leave_wait();
-        }
-        sysMutexUnlock(t->mutex);
-        return WAIT_OBJECT_0;
-    }
-
-    return WAIT_OBJECT_0;
+    wait_entry_release(&e);
+    return r;
 }
 
 static void sh_WaitForSingleObject(Ctx* c) {
@@ -1376,74 +1620,45 @@ static void sh_WaitForMultipleObjects(Ctx* c) {
     uint32_t arr_addr = ARG(1);
     int      wait_all = ARG(2) != 0u;
     uint32_t ms       = ARG(3);
-    if (count == 0u || count > 64u) {
+    if (count == 0u || count > 64u || arr_addr == 0u) {
+        win32_set_last_error(87u);
         c->eax = WAIT_FAILED;
         return;
     }
-    uint32_t handles[64];
+    WaitEntry entries[64];
+    memset(entries, 0, sizeof(entries));
+    uint32_t n = 0u;
     for (uint32_t i = 0; i < count; i++) {
-        handles[i] = LD32(arr_addr + 4u * i);
-    }
-    if (wait_all) {
-        if (count == 1u) {
-            c->eax = wait_single_impl(handles[0], ms);
+        uint32_t h = LD32(arr_addr + 4u * i);
+        if (!wait_entry_prepare(h, &entries[i])) {
+            /* Windows fails the whole wait immediately if any handle is invalid. */
+            for (uint32_t j = 0; j < n; j++) {
+                wait_entry_release(&entries[j]);
+            }
+            c->eax = WAIT_FAILED;
             return;
         }
-        uint64_t deadline = (ms == INFINITE_MS) ? 0ull : (read_mftb() + (uint64_t)ms * PPU_TB_PER_MS);
-        for (;;) {
-            uint32_t ready = 0u;
-            for (uint32_t i = 0; i < count; i++) {
-                UsmHandleType t = handle_get_type(handles[i]);
-                if (t == USM_HANDLE_EVENT || t == USM_HANDLE_MUTEX || t == USM_HANDLE_SEMAPHORE) {
-                    Win32SyncObj* o = (Win32SyncObj*)handle_get(handles[i], t);
-                    if (!o) { c->eax = WAIT_FAILED; return; }
-                    sysMutexLock(o->mutex, 0);
-                    int ok = (t == USM_HANDLE_EVENT) ? (o->signaled != 0) :
-                             (t == USM_HANDLE_MUTEX) ? (o->owner_depth == 0 || o->owner == 0) :
-                             (o->sem_count > 0);
-                    sysMutexUnlock(o->mutex);
-                    if (ok) ready++;
-                } else {
-                    if (wait_single_impl(handles[i], 0u) == WAIT_OBJECT_0) ready++;
-                }
-            }
-            if (ready == count) {
-                for (uint32_t i = 0; i < count; i++) {
-                    (void)wait_single_impl(handles[i], 0u);
-                }
-                c->eax = WAIT_OBJECT_0;
-                return;
-            }
-            if (ms == 0u || (ms != INFINITE_MS && read_mftb() >= deadline)) {
-                c->eax = WAIT_TIMEOUT;
-                return;
-            }
-            usleep(500);
-        }
+        n++;
     }
-    uint64_t deadline = (ms == INFINITE_MS) ? 0ull : (read_mftb() + (uint64_t)ms * PPU_TB_PER_MS);
-    for (;;) {
-        for (uint32_t i = 0; i < count; i++) {
-            if (wait_single_impl(handles[i], 0u) == WAIT_OBJECT_0) {
-                c->eax = WAIT_OBJECT_0 + i;
-                return;
-            }
-        }
-        if (ms == 0u || (ms != INFINITE_MS && read_mftb() >= deadline)) {
-            c->eax = WAIT_TIMEOUT;
-            return;
-        }
-        usleep(500);
+    c->eax = sync_wait_entries(entries, n, wait_all, ms);
+    for (uint32_t i = 0; i < n; i++) {
+        wait_entry_release(&entries[i]);
     }
 }
 
 static void sh_CloseHandle(Ctx* c) {
     uint32_t h = ARG(0);
     if (h == 0u || h == USM_INVALID_HANDLE_VALUE) {
+        win32_set_last_error(6u);
         c->eax = 0u;
         return;
     }
     UsmHandleType type = handle_get_type(h);
+    if (type == USM_HANDLE_ANY) {
+        win32_set_last_error(6u);
+        c->eax = 0u;
+        return;
+    }
     if (type == USM_HANDLE_FILE) {
         c->eax = (fs_close_file_handle(h) == 0) ? 1u : 0u;
         return;
@@ -1456,13 +1671,19 @@ static void sh_CloseHandle(Ctx* c) {
         c->eax = (fs_close_find_handle(h) == 0) ? 1u : 0u;
         return;
     }
-    if (type == USM_HANDLE_EVENT || type == USM_HANDLE_MUTEX || type == USM_HANDLE_SEMAPHORE) {
+    if (type == USM_HANDLE_EVENT || type == USM_HANDLE_MUTEX ||
+        type == USM_HANDLE_SEMAPHORE || type == USM_HANDLE_CRITSEC) {
         void* ptr = NULL;
         if (handle_free(h, type, &ptr) == 0 && ptr) {
-            sync_obj_destroy((Win32SyncObj*)ptr);
+            /* Drop only the table's owner reference; waiters keep their own
+             * references until they finish and release. */
+            handle_release(ptr);
             c->eax = 1u;
             return;
         }
+        win32_set_last_error(6u);
+        c->eax = 0u;
+        return;
     }
     if (type == USM_HANDLE_THREAD) {
         void* ptr = NULL;
@@ -1470,27 +1691,34 @@ static void sh_CloseHandle(Ctx* c) {
             Win32ThreadObj* t = (Win32ThreadObj*)ptr;
             sysMutexLock(t->mutex, 0);
             t->closed = 1;
-            int destroy_now = t->finished;
             sysMutexUnlock(t->mutex);
-            if (destroy_now) {
-                sysCondDestroy(t->cond);
-                sysMutexDestroy(t->mutex);
-                free(t);
-            }
+            /* The running thread holds its own reference until it exits, so
+             * dropping the table reference here may or may not destroy t. */
+            handle_release(ptr);
             c->eax = 1u;
             return;
         }
+        win32_set_last_error(6u);
+        c->eax = 0u;
+        return;
     }
     if (handle_free(h, USM_HANDLE_ANY, NULL) == 0) {
         c->eax = 1u;
         return;
     }
-    c->eax = 1u;
+    win32_set_last_error(6u);
+    c->eax = 0u;
 }
-
 /* ============================================================================
  * 5. Threads (sysThreadCreate with <= 256 KB stack), Sleep, Timers, Interlocked
  * ============================================================================ */
+
+static void thread_obj_destroy_cb(void* self) {
+    Win32ThreadObj* t = (Win32ThreadObj*)self;
+    sysCondDestroy(t->cond);
+    sysMutexDestroy(t->mutex);
+    free(t);
+}
 
 static void win32_finish_current_thread(uint32_t exit_code) {
     sys_ppu_thread_t tid = 0;
@@ -1516,17 +1744,55 @@ static void win32_finish_current_thread(uint32_t exit_code) {
         t->exit_code = exit_code;
         t->finished  = 1;
         sysCondBroadcast(t->cond);
-        int destroy_now = t->closed;
         sysMutexUnlock(t->mutex);
-        if (destroy_now) {
-            sysCondDestroy(t->cond);
-            sysMutexDestroy(t->mutex);
-            free(t);
-        }
+        /* Wake WaitForSingleObject/thread waits on the global wait condvar. */
+        sync_wake_all();
     }
 
     telemetry_thread_unregister(tid);
+    if (t) {
+        /* Drop this running thread's own reference.  The handle table (until
+         * CloseHandle) and any blocked waiter hold their own references; the
+         * object is destroyed by whoever releases the last one. */
+        usm_ref_release(&t->hdr);
+    }
     sysThreadExit((u64)exit_code);
+}
+
+/* WIN9: cooperative suspend/terminate checkpoint, called at every Win32 shim
+ * boundary (usm_shim_dispatch).  Happy path is two relaxed/acquire loads of
+ * zero, so it does not take any lock unless a thread is actually suspended or
+ * asked to terminate. */
+static void win32_thread_checkpoint(void) {
+    if (!g_thread_tbl_ready) {
+        return;
+    }
+    Win32ThreadState* st = get_current_thread_state();
+    Win32ThreadObj* t = st->thread_obj;
+    if (!t) {
+        return;
+    }
+    if (__builtin_expect(__atomic_load_n(&t->suspend_count, __ATOMIC_ACQUIRE) <= 0 &&
+                         __atomic_load_n(&t->terminate_requested, __ATOMIC_ACQUIRE) == 0, 1)) {
+        return;
+    }
+    for (;;) {
+        sysMutexLock(t->mutex, 0);
+        if (__atomic_load_n(&t->terminate_requested, __ATOMIC_ACQUIRE)) {
+            uint32_t code = t->terminate_code;
+            sysMutexUnlock(t->mutex);
+            rc_log("win32_thread: terminating win32_tid=%u at shim boundary (code=%u)\n",
+                   t->win32_tid, code);
+            win32_finish_current_thread(code);
+            return;
+        }
+        if (__atomic_load_n(&t->suspend_count, __ATOMIC_ACQUIRE) <= 0) {
+            sysMutexUnlock(t->mutex);
+            return;
+        }
+        sysCondWait(t->cond, 0);
+        sysMutexUnlock(t->mutex);
+    }
 }
 
 static void ppu_guest_thread_trampoline(void* arg) {
@@ -1539,6 +1805,26 @@ static void ppu_guest_thread_trampoline(void* arg) {
     rc_log("win32_thread: started guest start=0x%08x param=0x%08x (win32_tid=%u)\n",
            t->start_addr, t->param, t->win32_tid);
 
+    /* WIN9: CREATE_SUSPENDED and SuspendThread/ResumeThread suspend here until
+     * the suspend count reaches zero (or the thread is terminated). */
+    for (;;) {
+        sysMutexLock(t->mutex, 0);
+        if (__atomic_load_n(&t->terminate_requested, __ATOMIC_ACQUIRE)) {
+            uint32_t code = t->terminate_code;
+            sysMutexUnlock(t->mutex);
+            rc_log("win32_thread: terminated before start win32_tid=%u (code=%u)\n",
+                   t->win32_tid, code);
+            win32_finish_current_thread(code);
+            return;
+        }
+        if (__atomic_load_n(&t->suspend_count, __ATOMIC_ACQUIRE) <= 0) {
+            sysMutexUnlock(t->mutex);
+            break;
+        }
+        sysCondWait(t->cond, 0);
+        sysMutexUnlock(t->mutex);
+    }
+
     uint32_t call_args[1] = { t->param };
     uint32_t ret = win32_guest_call(t->start_addr, 1, call_args);
 
@@ -1548,6 +1834,7 @@ static void ppu_guest_thread_trampoline(void* arg) {
 static void sh_CreateThread(Ctx* c) {
     uint32_t start_addr = ARG(2);
     uint32_t param      = ARG(3);
+    uint32_t flags      = ARG(4);
     uint32_t tid_out    = ARG(5);
 
     Win32ThreadObj* t = (Win32ThreadObj*)calloc(1, sizeof(Win32ThreadObj));
@@ -1558,21 +1845,35 @@ static void sh_CreateThread(Ctx* c) {
     t->start_addr = start_addr;
     t->param      = param;
     t->win32_tid  = __atomic_fetch_add(&g_next_win32_tid, 1u, __ATOMIC_RELAXED);
+    /* WIN9: CREATE_SUSPENDED (0x00000004) starts the guest thread suspended. */
+    t->suspend_count = (flags & 0x00000004u) ? 1 : 0;
     sys_mutex_attr_t mattr;
     sysMutexAttrInitialize(mattr);
-    sysMutexCreate(&t->mutex, &mattr);
+    if (sysMutexCreate(&t->mutex, &mattr) != 0) {
+        free(t);
+        c->eax = 0u;
+        return;
+    }
     sys_cond_attr_t cattr;
     sysCondAttrInitialize(cattr);
-    sysCondCreate(&t->cond, t->mutex, &cattr);
-
-    uint32_t h = handle_alloc(t, USM_HANDLE_THREAD);
-    if (h == USM_INVALID_HANDLE_VALUE) {
-        sysCondDestroy(t->cond);
+    if (sysCondCreate(&t->cond, t->mutex, &cattr) != 0) {
         sysMutexDestroy(t->mutex);
         free(t);
         c->eax = 0u;
         return;
     }
+    usm_ref_init(&t->hdr, thread_obj_destroy_cb);
+
+    uint32_t h = handle_alloc(t, USM_HANDLE_THREAD);
+    if (h == USM_INVALID_HANDLE_VALUE) {
+        thread_obj_destroy_cb(t);
+        c->eax = 0u;
+        return;
+    }
+
+    /* Second reference owned by the running thread itself (dropped in
+     * win32_finish_current_thread) so the object survives CloseHandle. */
+    usm_ref_retain(&t->hdr);
 
     s32 rc = sysThreadCreate(
         &t->ppu_tid,
@@ -1586,9 +1887,8 @@ static void sh_CreateThread(Ctx* c) {
     if (rc != 0) {
         rc_log("win32_thread: sysThreadCreate failed (0x%08x)\n", (unsigned)rc);
         handle_free(h, USM_HANDLE_THREAD, NULL);
-        sysCondDestroy(t->cond);
-        sysMutexDestroy(t->mutex);
-        free(t);
+        usm_ref_release(&t->hdr); /* the would-be running thread's reference */
+        usm_ref_release(&t->hdr); /* the table's reference (handle_free returned it) */
         c->eax = 0u;
         return;
     }
@@ -1606,19 +1906,21 @@ static void sh_GetExitCodeThread(Ctx* c) {
     uint32_t h       = ARG(0);
     uint32_t out_ptr = ARG(1);
     if (!out_ptr) {
+        win32_set_last_error(6u); /* ERROR_INVALID_HANDLE / invalid parameter */
         c->eax = 0u;
         return;
     }
-    Win32ThreadObj* t = (Win32ThreadObj*)handle_get(h, USM_HANDLE_THREAD);
+    Win32ThreadObj* t = (Win32ThreadObj*)handle_acquire(h, USM_HANDLE_THREAD);
     if (t) {
         sysMutexLock(t->mutex, 0);
         uint32_t code = t->finished ? t->exit_code : 259u; /* STILL_ACTIVE */
         sysMutexUnlock(t->mutex);
         ST32(out_ptr, code);
+        handle_release(t);
         c->eax = 1u;
     } else {
-        ST32(out_ptr, 0u);
-        c->eax = 1u;
+        win32_set_last_error(6u); /* ERROR_INVALID_HANDLE; out_ptr untouched */
+        c->eax = 0u;
     }
 }
 
@@ -1631,9 +1933,71 @@ static void sh_GetCurrentProcess(Ctx* c) { c->eax = 0xFFFFFFFFu; }
 static void sh_GetCurrentProcessId(Ctx* c) { c->eax = 1u; }
 static void sh_SetThreadPriority(Ctx* c) { c->eax = 1u; }
 static void sh_GetThreadPriority(Ctx* c) { c->eax = 0u; }
-static void sh_ResumeThread(Ctx* c)      { c->eax = 1u; }
-static void sh_SuspendThread(Ctx* c)     { c->eax = 0u; }
-static void sh_TerminateThread(Ctx* c)   { c->eax = 1u; }
+
+static void sh_ResumeThread(Ctx* c) {
+    Win32ThreadObj* t = (Win32ThreadObj*)handle_acquire(ARG(0), USM_HANDLE_THREAD);
+    if (!t) {
+        win32_set_last_error(6u);
+        c->eax = 0xFFFFFFFFu;
+        return;
+    }
+    sysMutexLock(t->mutex, 0);
+    int32_t prev = __atomic_load_n(&t->suspend_count, __ATOMIC_RELAXED);
+    if (prev > 0) {
+        __atomic_store_n(&t->suspend_count, prev - 1, __ATOMIC_RELEASE);
+    }
+    sysCondBroadcast(t->cond);
+    sysMutexUnlock(t->mutex);
+    handle_release(t);
+    c->eax = (uint32_t)prev;
+}
+
+static void sh_SuspendThread(Ctx* c) {
+    Win32ThreadObj* t = (Win32ThreadObj*)handle_acquire(ARG(0), USM_HANDLE_THREAD);
+    if (!t) {
+        win32_set_last_error(6u);
+        c->eax = 0xFFFFFFFFu;
+        return;
+    }
+    sysMutexLock(t->mutex, 0);
+    int32_t prev = __atomic_load_n(&t->suspend_count, __ATOMIC_RELAXED);
+    if (prev < 0x7FFFFFFF) {
+        __atomic_store_n(&t->suspend_count, prev + 1, __ATOMIC_RELEASE);
+    }
+    sysMutexUnlock(t->mutex);
+    handle_release(t);
+    c->eax = (uint32_t)prev;
+}
+
+static void sh_TerminateThread(Ctx* c) {
+    uint32_t h    = ARG(0);
+    uint32_t code = ARG(1);
+    Win32ThreadObj* t = (Win32ThreadObj*)handle_acquire(h, USM_HANDLE_THREAD);
+    if (!t) {
+        win32_set_last_error(6u);
+        c->eax = 0u;
+        return;
+    }
+    if (get_current_thread_state()->thread_obj == t) {
+        /* Self-terminate: the running thread's own reference keeps t alive
+         * after we drop our acquired reference. */
+        handle_release(t);
+        win32_finish_current_thread(code);
+        return;
+    }
+    sysMutexLock(t->mutex, 0);
+    if (!t->finished) {
+        __atomic_store_n(&t->terminate_requested, 1, __ATOMIC_RELEASE);
+        t->terminate_code = code;
+        sysCondBroadcast(t->cond);
+    }
+    sysMutexUnlock(t->mutex);
+    handle_release(t);
+    /* Cooperative termination: the target exits at its next Win32 shim
+     * boundary (or immediately if suspended before starting). */
+    c->eax = 1u;
+}
+
 static void sh_SetThreadAffinityMask(Ctx* c) { c->eax = 1u; }
 
 static void sh_Sleep(Ctx* c) {
@@ -1992,6 +2356,8 @@ static void sh_TlsGetValue(Ctx* c) {
         return;
     }
     c->eax = get_current_thread_state()->tls_values[idx];
+    /* Win32 clears the calling thread's last error on success. */
+    win32_set_last_error(0u);
 }
 
 static void sh_TlsSetValue(Ctx* c) {
@@ -2232,12 +2598,34 @@ typedef struct {
     uint32_t lp;
 } WinMsgItem;
 
-#define MAX_MSG_Q 32u
-static WinMsgItem g_msg_q[MAX_MSG_Q];
-static uint32_t   g_msg_head = 0u;
-static uint32_t   g_msg_tail = 0u;
+#define MAX_MSG_Q    32u
+#define WIN_WM_QUIT  0x0012u
+static WinMsgItem  g_msg_q[MAX_MSG_Q];
+static uint32_t    g_msg_head = 0u;
+static uint32_t    g_msg_tail = 0u;
+/* WIN3: the message queue is shared by all PPU threads and GetMessageA blocks
+ * on g_msg_cond until a message is posted or PostQuitMessage sets the quit flag. */
+static sys_mutex_t g_msg_mutex;
+static sys_cond_t  g_msg_cond;
+static int         g_msg_ready = 0;
+static int         g_quit_posted = 0;
+static uint32_t    g_quit_code = 0u;
 
-static void win_enqueue_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+static void win_msg_init(void) {
+    if (g_msg_ready) {
+        return;
+    }
+    sys_mutex_attr_t ma;
+    sysMutexAttrInitialize(ma);
+    sysMutexCreate(&g_msg_mutex, &ma);
+    sys_cond_attr_t ca;
+    sysCondAttrInitialize(ca);
+    sysCondCreate(&g_msg_cond, g_msg_mutex, &ca);
+    g_msg_ready = 1;
+}
+
+/* caller holds g_msg_mutex */
+static void win_enqueue_msg_locked(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     uint32_t next = (g_msg_tail + 1u) % MAX_MSG_Q;
     if (next == g_msg_head) return;
     g_msg_q[g_msg_tail].hwnd = hwnd;
@@ -2245,15 +2633,62 @@ static void win_enqueue_msg(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t l
     g_msg_q[g_msg_tail].wp   = wp;
     g_msg_q[g_msg_tail].lp   = lp;
     g_msg_tail = next;
+    sysCondBroadcast(g_msg_cond);
 }
 
 static void win_ensure_activated(void) {
-    if (g_win_activated || !g_wndproc) return;
-    g_win_activated = 1;
-    /* Deliver activation/focus messages via PeekMessageA->DispatchMessageA */
-    win_enqueue_msg(g_main_hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u);
-    win_enqueue_msg(g_main_hwnd, 0x0006u /* WM_ACTIVATE */,    1u, 0u);
-    win_enqueue_msg(g_main_hwnd, 0x0007u /* WM_SETFOCUS */,    0u, 0u);
+    win_msg_init();
+    sysMutexLock(g_msg_mutex, 0);
+    if (!g_win_activated && g_wndproc) {
+        g_win_activated = 1;
+        /* Deliver activation/focus messages via PeekMessageA->DispatchMessageA */
+        win_enqueue_msg_locked(g_main_hwnd, 0x001Cu /* WM_ACTIVATEAPP */, 1u, 0u);
+        win_enqueue_msg_locked(g_main_hwnd, 0x0006u /* WM_ACTIVATE */,    1u, 0u);
+        win_enqueue_msg_locked(g_main_hwnd, 0x0007u /* WM_SETFOCUS */,    0u, 0u);
+    }
+    sysMutexUnlock(g_msg_mutex);
+}
+
+/* caller holds g_msg_mutex */
+static int win_msg_matches(const WinMsgItem* m, uint32_t hwnd, uint32_t min_msg, uint32_t max_msg) {
+    if (hwnd != 0u && m->hwnd != hwnd) {
+        return 0;
+    }
+    if (min_msg != 0u || max_msg != 0u) {
+        if (m->msg < min_msg || (max_msg != 0u && m->msg > max_msg)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* caller holds g_msg_mutex; remove the message at logical offset pos from head */
+static void win_msg_remove_at(uint32_t pos) {
+    uint32_t prev_tail = (g_msg_tail + MAX_MSG_Q - 1u) % MAX_MSG_Q;
+    uint32_t i = (g_msg_head + pos) % MAX_MSG_Q;
+    while (i != prev_tail) {
+        uint32_t nxt = (i + 1u) % MAX_MSG_Q;
+        g_msg_q[i] = g_msg_q[nxt];
+        i = nxt;
+    }
+    g_msg_tail = prev_tail;
+    g_msg_q[g_msg_tail].hwnd = 0u;
+    g_msg_q[g_msg_tail].msg  = 0u;
+    g_msg_q[g_msg_tail].wp   = 0u;
+    g_msg_q[g_msg_tail].lp   = 0u;
+}
+
+static void win_msg_fill(uint32_t lpMsg, const WinMsgItem* m) {
+    if (!lpMsg) {
+        return;
+    }
+    ST32(lpMsg + 0u,  m->hwnd);
+    ST32(lpMsg + 4u,  m->msg);
+    ST32(lpMsg + 8u,  m->wp);
+    ST32(lpMsg + 12u, m->lp);
+    ST32(lpMsg + 16u, get_tick_ms());
+    ST32(lpMsg + 20u, g_win_w / 2u);
+    ST32(lpMsg + 24u, g_win_h / 2u);
 }
 
 static void sh_RegisterClassA(Ctx* c) {
@@ -2304,33 +2739,104 @@ static void sh_LoadCursorA(Ctx* c)         { c->eax = 1u; }
 static void sh_LoadIconA(Ctx* c)           { c->eax = 1u; }
 
 static void sh_PeekMessageA(Ctx* c) {
-    uint32_t lpMsg = ARG(0);
-    uint32_t wRemove = ARG(4);
+    uint32_t lpMsg    = ARG(0);
+    uint32_t hWnd     = ARG(1);
+    uint32_t minMsg   = ARG(2);
+    uint32_t maxMsg   = ARG(3);
+    uint32_t wRemove  = ARG(4); /* PeekMessageA reads its own wRemove (ARG(4)), never GetMessageA's filters */
     win_ensure_activated();
-    if (g_msg_head != g_msg_tail) {
-        WinMsgItem m = g_msg_q[g_msg_head];
-        if (wRemove & 1u) {
-            g_msg_head = (g_msg_head + 1u) % MAX_MSG_Q;
+    win_msg_init();
+
+    WinMsgItem m;
+    memset(&m, 0, sizeof(m));
+    int found = 0;
+    sysMutexLock(g_msg_mutex, 0);
+    uint32_t n = (g_msg_tail + MAX_MSG_Q - g_msg_head) % MAX_MSG_Q;
+    for (uint32_t pos = 0; pos < n; pos++) {
+        uint32_t idx = (g_msg_head + pos) % MAX_MSG_Q;
+        if (win_msg_matches(&g_msg_q[idx], hWnd, minMsg, maxMsg)) {
+            m = g_msg_q[idx];
+            if (wRemove & 1u) { /* PM_REMOVE */
+                win_msg_remove_at(pos);
+            }
+            found = 1;
+            break;
         }
-        if (lpMsg) {
-            ST32(lpMsg + 0u,  m.hwnd);
-            ST32(lpMsg + 4u,  m.msg);
-            ST32(lpMsg + 8u,  m.wp);
-            ST32(lpMsg + 12u, m.lp);
-            ST32(lpMsg + 16u, get_tick_ms());
-            ST32(lpMsg + 20u, g_win_w / 2u);
-            ST32(lpMsg + 24u, g_win_h / 2u);
-        }
-        c->eax = 1u;
-        return;
     }
-    c->eax = 0u;
+    if (!found && g_quit_posted) {
+        /* WM_QUIT participates in PeekMessage like a posted thread message. */
+        WinMsgItem q;
+        memset(&q, 0, sizeof(q));
+        q.hwnd = 0u;
+        q.msg  = WIN_WM_QUIT;
+        q.wp   = g_quit_code;
+        if (win_msg_matches(&q, hWnd, minMsg, maxMsg)) {
+            if (wRemove & 1u) {
+                g_quit_posted = 0;
+            }
+            m = q;
+            found = 1;
+        }
+    }
+    if (found) {
+        win_msg_fill(lpMsg, &m);
+    }
+    sysMutexUnlock(g_msg_mutex);
+    c->eax = found ? 1u : 0u;
 }
 
 static void sh_GetMessageA(Ctx* c) {
-    sh_PeekMessageA(c);
-    if (!c->eax) {
-        sysThreadYield();
+    uint32_t lpMsg  = ARG(0);
+    uint32_t hWnd   = ARG(1);
+    uint32_t minMsg = ARG(2);
+    uint32_t maxMsg = ARG(3);
+    win_ensure_activated();
+    win_msg_init();
+
+    if (hWnd != 0u && g_main_hwnd != 0u && hWnd != g_main_hwnd) {
+        /* invalid window: GetMessage returns -1 (ERROR_INVALID_WINDOW_HANDLE) */
+        win32_set_last_error(1400u);
+        c->eax = 0xFFFFFFFFu;
+        return;
+    }
+
+    sysMutexLock(g_msg_mutex, 0);
+    for (;;) {
+        uint32_t n = (g_msg_tail + MAX_MSG_Q - g_msg_head) % MAX_MSG_Q;
+        int found = 0;
+        WinMsgItem m;
+        memset(&m, 0, sizeof(m));
+        for (uint32_t pos = 0; pos < n; pos++) {
+            uint32_t idx = (g_msg_head + pos) % MAX_MSG_Q;
+            if (win_msg_matches(&g_msg_q[idx], hWnd, minMsg, maxMsg)) {
+                m = g_msg_q[idx];
+                win_msg_remove_at(pos); /* GetMessage always removes */
+                found = 1;
+                break;
+            }
+        }
+        if (found) {
+            win_msg_fill(lpMsg, &m);
+            sysMutexUnlock(g_msg_mutex);
+            c->eax = 1u;
+            return;
+        }
+        /* WM_QUIT is returned regardless of the hWnd/message filters and is the
+         * only case where GetMessage returns 0; an empty queue blocks instead. */
+        if (g_quit_posted) {
+            g_quit_posted = 0;
+            WinMsgItem q;
+            memset(&q, 0, sizeof(q));
+            q.hwnd = 0u;
+            q.msg  = WIN_WM_QUIT;
+            q.wp   = g_quit_code;
+            q.lp   = 0u;
+            win_msg_fill(lpMsg, &q);
+            sysMutexUnlock(g_msg_mutex);
+            c->eax = 0u;
+            return;
+        }
+        sysCondWait(g_msg_cond, 0);
     }
 }
 
@@ -2353,7 +2859,14 @@ static void sh_DispatchMessageA(Ctx* c) {
 }
 
 static void sh_DefWindowProcA(Ctx* c)      { c->eax = 0u; }
-static void sh_PostQuitMessage(Ctx* c)     { (void)c; }
+static void sh_PostQuitMessage(Ctx* c) {
+    win_msg_init();
+    sysMutexLock(g_msg_mutex, 0);
+    g_quit_posted = 1;
+    g_quit_code   = ARG(0);
+    sysCondBroadcast(g_msg_cond);
+    sysMutexUnlock(g_msg_mutex);
+}
 static void sh_GetAsyncKeyState(Ctx* c)    { c->eax = 0u; }
 static void sh_GetKeyState(Ctx* c)         { c->eax = 0u; }
 
@@ -3110,6 +3623,8 @@ void win32_core_init(void) {
     sysMutexAttrInitialize(iattr);
     sysMutexCreate(&g_interlocked_mutex, &iattr);
     sysMutexCreate(&g_cs_init_mutex, &iattr);
+    sync_globals_init();
+    win_msg_init();
 
     heap_init();
     thread_tbl_init();

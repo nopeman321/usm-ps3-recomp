@@ -31,11 +31,22 @@ STATE_FILE = LOOP_DIR / "state.json"
 STATUS_FILE = LOOP_DIR / "STATUS.md"
 REFS = ROOT / "tools" / "rsx_loop" / "references"
 
-SOURCE_RUNTIME = Path(
-    r"C:\Users\Juanjo\.gemini\antigravity\scratch\ps3-monochrome\emulator\rpcs3"
+def _env_path(name: str, default: str) -> Path:
+    """Read an optional path override from the environment (blank falls back)."""
+    value = os.environ.get(name, "").strip().strip('"')
+    return Path(value) if value else Path(default)
+
+
+# Machine-specific roots are configurable; the author's defaults keep working.
+#   USM_RPCS3_SRC  : RPCS3 checkout/folder cloned into build/rsx_loop/rpcs3_lab
+#   USM_GAME_FILES : original PC game "Game Files" folder (USM.exe + data\\)
+SOURCE_RUNTIME = _env_path(
+    "USM_RPCS3_SRC",
+    r"C:\Users\Juanjo\.gemini\antigravity\scratch\ps3-monochrome\emulator\rpcs3",
 )
-GAME_FILES = Path(
-    r"C:\Users\Juanjo\Desktop\Ultimate_Spider_Man_Win_Preinstalled_EN\Game Files"
+GAME_FILES = _env_path(
+    "USM_GAME_FILES",
+    r"C:\Users\Juanjo\Desktop\Ultimate_Spider_Man_Win_Preinstalled_EN\Game Files",
 )
 APP_ID = "USM000001"
 # A distinct process image name prevents unrelated automation that targets
@@ -374,35 +385,86 @@ def seed_rpcs3_cache(elf_path: Path | None = None, source_dirs: int = 2) -> dict
     }
 
 
+def copy_with_retry(src: Path, dst: Path, attempts: int = 40, delay: float = 0.25) -> bool:
+    """Copy a runtime log/artifact after stopping the emulator.
+
+    RPCS3 can keep the VFS log handle open for a short moment after the process
+    exits; a plain copy2 right after stop_own() intermittently fails with
+    PermissionError on Windows. Retry briefly before giving up.
+    """
+    for _ in range(attempts):
+        try:
+            shutil.copy2(src, dst)
+            return True
+        except OSError:
+            time.sleep(delay)
+    return False
+
+
+def deployed_manifest_path() -> Path:
+    return RUNTIME / "deployed_artifacts.json"
+
+
 def deploy_artifacts(pkg_dir: Path | None = None) -> dict:
-    """Copy the candidate game into the private hd0 and wire read-only PC data."""
+    """Copy the candidate game into the private hd0 and wire read-only PC data.
+
+    EBOOT.BIN and PARAM.SFO are mandatory: a missing EBOOT must never fall
+    through to a stale clone binary. Every deployed file is hashed, a manifest
+    is persisted in the clone and launch() refuses to start an EBOOT that does
+    not match it.
+    """
     ensure_clone()
     pkg_dir = pkg_dir or ROOT / "build" / "pkg"
-    if not (pkg_dir / "USRDIR" / "EBOOT.BIN").is_file():
-        raise FileNotFoundError(
-            f"EBOOT.BIN not found under {pkg_dir}; build the package before deploying"
-        )
     game_dir = RUNTIME / "dev_hdd0" / "game" / APP_ID
     usr_dir = game_dir / "USRDIR"
     usr_dir.mkdir(parents=True, exist_ok=True)
+    sources = (
+        (pkg_dir / "PARAM.SFO", game_dir / "PARAM.SFO", True),
+        (pkg_dir / "ICON0.PNG", game_dir / "ICON0.PNG", False),
+        (pkg_dir / "USRDIR" / "EBOOT.BIN", usr_dir / "EBOOT.BIN", True),
+    )
+    missing = [str(src) for src, _dst, required in sources if required and not src.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Required package artifact(s) missing (build the package first): "
+            + ", ".join(missing)
+        )
     copied = {}
-    for src, dst in (
-        (pkg_dir / "PARAM.SFO", game_dir / "PARAM.SFO"),
-        (pkg_dir / "ICON0.PNG", game_dir / "ICON0.PNG"),
-        (pkg_dir / "USRDIR" / "EBOOT.BIN", usr_dir / "EBOOT.BIN"),
-    ):
-        if src.exists():
-            shutil.copy2(src, dst)
-            copied[str(dst.relative_to(RUNTIME))] = {
-                "bytes": dst.stat().st_size,
-                "sha256": sha256(dst),
-            }
+    for src, dst, required in sources:
+        if not src.is_file():
+            if required:  # defensive: already checked above
+                raise FileNotFoundError(str(src))
+            continue
+        if dst.exists():
+            dst.unlink()  # never leave a stale clone binary in place
+        shutil.copy2(src, dst)
+        src_sha = sha256(src)
+        dst_sha = sha256(dst)
+        if dst_sha != src_sha:
+            raise RuntimeError(f"Copy verification failed for {dst} ({dst_sha} != {src_sha})")
+        copied[dst.relative_to(RUNTIME).as_posix()] = {
+            "source": str(src),
+            "source_mtime_ns": src.stat().st_mtime_ns,
+            "bytes": dst.stat().st_size,
+            "sha256": dst_sha,
+        }
     src_exe = GAME_FILES / "USM.exe"
     dst_exe = usr_dir / "USM.exe"
-    if src_exe.exists() and (
-        not dst_exe.exists() or dst_exe.stat().st_size != src_exe.stat().st_size
-    ):
-        shutil.copy2(src_exe, dst_exe)
+    if src_exe.exists():
+        src_hash = sha256(src_exe)
+        if (
+            not dst_exe.exists()
+            or dst_exe.stat().st_size != src_exe.stat().st_size
+            or sha256(dst_exe) != src_hash
+        ):
+            if dst_exe.exists():
+                dst_exe.unlink()
+            shutil.copy2(src_exe, dst_exe)
+            copied[dst_exe.relative_to(RUNTIME).as_posix()] = {
+                "source": str(src_exe),
+                "bytes": dst_exe.stat().st_size,
+                "sha256": src_hash,
+            }
     data_src = GAME_FILES / "data"
     data_dst = usr_dir / "data"
     if data_src.exists() and not data_dst.exists():
@@ -413,9 +475,32 @@ def deploy_artifacts(pkg_dir: Path | None = None) -> dict:
             text=True,
         )
     try:
-        copied["_ppu_cache"] = seed_rpcs3_cache()
+        seed = seed_rpcs3_cache()
     except Exception as exc:  # cache reuse is an optimization, never block a run
-        copied["_ppu_cache"] = {"error": str(exc)}
+        seed = {"error": str(exc)}
+    stripped = ROOT / "build" / "usm_ps3.stripped.elf"
+    eboot_dst = usr_dir / "EBOOT.BIN"
+    if stripped.is_file() and eboot_dst.is_file():
+        seed["stripped_elf"] = {
+            "path": str(stripped),
+            "sha256": sha256(stripped),
+            "mtime_ns": stripped.stat().st_mtime_ns,
+        }
+        if stripped.stat().st_mtime_ns > eboot_dst.stat().st_mtime_ns:
+            seed["warning"] = (
+                "stripped ELF is newer than the deployed EBOOT.BIN; the cache "
+                "seed may target a different executable than the one launched"
+            )
+    copied["_ppu_cache"] = seed
+    deployed_manifest = {
+        "deployed_utc": utc_now(),
+        "pkg_dir": str(pkg_dir),
+        "app_id": APP_ID,
+        "launcher": LAUNCHER_NAME,
+        "files": copied,
+    }
+    write_json(deployed_manifest_path(), deployed_manifest)
+    copied["_manifest"] = str(deployed_manifest_path())
     return copied
 
 
@@ -458,20 +543,26 @@ def _window_rects(pid: int) -> list[dict]:
 
 
 def find_game_windows(pid: int) -> list[dict]:
-    return [
-        w
-        for w in _window_rects(pid)
-        if w["visible"]
-        and (
-            w["minimized"]
-            or (
-                w["width"] >= 320
-                and w["height"] >= 240
-                and "Ultimate Spider-Man" in w["title"]
-            )
-            or "FPS:" in w["title"]
-        )
-    ]
+    """Visible, non-empty game windows of our process only.
+
+    Every title/size clause (including the ``FPS:`` overlay-title fallback) is
+    inside the visible + positive-area + minimum-size guard, so an invisible or
+    zero-sized window can never be selected for capture.
+    """
+    found = []
+    for w in _window_rects(pid):
+        if not w["visible"] or w["width"] <= 0 or w["height"] <= 0:
+            continue
+        title = w["title"]
+        if w["minimized"]:
+            found.append(w)
+        elif (
+            w["width"] >= 320
+            and w["height"] >= 240
+            and ("Ultimate Spider-Man" in title or "FPS:" in title)
+        ):
+            found.append(w)
+    return found
 
 
 def capture_window(pid: int, output: Path) -> dict:
@@ -506,22 +597,40 @@ def capture_window(pid: int, output: Path) -> dict:
     time.sleep(args_settle())
     output.parent.mkdir(parents=True, exist_ok=True)
     image = None
+    method = "window"
     errors = []
     # Pillow can ask Windows for the window directly. If its backend cannot
-    # capture a Vulkan surface, fall back to the visible window rectangle.
+    # capture a Vulkan surface, fall back to the visible window rectangle ONLY
+    # if that window is still the foreground window of our pid; otherwise a
+    # foreign overlapping window would leak into the evidence image.
     try:
         image = ImageGrab.grab(window=win["hwnd"])
     except Exception as exc:  # pragma: no cover - host backend dependent
         errors.append(f"window: {exc}")
     if image is None:
+        fg = user32.GetForegroundWindow()
+        fg_pid = wintypes.DWORD()
+        if fg:
+            user32.GetWindowThreadProcessId(fg, ctypes.byref(fg_pid))
+        if not fg or fg_pid.value != pid:
+            raise RuntimeError(
+                "Direct window capture failed "
+                f"({'; '.join(errors)}) and the foreground window (pid="
+                f"{fg_pid.value}) is not the game pid {pid}; refusing a "
+                "desktop-rectangle capture"
+            )
         rect = win["rect"]
         image = ImageGrab.grab(bbox=tuple(rect), all_screens=True)
+        method = "desktop_bbox_foreground"
+        errors.append("fallback: foreground-verified desktop bbox capture")
     image.save(output)
     return {
         "path": str(output),
         "bytes": output.stat().st_size,
         "size": list(image.size),
         "mode": image.mode,
+        "method": method,
+        "window_targeted": method == "window",
         "window": win,
         "capture_errors": errors,
         "captured_utc": utc_now(),
@@ -599,6 +708,29 @@ def launch(profile: str, run_dir: Path, timeout_s: int = 0) -> dict:
     exe = RUNTIME / LAUNCHER_NAME
     if sha256(exe) != manifest["source_exe_sha256"]:
         raise RuntimeError("Hash del ejecutable del clon cambió.")
+    # The launched EBOOT must be the one deploy_artifacts() copied and hashed:
+    # this prevents benchmarking a stale clone binary left by an earlier build.
+    eboot = RUNTIME / "dev_hdd0" / "game" / APP_ID / "USRDIR" / "EBOOT.BIN"
+    if not eboot.is_file():
+        raise FileNotFoundError(
+            f"EBOOT.BIN no desplegado en el clon ({eboot}); ejecuta deploy_artifacts() antes de launch()"
+        )
+    eboot_sha = sha256(eboot)
+    deployed = read_json(deployed_manifest_path(), {}) or {}
+    files = deployed.get("files") if isinstance(deployed, dict) else None
+    expected = None
+    if isinstance(files, dict):
+        expected = (files.get(eboot.relative_to(RUNTIME).as_posix()) or {}).get("sha256")
+    if not expected:
+        raise RuntimeError(
+            f"Falta el manifiesto de artefactos desplegados ({deployed_manifest_path()}); "
+            "ejecuta deploy_artifacts() antes de launch()"
+        )
+    if eboot_sha != expected:
+        raise RuntimeError(
+            "El EBOOT.BIN del clon no coincide con el último deploy_artifacts() "
+            f"({eboot_sha} != {expected}); redespliega antes de lanzar"
+        )
     for p in psutil.process_iter(["pid", "exe"]):
         try:
             if p.info.get("exe") and _is_inside(Path(p.info["exe"]), RUNTIME):
@@ -620,6 +752,7 @@ def launch(profile: str, run_dir: Path, timeout_s: int = 0) -> dict:
     launch_info = {
         "pid": proc.pid,
         "executable": str(exe),
+        "eboot_sha256": eboot_sha,
         "args": args,
         "profile": profile,
         "started_utc": utc_now(),
@@ -680,7 +813,12 @@ def log_paths() -> dict:
 
 
 def collect_logs(run_dir: Path) -> dict:
-    """Copy bounded snapshots of the clone logs into the immutable run folder."""
+    """Copy bounded snapshots of the clone logs into the immutable run folder.
+
+    Uses copy_with_retry() because RPCS3 may hold a log handle briefly after
+    stop_own(); a failed copy is recorded instead of aborting the collection of
+    the remaining logs.
+    """
     run_dir.mkdir(parents=True, exist_ok=True)
     names = {
         "rpcs3_primary": "RPCS3.log",
@@ -693,6 +831,13 @@ def collect_logs(run_dir: Path) -> dict:
         if not src.exists():
             continue
         dst = run_dir / names[name]
-        shutil.copy2(src, dst)
-        copied[name] = {"source": str(src), "copy": str(dst), "bytes": dst.stat().st_size}
+        if copy_with_retry(src, dst):
+            copied[name] = {
+                "source": str(src),
+                "copy": str(dst),
+                "bytes": dst.stat().st_size,
+                "sha256": sha256(dst),
+            }
+        else:
+            copied[name] = {"source": str(src), "error": "copy failed (still locked?)"}
     return copied

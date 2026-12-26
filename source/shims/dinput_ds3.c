@@ -189,6 +189,7 @@ extern uint32_t win32_shim_new(const char* name, usm_shim_fn fn, int pops);
 #define DI_MAX_BUTTONS            16u
 #define DI_MAX_EFFECTS            32u
 #define DI_EVENT_RING_CAP         64u
+#define DS3_READ_ERR_THRESHOLD    8u    /* consecutive ioPadGetData errors -> neutral + rumble off */
 
 /* ---- GUID representation ---- */
 typedef struct DiGuid {
@@ -200,6 +201,12 @@ typedef struct DiGuid {
 
 static const DiGuid kGuidIUnknown       = { 0x00000000u, 0x0000u, 0x0000u, {0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46} };
 static const DiGuid kGuidIDirectInput8A = { 0xBF798030u, 0x483Au, 0x4DA2u, {0xAA,0x99,0x5D,0x64,0xED,0x36,0x97,0x00} };
+static const DiGuid kGuidIDirectInputDeviceA  = { 0x5944E680u, 0xC92Eu, 0x11CFu, {0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00} };
+static const DiGuid kGuidIDirectInputDevice2A = { 0x5944E682u, 0xC92Eu, 0x11CFu, {0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00} };
+static const DiGuid kGuidIDirectInputDevice7A = { 0x57D7C6BCu, 0x2356u, 0x11D3u, {0x8E,0x9D,0x00,0xC0,0x4F,0x68,0x44,0xAE} };
+static const DiGuid kGuidIDirectInputDevice8A = { 0x54D41080u, 0xDC15u, 0x4833u, {0xA4,0x1B,0x74,0x8F,0x73,0xA3,0x81,0x79} };
+static const DiGuid kGuidIDirectInputEffect   = { 0xE7E1F7C0u, 0x88D2u, 0x11D0u, {0x9A,0xD0,0x00,0xA0,0xC9,0xA0,0x6E,0x35} };
+static const DiGuid kGuidJoystick       = { 0x6F1D2B70u, 0xD5A0u, 0x11CFu, {0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00} };
 static const DiGuid kGuidSysMouse       = { 0x6F1D2B60u, 0xD5A0u, 0x11CFu, {0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00} };
 static const DiGuid kGuidSysKeyboard    = { 0x6F1D2B61u, 0xD5A0u, 0x11CFu, {0xBF,0xC7,0x44,0x45,0x53,0x54,0x00,0x00} };
 static const DiGuid kGuidDs3Instance    = { 0x054C0268u, 0x0000u, 0x0000u, {0x00,0x00,0x50,0x49,0x44,0x56,0x49,0x44} };
@@ -333,6 +340,10 @@ typedef struct Ds3HwState {
     uint32_t    connected_mask;
     uint32_t    poll_count;
     uint32_t    empty_polls;
+    uint32_t    err_polls;          /* ioPadGetData returned an error (IO8) */
+    uint32_t    consec_err_polls;   /* consecutive errors, reset on any success */
+    int         pad_read_fault;     /* set after persistent read errors: neutral + no rumble */
+    int         pad_init_fail_logged;
     uint32_t    combo_toggles;
     uint8_t     cur_small_motor;
     uint8_t     cur_large_motor;
@@ -489,9 +500,22 @@ static uint32_t di_invoke_cb2(Ctx* c, uint32_t cb_addr, uint32_t arg0, uint32_t 
 static void ds3_lock(void);
 static void ds3_unlock(void);
 
-#define DI_EFF_GUEST_POOL_CAP 64u
-static uint32_t g_free_eff_guest[DI_EFF_GUEST_POOL_CAP];
-static uint32_t g_free_eff_guest_n = 0u;
+#define DI_GUEST_COM_POOL_CAP 64u
+static uint32_t g_free_guest[DI_GUEST_COM_POOL_CAP];
+static uint32_t g_free_guest_n = 0u;
+
+/* Recycle a guest COM slot (root, device or effect; all are 8 bytes and are
+ * fully rewritten when reused).  Clears the handle word first so the old guest
+ * pointer can no longer resolve to a host object. */
+static void di_free_guest_com(uint32_t guest_obj) {
+    if (!guest_obj) return;
+    ST32(guest_obj + 4u, 0u);
+    ds3_lock();
+    if (g_free_guest_n < DI_GUEST_COM_POOL_CAP) {
+        g_free_guest[g_free_guest_n++] = guest_obj;
+    }
+    ds3_unlock();
+}
 
 /* ---- COM host object lookup from guest `this` ---- */
 static DiHostObj* di_get_obj(uint32_t guest_this, DiObjKind expected_kind) {
@@ -507,13 +531,11 @@ static DiHostObj* di_get_obj(uint32_t guest_this, DiObjKind expected_kind) {
 
 static uint32_t di_alloc_guest_com(uint32_t vtbl_guest, DiHostObj* host_obj) {
     uint32_t guest_obj = 0u;
-    if (host_obj && host_obj->kind == DI_OBJ_EFFECT) {
-        ds3_lock();
-        if (g_free_eff_guest_n > 0u) {
-            guest_obj = g_free_eff_guest[--g_free_eff_guest_n];
-        }
-        ds3_unlock();
+    ds3_lock();
+    if (g_free_guest_n > 0u) {
+        guest_obj = g_free_guest[--g_free_guest_n];
     }
+    ds3_unlock();
     if (!guest_obj) {
         guest_obj = DI_PERM_ALLOC(8u);
     }
@@ -522,13 +544,11 @@ static uint32_t di_alloc_guest_com(uint32_t vtbl_guest, DiHostObj* host_obj) {
     }
     uint32_t h = handle_alloc(host_obj, USM_HANDLE_DINPUT);
     if (h == USM_INVALID_HANDLE_VALUE) {
-        if (host_obj && host_obj->kind == DI_OBJ_EFFECT) {
-            ds3_lock();
-            if (g_free_eff_guest_n < DI_EFF_GUEST_POOL_CAP) {
-                g_free_eff_guest[g_free_eff_guest_n++] = guest_obj;
-            }
-            ds3_unlock();
+        ds3_lock();
+        if (g_free_guest_n < DI_GUEST_COM_POOL_CAP) {
+            g_free_guest[g_free_guest_n++] = guest_obj;
         }
+        ds3_unlock();
         return 0u;
     }
     host_obj->guest_this = guest_obj;
@@ -555,48 +575,103 @@ typedef struct UsmPineVpad {
 } UsmPineVpad;
 UsmPineVpad g_usm_pine_vpad = { 0u, 0u, 0x80808080u };
 
-static void ds3_hw_ensure_init(void) {
-    if (!g_ds3.mtx_ready) {
-        sys_mutex_attr_t attr;
-        sysMutexAttrInitialize(attr);
-        if (sysMutexCreate(&g_ds3.mtx, &attr) == 0) {
-            g_ds3.mtx_ready = 1;
+static int g_ds3_mtx_creating = 0;
+
+/* Create the pad-state mutex exactly once even if the logic thread and the
+ * overlay/HUD thread race on the first call.  Returns 1 when the mutex exists. */
+static int ds3_mtx_ensure(void) {
+    if (__atomic_load_n(&g_ds3.mtx_ready, __ATOMIC_ACQUIRE)) return 1;
+    for (;;) {
+        int expected = 0;
+        if (__atomic_compare_exchange_n(&g_ds3_mtx_creating, &expected, 1, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            sys_mutex_attr_t attr;
+            sysMutexAttrInitialize(attr);
+            s32 rc = sysMutexCreate(&g_ds3.mtx, &attr);
+            if (rc == 0) {
+                __atomic_store_n(&g_ds3.mtx_ready, 1, __ATOMIC_RELEASE);
+            } else {
+                rc_log("[dinput] ERROR: sysMutexCreate failed: 0x%08x; pad state unsynchronized\n",
+                       (uint32_t)rc);
+            }
+            __atomic_store_n(&g_ds3_mtx_creating, 0, __ATOMIC_RELEASE);
+            return __atomic_load_n(&g_ds3.mtx_ready, __ATOMIC_ACQUIRE);
         }
+        if (__atomic_load_n(&g_ds3.mtx_ready, __ATOMIC_ACQUIRE)) return 1;
+        /* Another thread is creating the mutex right now; spin until it is done. */
     }
+}
+
+static void ds3_hw_ensure_init(void) {
+    (void)ds3_mtx_ensure();
     ds3_lock();
     if (!g_ds3.pad_inited) {
         s32 rc = ioPadInit(DI_MAX_PADS);
+        int ok = 0;
         if (rc == 0) {
-            g_ds3.pad_inited = 1;
+            ok = 1;
+            g_ds3.pad_init_fail_logged = 0;
         } else {
-            /* ioPadInit may return non-zero if already initialized by another subsystem;
-             * proceed and allow ioPadGetInfo2 to report live status. */
-            g_ds3.pad_inited = 1;
+            /* PSL1GHT has no query for "pad manager already initialized".  If
+             * ioPadGetInfo2 works the manager is usable (e.g. another subsystem
+             * initialized it first): accept it and log once.  Otherwise leave
+             * pad_inited clear so reads stay neutral and a later call can retry. */
+            padInfo2 probe;
+            memset(&probe, 0, sizeof(probe));
+            if (ioPadGetInfo2(&probe) == 0) {
+                ok = 1;
+                if (!g_ds3.pad_init_fail_logged) {
+                    g_ds3.pad_init_fail_logged = 1;
+                    rc_log("[dinput] ioPadInit rc=0x%08x but ioPadGetInfo2 works; assuming pad manager already initialized\n",
+                           (uint32_t)rc);
+                }
+            } else if (!g_ds3.pad_init_fail_logged) {
+                g_ds3.pad_init_fail_logged = 1;
+                rc_log("[dinput] ioPadInit failed rc=0x%08x; pad reads stay neutral\n", (uint32_t)rc);
+            }
         }
-        g_ds3.active_port = 0;
-        g_ds3.connected   = 0;
-        memset(g_ds3.press_mode_set, 0, sizeof(g_ds3.press_mode_set));
-        ds3_reset_pad_neutral(&g_ds3.last_data);
+        if (ok) {
+            g_ds3.pad_inited = 1;
+            g_ds3.active_port = 0;
+            g_ds3.connected   = 0;
+            g_ds3.pad_read_fault = 0;
+            g_ds3.consec_err_polls = 0;
+            memset(g_ds3.press_mode_set, 0, sizeof(g_ds3.press_mode_set));
+            ds3_reset_pad_neutral(&g_ds3.last_data);
+        }
     }
     ds3_unlock();
 }
 
 static void ds3_lock(void) {
-    if (g_ds3.mtx_ready) {
+    if (__atomic_load_n(&g_ds3.mtx_ready, __ATOMIC_ACQUIRE)) {
         sysMutexLock(g_ds3.mtx, 0);
     }
 }
 
 static void ds3_unlock(void) {
-    if (g_ds3.mtx_ready) {
+    if (__atomic_load_n(&g_ds3.mtx_ready, __ATOMIC_ACQUIRE)) {
         sysMutexUnlock(g_ds3.mtx);
     }
 }
 
+/* Stop both motors on the last known port (best effort) and forget the cached
+ * motor state.  Called when the pad disconnects or its read stream faults so a
+ * motor cannot stay on with no way to send a later stop command. */
+static void ds3_zero_motors_locked(void) {
+    if (g_ds3.pad_inited && g_ds3.active_port >= 0 &&
+        (g_ds3.cur_small_motor != 0u || g_ds3.cur_large_motor != 0u)) {
+        padActParam act;
+        memset(&act, 0, sizeof(act));
+        ioPadSetActDirect((u32)g_ds3.active_port, &act);
+    }
+    g_ds3.cur_small_motor = 0u;
+    g_ds3.cur_large_motor = 0u;
+}
+
 static void ds3_apply_rumble_locked(uint8_t small_m, uint8_t large_m) {
-    if (!g_ds3.pad_inited || !g_ds3.connected || g_ds3.active_port < 0) {
-        g_ds3.cur_small_motor = 0u;
-        g_ds3.cur_large_motor = 0u;
+    if (!g_ds3.pad_inited || !g_ds3.connected || g_ds3.active_port < 0 || g_ds3.pad_read_fault) {
+        ds3_zero_motors_locked();
         return;
     }
 
@@ -634,6 +709,9 @@ static void ds3_poll_locked(void) {
     memset(&info2, 0, sizeof(info2));
     if (ioPadGetInfo2(&info2) != 0) {
         g_ds3.connected = 0;
+        g_ds3.pad_read_fault = 0;
+        g_ds3.consec_err_polls = 0;
+        ds3_zero_motors_locked();
         ds3_reset_pad_neutral(&g_ds3.last_data);
         return;
     }
@@ -665,9 +743,10 @@ static void ds3_poll_locked(void) {
     int vpad_on = (__atomic_load_n(&g_usm_pine_vpad.magic, __ATOMIC_ACQUIRE) == 0x56504144u) ? 1 : 0;
     if (chosen < 0 && !vpad_on) {
         g_ds3.connected   = 0;
+        ds3_zero_motors_locked();
         g_ds3.active_port = -1;
-        g_ds3.cur_small_motor = 0u;
-        g_ds3.cur_large_motor = 0u;
+        g_ds3.pad_read_fault = 0;
+        g_ds3.consec_err_polls = 0;
         g_ds3.prev_combo_held = 0;
         g_ds3.prev_hud_combo_held = 0;
         ds3_reset_pad_neutral(&g_ds3.last_data);
@@ -686,13 +765,33 @@ static void ds3_poll_locked(void) {
     if (chosen >= 0) {
         padData tmp;
         memset(&tmp, 0, sizeof(tmp));
-        if (ioPadGetData((u32)chosen, &tmp) == 0 && tmp.len > 0) {
-            g_ds3.last_data = tmp;
+        s32 rc = ioPadGetData((u32)chosen, &tmp);
+        if (rc == 0) {
+            g_ds3.consec_err_polls = 0;
+            g_ds3.pad_read_fault = 0;
+            if (tmp.len > 0) {
+                g_ds3.last_data = tmp;
+            } else {
+                /* rc==0 with len==0 is "no new report" (Bluetooth zero-flicker):
+                 * keep the previous state on purpose. */
+                g_ds3.empty_polls++;
+            }
         } else {
+            g_ds3.err_polls++;
             g_ds3.empty_polls++;
+            g_ds3.consec_err_polls++;
+            if (g_ds3.consec_err_polls >= DS3_READ_ERR_THRESHOLD && !g_ds3.pad_read_fault) {
+                /* Persistent read errors: stop showing stale buttons/sticks and
+                 * release the motors instead of freezing the last input forever. */
+                g_ds3.pad_read_fault = 1;
+                ds3_reset_pad_neutral(&g_ds3.last_data);
+                ds3_apply_rumble_locked(0u, 0u);
+            }
         }
     } else {
         ds3_reset_pad_neutral(&g_ds3.last_data);
+        g_ds3.pad_read_fault = 0;
+        g_ds3.consec_err_polls = 0;
     }
 
     if (vpad_on) {
@@ -1096,11 +1195,22 @@ static void di_eff_parse_params(DiEffectObj* eff, uint32_t lpeff, uint32_t flags
 /* [0] IDirectInputEffect::QueryInterface(this, riid, ppvObj) */
 static void shim_eff_QueryInterface(Ctx* restrict c) {
     uint32_t self   = di_arg(c, 0u);
+    uint32_t riid   = di_arg(c, 1u);
     uint32_t ppvOut = di_arg(c, 2u);
     DiEffectObj* eff = (DiEffectObj*)di_get_obj(self, DI_OBJ_EFFECT);
     if (!eff) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
     if (!ppvOut) { di_ret(c, DI_E_POINTER, 3u); return; }
+    ST32(ppvOut, 0u);
+    if (!riid || !usm_guest_ptr_valid(riid, 16u)) { di_ret(c, DI_E_POINTER, 3u); return; }
+    DiGuid g;
+    di_read_guid(riid, &g);
+    if (!di_guid_eq(&g, &kGuidIUnknown) && !di_guid_eq(&g, &kGuidIDirectInputEffect)) {
+        di_ret(c, DI_E_NOINTERFACE, 3u);
+        return;
+    }
+    ds3_lock();
     eff->base.refcount++;
+    ds3_unlock();
     ST32(ppvOut, self);
     di_ret(c, DI_OK, 3u);
 }
@@ -1109,8 +1219,11 @@ static void shim_eff_QueryInterface(Ctx* restrict c) {
 static void shim_eff_AddRef(Ctx* restrict c) {
     DiEffectObj* eff = (DiEffectObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_EFFECT);
     if (!eff) { di_ret(c, 0u, 1u); return; }
+    ds3_lock();
     eff->base.refcount++;
-    di_ret(c, eff->base.refcount, 1u);
+    uint32_t rc = eff->base.refcount;
+    ds3_unlock();
+    di_ret(c, rc, 1u);
 }
 
 /* [2] IDirectInputEffect::Release(this) */
@@ -1119,13 +1232,14 @@ static void shim_eff_Release(Ctx* restrict c) {
     DiEffectObj* eff = (DiEffectObj*)di_get_obj(self, DI_OBJ_EFFECT);
     if (!eff) { di_ret(c, 0u, 1u); return; }
 
+    ds3_lock();
     if (eff->base.refcount > 1u) {
         eff->base.refcount--;
-        di_ret(c, eff->base.refcount, 1u);
+        uint32_t rc = eff->base.refcount;
+        ds3_unlock();
+        di_ret(c, rc, 1u);
         return;
     }
-
-    ds3_lock();
     eff->playing = 0;
     DiDeviceObj* dev = (DiDeviceObj*)handle_get(eff->dev_handle, USM_HANDLE_DINPUT);
     if (dev && dev->base.kind == DI_OBJ_DEVICE) {
@@ -1139,12 +1253,7 @@ static void shim_eff_Release(Ctx* restrict c) {
     ds3_unlock();
 
     uint32_t h = eff->base.handle;
-    ST32(self + 4u, 0u);
-    ds3_lock();
-    if (g_free_eff_guest_n < DI_EFF_GUEST_POOL_CAP) {
-        g_free_eff_guest[g_free_eff_guest_n++] = self;
-    }
-    ds3_unlock();
+    di_free_guest_com(self);
     void* freed = NULL;
     if (handle_free(h, USM_HANDLE_DINPUT, &freed) == 0 && freed) {
         free(freed);
@@ -1333,11 +1442,28 @@ static void shim_eff_Escape(Ctx* restrict c) {
 /* [0] IDirectInputDevice8A::QueryInterface(this, riid, ppvObj) */
 static void shim_dev_QueryInterface(Ctx* restrict c) {
     uint32_t self   = di_arg(c, 0u);
+    uint32_t riid   = di_arg(c, 1u);
     uint32_t ppvOut = di_arg(c, 2u);
     DiDeviceObj* dev = (DiDeviceObj*)di_get_obj(self, DI_OBJ_DEVICE);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
     if (!ppvOut) { di_ret(c, DI_E_POINTER, 3u); return; }
+    ST32(ppvOut, 0u);
+    if (!riid || !usm_guest_ptr_valid(riid, 16u)) { di_ret(c, DI_E_POINTER, 3u); return; }
+    DiGuid g;
+    di_read_guid(riid, &g);
+    /* DirectInputDevice vtables are append-only: the 8A table is a valid
+     * prefix-compatible implementation for the legacy A interface IIDs. */
+    if (!di_guid_eq(&g, &kGuidIUnknown) &&
+        !di_guid_eq(&g, &kGuidIDirectInputDevice8A) &&
+        !di_guid_eq(&g, &kGuidIDirectInputDevice7A) &&
+        !di_guid_eq(&g, &kGuidIDirectInputDevice2A) &&
+        !di_guid_eq(&g, &kGuidIDirectInputDeviceA)) {
+        di_ret(c, DI_E_NOINTERFACE, 3u);
+        return;
+    }
+    ds3_lock();
     dev->base.refcount++;
+    ds3_unlock();
     ST32(ppvOut, self);
     di_ret(c, DI_OK, 3u);
 }
@@ -1346,8 +1472,11 @@ static void shim_dev_QueryInterface(Ctx* restrict c) {
 static void shim_dev_AddRef(Ctx* restrict c) {
     DiDeviceObj* dev = (DiDeviceObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_DEVICE);
     if (!dev) { di_ret(c, 0u, 1u); return; }
+    ds3_lock();
     dev->base.refcount++;
-    di_ret(c, dev->base.refcount, 1u);
+    uint32_t rc = dev->base.refcount;
+    ds3_unlock();
+    di_ret(c, rc, 1u);
 }
 
 /* [2] IDirectInputDevice8A::Release(this) */
@@ -1356,21 +1485,52 @@ static void shim_dev_Release(Ctx* restrict c) {
     DiDeviceObj* dev = (DiDeviceObj*)di_get_obj(self, DI_OBJ_DEVICE);
     if (!dev) { di_ret(c, 0u, 1u); return; }
 
+    ds3_lock();
     if (dev->base.refcount > 1u) {
         dev->base.refcount--;
-        di_ret(c, dev->base.refcount, 1u);
+        uint32_t rc = dev->base.refcount;
+        ds3_unlock();
+        di_ret(c, rc, 1u);
         return;
     }
-
-    ds3_lock();
     if (dev->dev_kind == DI_DEV_GAMEPAD) {
         dev->acquired = 0;
         ds3_apply_rumble_locked(0u, 0u);
     }
+    /* Effects created from this device are destroyed with it (otherwise their
+     * device handle stops resolving and they leak forever). */
+    uint32_t eff_handles[DI_MAX_EFFECTS];
+    uint32_t eff_guest[DI_MAX_EFFECTS];
+    uint32_t n_eff = 0u;
+    for (uint32_t i = 0u; i < DI_MAX_EFFECTS; i++) {
+        uint32_t eh = dev->effect_handles[i];
+        dev->effect_handles[i] = 0u;
+        if (!eh) continue;
+        DiEffectObj* eff = (DiEffectObj*)handle_get(eh, USM_HANDLE_DINPUT);
+        if (eff && eff->base.kind == DI_OBJ_EFFECT) {
+            eff->playing = 0;
+            eff->downloaded = 0;
+            eff->dev_handle = 0u;
+            eff_handles[n_eff] = eh;
+            eff_guest[n_eff] = eff->base.guest_this;
+        } else {
+            eff_handles[n_eff] = eh;
+            eff_guest[n_eff] = 0u;
+        }
+        n_eff++;
+    }
     ds3_unlock();
 
+    for (uint32_t i = 0u; i < n_eff; i++) {
+        void* efreed = NULL;
+        if (handle_free(eff_handles[i], USM_HANDLE_DINPUT, &efreed) == 0 && efreed) {
+            free(efreed);
+        }
+        if (eff_guest[i]) di_free_guest_com(eff_guest[i]);
+    }
+
     uint32_t h = dev->base.handle;
-    ST32(self + 4u, 0u);
+    di_free_guest_com(self);
     void* freed = NULL;
     if (handle_free(h, USM_HANDLE_DINPUT, &freed) == 0 && freed) {
         free(freed);
@@ -1517,9 +1677,10 @@ static void shim_dev_EnumObjects(Ctx* restrict c) {
             }
         }
     } else {
-        /* Keyboard: enumerate keys 1..127 */
+        /* Keyboard: enumerate all 256 DIK slots (0..255) so EnumObjects agrees
+         * with GetCapabilities' dwButtons=256 and the 256-byte state buffer. */
         if (dwFlags == DIDFT_ALL || (dwFlags & DIDFT_PSHBUTTON) != 0u) {
-            for (uint32_t i = 1u; i < 128u && cont; i++) {
+            for (uint32_t i = 0u; i < 256u && cont; i++) {
                 char kname[16];
                 kname[0] = 'K'; kname[1] = 'e'; kname[2] = 'y'; kname[3] = ' ';
                 uint32_t v = i;
@@ -1760,6 +1921,7 @@ static void shim_dev_GetDeviceState(Ctx* restrict c) {
     uint32_t cbData  = di_arg(c, 1u);
     uint32_t lpvData = di_arg(c, 2u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
+    if (!dev->acquired) { di_ret(c, DIERR_NOTACQUIRED, 3u); return; }
     if (!lpvData || cbData == 0u) { di_ret(c, DI_E_POINTER, 3u); return; }
 
     /* Auto-zero entire guest output buffer in Little-Endian */
@@ -1906,7 +2068,9 @@ static void shim_dev_GetDeviceData(Ctx* restrict c) {
     uint32_t dwFlags     = di_arg(c, 4u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 5u); return; }
     if (!pdwInOut || cbObjData < 16u) { di_ret(c, DI_E_INVALIDARG, 5u); return; }
+    if (!dev->acquired) { ST32(pdwInOut, 0u); di_ret(c, DIERR_NOTACQUIRED, 5u); return; }
 
+    ds3_hw_ensure_init();
     ds3_lock();
     if (dev->dev_kind == DI_DEV_GAMEPAD) {
         ds3_poll_locked();
@@ -2129,9 +2293,9 @@ static void shim_dev_CreateEffect(Ctx* restrict c) {
 
     if (!slot_found) {
         uint32_t h = eff->base.handle;
-        ST32(guest_eff + 4u, 0u);
         void* p = NULL;
         if (handle_free(h, USM_HANDLE_DINPUT, &p) == 0 && p) free(p);
+        di_free_guest_com(guest_eff);
         di_ret(c, DI_E_OUTOFMEMORY, 5u);
         return;
     }
@@ -2307,6 +2471,7 @@ static void shim_dev_Escape(Ctx* restrict c) {
 static void shim_dev_Poll(Ctx* restrict c) {
     DiDeviceObj* dev = (DiDeviceObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_DEVICE);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 1u); return; }
+    if (!dev->acquired) { di_ret(c, DIERR_NOTACQUIRED, 1u); return; }
 
     if (dev->dev_kind == DI_DEV_GAMEPAD) {
         ds3_hw_ensure_init();
@@ -2363,17 +2528,20 @@ static void shim_di8_QueryInterface(Ctx* restrict c) {
     DiRootObj* root = (DiRootObj*)di_get_obj(self, DI_OBJ_ROOT);
     if (!root) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
     if (!ppvOut) { di_ret(c, DI_E_POINTER, 3u); return; }
-
-    if (riid) {
-        DiGuid g;
-        di_read_guid(riid, &g);
-        if (!di_guid_eq(&g, &kGuidIUnknown) && !di_guid_eq(&g, &kGuidIDirectInput8A)) {
-            ST32(ppvOut, 0u);
-            di_ret(c, DI_E_NOINTERFACE, 3u);
-            return;
-        }
+    ST32(ppvOut, 0u);
+    if (!riid || !usm_guest_ptr_valid(riid, 16u)) {
+        di_ret(c, DI_E_POINTER, 3u);
+        return;
     }
+    DiGuid g;
+    di_read_guid(riid, &g);
+    if (!di_guid_eq(&g, &kGuidIUnknown) && !di_guid_eq(&g, &kGuidIDirectInput8A)) {
+        di_ret(c, DI_E_NOINTERFACE, 3u);
+        return;
+    }
+    ds3_lock();
     root->base.refcount++;
+    ds3_unlock();
     ST32(ppvOut, self);
     di_ret(c, DI_OK, 3u);
 }
@@ -2382,8 +2550,11 @@ static void shim_di8_QueryInterface(Ctx* restrict c) {
 static void shim_di8_AddRef(Ctx* restrict c) {
     DiRootObj* root = (DiRootObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_ROOT);
     if (!root) { di_ret(c, 0u, 1u); return; }
+    ds3_lock();
     root->base.refcount++;
-    di_ret(c, root->base.refcount, 1u);
+    uint32_t rc = root->base.refcount;
+    ds3_unlock();
+    di_ret(c, rc, 1u);
 }
 
 /* [2] IDirectInput8A::Release(this) */
@@ -2392,14 +2563,18 @@ static void shim_di8_Release(Ctx* restrict c) {
     DiRootObj* root = (DiRootObj*)di_get_obj(self, DI_OBJ_ROOT);
     if (!root) { di_ret(c, 0u, 1u); return; }
 
+    ds3_lock();
     if (root->base.refcount > 1u) {
         root->base.refcount--;
-        di_ret(c, root->base.refcount, 1u);
+        uint32_t rc = root->base.refcount;
+        ds3_unlock();
+        di_ret(c, rc, 1u);
         return;
     }
+    ds3_unlock();
 
     uint32_t h = root->base.handle;
-    ST32(self + 4u, 0u);
+    di_free_guest_com(self);
     void* freed = NULL;
     if (handle_free(h, USM_HANDLE_DINPUT, &freed) == 0 && freed) {
         free(freed);
@@ -2426,8 +2601,14 @@ static void shim_di8_CreateDevice(Ctx* restrict c) {
         kind = DI_DEV_KEYBOARD;
     } else if (di_guid_eq(&g, &kGuidSysMouse)) {
         kind = DI_DEV_MOUSE;
-    } else {
+    } else if (di_guid_eq(&g, &kGuidDs3Instance) || di_guid_eq(&g, &kGuidDs3Product) ||
+               di_guid_eq(&g, &kGuidJoystick)) {
         kind = DI_DEV_GAMEPAD;
+    } else {
+        /* Unknown instance/class GUID: DirectInput reports the device as not
+         * registered instead of silently handing out a gamepad. */
+        di_ret(c, DIERR_DEVICENOTREG, 4u);
+        return;
     }
 
     DiDeviceObj* dev = (DiDeviceObj*)calloc(1, sizeof(DiDeviceObj));
@@ -2480,11 +2661,14 @@ static void shim_di8_EnumDevices(Ctx* restrict c) {
     uint32_t inst_buf  = (saved_esp - 592u) & ~0xFu;
     c->esp = inst_buf;
 
-    int want_pad   = (dev_type == DI8DEVCLASS_ALL || dev_type == DI8DEVCLASS_GAMECTRL ||
+    int want_pad   = (dev_type == DI8DEVCLASS_ALL || dev_type == DI8DEVCLASS_DEVICE ||
+                      dev_type == DI8DEVCLASS_GAMECTRL ||
                       dev_type == DI8DEVTYPE_GAMEPAD || dev_type == DI8DEVTYPE_JOYSTICK);
-    int want_kbd   = (dev_type == DI8DEVCLASS_ALL || dev_type == DI8DEVCLASS_KEYBOARD ||
+    int want_kbd   = (dev_type == DI8DEVCLASS_ALL || dev_type == DI8DEVCLASS_DEVICE ||
+                      dev_type == DI8DEVCLASS_KEYBOARD ||
                       dev_type == DI8DEVTYPE_KEYBOARD);
-    int want_mouse = (dev_type == DI8DEVCLASS_ALL || dev_type == DI8DEVCLASS_POINTER ||
+    int want_mouse = (dev_type == DI8DEVCLASS_ALL || dev_type == DI8DEVCLASS_DEVICE ||
+                      dev_type == DI8DEVCLASS_POINTER ||
                       dev_type == DI8DEVTYPE_MOUSE);
 
     int cont = 1;
@@ -2518,6 +2702,11 @@ static void shim_di8_GetDeviceStatus(Ctx* restrict c) {
         di_ret(c, DI_OK, 2u);
         return;
     }
+    if (!di_guid_eq(&g, &kGuidDs3Instance) && !di_guid_eq(&g, &kGuidDs3Product) &&
+        !di_guid_eq(&g, &kGuidJoystick)) {
+        di_ret(c, DI_NOTATTACHED, 2u);
+        return;
+    }
     ds3_hw_ensure_init();
     ds3_lock();
     ds3_poll_locked();
@@ -2541,9 +2730,24 @@ static void shim_di8_Initialize(Ctx* restrict c) {
 
 /* [8] IDirectInput8A::FindDevice(this, rguidClass, ptszName, pguidInstance) */
 static void shim_di8_FindDevice(Ctx* restrict c) {
+    DiRootObj* root = (DiRootObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_ROOT);
+    uint32_t rguid  = di_arg(c, 1u);
     uint32_t pguid = di_arg(c, 3u);
-    if (!pguid) { di_ret(c, DI_E_POINTER, 4u); return; }
-    di_write_guid(pguid, &kGuidDs3Instance);
+    if (!root) { di_ret(c, DI_E_INVALIDARG, 4u); return; }
+    if (!rguid || !pguid) { di_ret(c, DI_E_POINTER, 4u); return; }
+    DiGuid g;
+    di_read_guid(rguid, &g);
+    if (di_guid_eq(&g, &kGuidSysKeyboard)) {
+        di_write_guid(pguid, &kGuidSysKeyboard);
+    } else if (di_guid_eq(&g, &kGuidSysMouse)) {
+        di_write_guid(pguid, &kGuidSysMouse);
+    } else if (di_guid_eq(&g, &kGuidJoystick) || di_guid_eq(&g, &kGuidDs3Instance) ||
+               di_guid_eq(&g, &kGuidDs3Product)) {
+        di_write_guid(pguid, &kGuidDs3Instance);
+    } else {
+        di_ret(c, DIERR_DEVICENOTREG, 4u);
+        return;
+    }
     di_ret(c, DI_OK, 4u);
 }
 
@@ -2762,7 +2966,7 @@ void dinput_ds3_register_shims(void) {
 }
 
 void dinput_ds3_shutdown(void) {
-    if (!g_ds3.mtx_ready) {
+    if (!__atomic_load_n(&g_ds3.mtx_ready, __ATOMIC_ACQUIRE)) {
         return;
     }
     ds3_lock();
@@ -2776,7 +2980,7 @@ void dinput_ds3_shutdown(void) {
     ds3_unlock();
 
     sysMutexDestroy(g_ds3.mtx);
-    g_ds3.mtx_ready = 0;
+    __atomic_store_n(&g_ds3.mtx_ready, 0, __ATOMIC_RELEASE);
 }
 
 /* ============================================================================

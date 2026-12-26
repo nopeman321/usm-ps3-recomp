@@ -23,6 +23,13 @@
 #include "shims/handle_table.h"
 #include "telemetry.h"
 
+#ifndef USM_NATIVE_PROF
+/* Profiling stays ON by default: the heartbeat m8/m10b/m10e breakdown is the
+ * project's main profiler for the 60 FPS loop. Build with -DUSM_NATIVE_PROF=0
+ * to strip the timers from release/perf runs if ever needed. */
+#define USM_NATIVE_PROF 1
+#endif
+
 extern float    d3d9_rsx_get_density_cap(void);
 extern void     d3d9_rsx_set_ps_fast(uint32_t ps_g);
 extern void     d3d9_rsx_set_vs_decl_fast(uint32_t decl_g, uint32_t vs_g);
@@ -87,7 +94,6 @@ static uint32_t         g_pipe_wscratch = 0u;
 /* Large tables live in guest arena (0 additional XDR cost). */
 static Fork*     g_fork      = NULL;
 static uint32_t  g_wov_mem   = 0u;
-static uint32_t* g_slab      = NULL; /* SLAB_LATE * 2 uint32_t */
 static uint32_t* g_free_late = NULL; /* FREE_LATE uint32_t */
 
 /* Small hot tables in static BSS (~41 KB total). */
@@ -95,18 +101,16 @@ static uint32_t g_rows_m[1024];
 static uint32_t g_rows_w[1024];
 static uint32_t g_wov_key[WOV_N];
 static uint32_t g_wov_gen[WOV_N];
-static uint32_t g_rel[REL_LATE];
-static uint32_t g_rel_n = 0u;
-static uint32_t g_slab_n = 0u;
 static uint32_t g_free_n = 0u;
 static volatile uint32_t g_fgen = 0u;
-static sys_mutex_t g_slab_mtx;
 static sys_mutex_t g_free_mtx;
 static int g_defer_mtx_ready = 0;
 
 /* Worker EXEC timebase accumulator (79.8 MHz) */
+#if USM_NATIVE_PROF
 static uint64_t g_pipe_w_tb_acc = 0ull;
 static uint64_t s_tb_wf_ex      = 0ull;
+#endif
 static const char* g_pipe_why   = NULL;
 
 static inline uint32_t row_hash(uint32_t p) { return (p * 2654435761u) >> 17; }
@@ -128,7 +132,7 @@ static inline float bswap_u32_to_f32(uint32_t le_raw) {
 }
 
 static void fork_save(uint32_t a) {
-    uint32_t g = g_fgen;
+    uint32_t g = __atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE);
     if (!g || !g_fork) return;
     rows_mark(g_rows_m, a);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -146,7 +150,7 @@ static void fork_save(uint32_t a) {
 }
 
 static const uint32_t* fork_find(uint32_t a) {
-    uint32_t g = g_fgen;
+    uint32_t g = __atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE);
     if (!g || !g_fork) return NULL;
     for (uint32_t i = (a * 2654435761u) >> 20, n = 0u; n < 64u; i = (i + 1u) & (FORK_N - 1u), n++) {
         Fork* f = &g_fork[i];
@@ -157,7 +161,7 @@ static const uint32_t* fork_find(uint32_t a) {
 }
 
 static uint32_t wov_find(uint32_t a, int add) {
-    uint32_t g = g_fgen;
+    uint32_t g = __atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE);
     if (!g || !g_wov_mem) return 0u;
     for (uint32_t i = (a * 2654435761u) >> 20, n = 0u; n < 64u; i = (i + 1u) & (WOV_N - 1u), n++) {
         if (g_wov_gen[i] == g && g_wov_key[i] == a) return g_wov_mem + 64u * i;
@@ -207,7 +211,7 @@ static inline void ldv4(float* d, uint32_t a) {
 static inline void stv4(uint32_t a, const float* s) {
     uintptr_t p = RC_P(a);
     if (__builtin_expect((p & 7u) == 0u, 1)) {
-        uint64_t* q = (uint64_t*)p;
+        rc_u64* q = (rc_u64*)p; /* may_alias: guest RAM is also touched by lifted byte/LE accesses */
         q[0] = ((uint64_t)__builtin_bswap32(B(s[0])) << 32) | __builtin_bswap32(B(s[1]));
         q[1] = ((uint64_t)__builtin_bswap32(B(s[2])) << 32) | __builtin_bswap32(B(s[3]));
         return;
@@ -225,7 +229,7 @@ static inline void ldv_n(float* d, uint32_t a, int n) {
 }
 
 static inline void read_mat(Ctx* restrict c, uint32_t mp, float* m, int n) {
-    if (__builtin_expect(c != g_pipe_wc || !g_fgen, 1)) {
+    if (__builtin_expect(c != g_pipe_wc || !__atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE), 1)) {
         ldv_n(m, mp, n);
         return;
     }
@@ -251,7 +255,7 @@ static inline void read_mat(Ctx* restrict c, uint32_t mp, float* m, int n) {
 }
 
 static inline void ldw(Ctx* restrict c, float* d, uint32_t p, int n) {
-    if (__builtin_expect(c != g_pipe_wc || !g_fgen || !row_kept(p), 1)) {
+    if (__builtin_expect(c != g_pipe_wc || !__atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE) || !row_kept(p), 1)) {
         ldv_n(d, p, n);
         return;
     }
@@ -462,7 +466,7 @@ void __attribute__((hot)) f_415a30(Ctx* restrict c) {
         if (r < 3) dir3(o + 4 * r, b, b + 4, b + 8, a + 4 * r);
         else pt3(o + 12, b, b + 4, b + 8, b + 12, a + 12);
     }
-    if (__builtin_expect(g_fgen != 0u && c != g_pipe_wc, 0)) {
+    if (__builtin_expect(__atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE) != 0u && c != g_pipe_wc, 0)) {
         fork_save(dst);
     }
     for (int r = 0; r < 4; r++) {
@@ -583,8 +587,8 @@ void __attribute__((hot)) f_75bf10(Ctx* restrict c) {
     STF32(out + 8u,  s2 * LDF32(p + 8u));
     STF32(out + 12u, s3 * LDF32(p + 12u));
     c->eax = out;
-    c->ecx = r;
-    c->edx = 0u;
+    /* Lifted fo_75bf10 never writes ecx/edx (RC_RETCHK keeps the incoming
+     * values); only eax is returned. */
     ret_pop(c, 0u);
 }
 
@@ -647,7 +651,7 @@ void __attribute__((hot)) f_5044f0(Ctx* restrict c) {
  * ------------------------------------------------------------------------- */
 
 void __attribute__((hot)) f_76dc30(Ctx* restrict c) {
-    if (__builtin_expect(g_pipe_wbusy && c != g_pipe_wc, 0)) {
+    if (__builtin_expect(__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc, 0)) {
         g_pipe_why = "76dc30";
         pipe_fence();
     }
@@ -688,9 +692,14 @@ void __attribute__((hot)) f_76dba0(Ctx* restrict c) {
     uint32_t sp = c->esp;
     float v = LDF32(sp + 4u) * LDF32(0x93af20u);
     uint32_t bits = B(v);
-    uint32_t saved_ecx = c->ecx;
     uint32_t saved_ebx = c->ebx, saved_ebp = c->ebp;
     uint32_t saved_esi = c->esi, saved_edi = c->edi;
+    /* 76dbab fstp dword [esp+8]: the scaled float is written back into the
+     * caller's argument slot (sp+4 in native terms; entry esp points at the
+     * return address).  The pushed-ecx slot at sp-4 is overwritten with the
+     * float bits (76dbbd) and is what the final pop ecx reads. */
+    STF32(sp + 4u, v);
+    ST32(sp - 4u, bits);
     if (__builtin_expect(LDF32(0x973a20u) != v, 1)) {
         uint32_t dev = LD32(0x971f94u);
         uint32_t vt  = LD32(dev);
@@ -702,6 +711,7 @@ void __attribute__((hot)) f_76dba0(Ctx* restrict c) {
         c->edx = bits;
         c->esp = callsp;
         rc_call(c, LD32(vt + 0xe4u), 0x76dbe0u);
+        c->eax = bits; /* 76dbe0 mov eax, [esp+8] */
         ST32(0x973a20u, bits);
     }
     if (__builtin_expect(LDF32(0x973a24u) != v, 1)) {
@@ -716,8 +726,15 @@ void __attribute__((hot)) f_76dba0(Ctx* restrict c) {
         c->esp = callsp;
         rc_call(c, LD32(vt + 0xe4u), 0x76dc17u);
         ST32(0x973a24u, bits);
+        c->edx = bits; /* 76dc17 mov edx, [esp+8] */
+        /* eax is the virtual setter's return value, exactly as lifted. */
+    } else {
+        /* 76dbfa fucompp / 76dbfc fnstsw ax: on equality the low word of eax
+         * becomes the emulated FPU status word (fcc=0x4000, bit5 set, TOP). */
+        c->eax = (bits & 0xffff0000u) |
+                 (uint32_t)(uint16_t)(0x4020u | ((c->ftop & 7u) << 11));
     }
-    c->ecx = saved_ecx;
+    c->ecx = bits; /* 76dbf7 / 76dc21 pop ecx */
     c->ebx = saved_ebx;
     c->ebp = saved_ebp;
     c->esi = saved_esi;
@@ -888,7 +905,7 @@ void __attribute__((hot)) f_76a030(Ctx* restrict c) {
 }
 
 void __attribute__((hot)) f_772250(Ctx* restrict c) {
-    if (__builtin_expect(g_pipe_wbusy && c != g_pipe_wc, 0)) {
+    if (__builtin_expect(__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc, 0)) {
         g_pipe_why = "772250";
         pipe_fence();
     }
@@ -903,7 +920,7 @@ void __attribute__((hot)) f_772250(Ctx* restrict c) {
 }
 
 void __attribute__((hot)) f_772270(Ctx* restrict c) {
-    if (__builtin_expect(g_pipe_wbusy && c != g_pipe_wc, 0)) {
+    if (__builtin_expect(__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc, 0)) {
         g_pipe_why = "772270";
         pipe_fence();
     }
@@ -925,6 +942,7 @@ static uint32_t g_logic_tick    = 0u;
 static uint32_t g_pool_free_gen = 0u;
 static int      g_slow          = 0;
 
+#if USM_NATIVE_PROF
 /* Per-frame usm_logic phase profiler (79.8 MHz Cell timebase -> ms_x100) */
 static uint64_t s_tb_tk = 0ull, s_tb_wf = 0ull, s_tb_ex = 0ull;
 static uint64_t s_tb_pt = 0ull, s_tb_an = 0ull, s_tb_rc = 0ull;
@@ -933,10 +951,12 @@ static uint32_t s_cnt_pt = 0u;
 static uint32_t g_np_tk_x100 = 0u, g_np_bd_x100 = 0u, g_np_ex_x100 = 0u;
 static uint32_t g_np_pt_x100 = 0u, g_np_an_x100 = 0u, g_np_rc_x100 = 0u;
 static uint32_t g_np_pt_cnt  = 0u;
+#endif
 
 /* M8 sub-phase counters (written from recomp_100.c / recomp_106.c / native.c) */
 uint64_t g_m8_tb[10] = { 0ull };
 uint32_t g_m8_cnt[3] = { 0u };
+#if USM_NATIVE_PROF
 static uint32_t g_np_m8_x100[10] = { 0u };
 static uint32_t g_np_m8_cnt[3]   = { 0u };
 
@@ -983,8 +1003,19 @@ void m10_prof_fmt(uint32_t grp, char* out, size_t cap) {
         arr[best].fn = 0u;
     }
 }
+#else
+void m10_prof_add(uint32_t grp, uint32_t fn, uint64_t dt) {
+    (void)grp; (void)fn; (void)dt;
+}
+
+void m10_prof_fmt(uint32_t grp, char* out, size_t cap) {
+    (void)grp;
+    if (out && cap > 0u) out[0] = '\0';
+}
+#endif
 
 void native_perf_on_present(void) {
+#if USM_NATIVE_PROF
     uint64_t bd = (s_tb_wf > s_tb_wf_ex) ? (s_tb_wf - s_tb_wf_ex) : 0ull;
     uint64_t w_ex = __atomic_exchange_n(&g_pipe_w_tb_acc, 0ull, __ATOMIC_RELAXED);
     uint64_t ex = g_pipe_enabled ? w_ex : s_tb_ex;
@@ -1007,10 +1038,12 @@ void native_perf_on_present(void) {
     memset(g_m10_live, 0, sizeof(g_m10_live));
     s_tb_tk = s_tb_wf = s_tb_wf_ex = s_tb_ex = s_tb_pt = s_tb_an = s_tb_rc = 0ull;
     s_cnt_pt = 0u;
+#endif
 }
 
 void native_perf_get_stats(UsmNativePerf* out) {
     if (!out) return;
+#if USM_NATIVE_PROF
     out->tick_ms       = (float)__atomic_load_n(&g_np_tk_x100, __ATOMIC_RELAXED) * 0.01f;
     out->build_ms      = (float)__atomic_load_n(&g_np_bd_x100, __ATOMIC_RELAXED) * 0.01f;
     out->exec_ms       = (float)__atomic_load_n(&g_np_ex_x100, __ATOMIC_RELAXED) * 0.01f;
@@ -1031,6 +1064,9 @@ void native_perf_get_stats(UsmNativePerf* out) {
     out->c_af0         = __atomic_load_n(&g_np_m8_cnt[0], __ATOMIC_RELAXED);
     out->c_b50         = __atomic_load_n(&g_np_m8_cnt[1], __ATOMIC_RELAXED);
     out->c_ex0         = __atomic_load_n(&g_np_m8_cnt[2], __ATOMIC_RELAXED);
+#else
+    memset(out, 0, sizeof(*out));
+#endif
 }
 
 /* -------------------------------------------------------------------------
@@ -1066,12 +1102,16 @@ static void pipe_worker_main(void* arg) {
         }
         sysMutexUnlock(g_pipe_mtx);
 
+#if USM_NATIVE_PROF
         uint64_t t0 = native_read_tb();
+#endif
         rc_fldcw(w, g_pipe_wfcw);
         pipe_call0(w, fo_76ea10, g_pipe_warg);
         d3d9_rsx_unbind_stream0();
         pipe_call0(w, fo_775170, 0u);
+#if USM_NATIVE_PROF
         __atomic_fetch_add(&g_pipe_w_tb_acc, native_read_tb() - t0, __ATOMIC_RELAXED);
+#endif
 
         sysMutexLock(g_pipe_mtx, 0);
         g_pipe_has_job = 0;
@@ -1091,23 +1131,20 @@ static void pipe_start(void) {
     sysMutexCreate(&g_pipe_mtx, &mattr);
     sysCondCreate(&g_pipe_job_cond, g_pipe_mtx, &cattr);
     sysCondCreate(&g_pipe_done_cond, g_pipe_mtx, &cattr);
-    sysMutexCreate(&g_slab_mtx, &mattr);
     sysMutexCreate(&g_free_mtx, &mattr);
     g_defer_mtx_ready = 1;
 
     uint32_t fork_g = win32_arena_alloc((uint32_t)(FORK_N * sizeof(Fork)));
     uint32_t wov_g  = win32_arena_alloc(WOV_N * 64u);
-    uint32_t slab_g = win32_arena_alloc(SLAB_LATE * 8u);
     uint32_t free_g = win32_arena_alloc(FREE_LATE * 4u);
-    if (!fork_g || !wov_g || !slab_g || !free_g) {
-        rc_log("[PIPE] disabled: guest arena alloc failed (fork=%x wov=%x slab=%x free=%x)\n",
-               fork_g, wov_g, slab_g, free_g);
+    if (!fork_g || !wov_g || !free_g) {
+        rc_log("[PIPE] disabled: guest arena alloc failed (fork=%x wov=%x free=%x)\n",
+               fork_g, wov_g, free_g);
         g_pipe_enabled = 0;
         return;
     }
     g_fork      = (Fork*)RC_H(fork_g);
     g_wov_mem   = wov_g;
-    g_slab      = (uint32_t*)RC_H(slab_g);
     g_free_late = (uint32_t*)RC_H(free_g);
     memset(g_fork, 0, FORK_N * sizeof(Fork));
     for (unsigned k = 0u; k < rc_tls_n; k++) {
@@ -1131,9 +1168,11 @@ static void pipe_start(void) {
 }
 
 int pipe_defer_release(Ctx* c, uint32_t obj_g) {
-    if (c != g_pipe_mc || g_rel_n >= REL_LATE) return 0;
-    g_rel[g_rel_n++] = obj_g;
-    return 1;
+    /* No deferred COM releases: callers fall back to pipe_fence_d3d() + the
+     * real Release, so lifetime/order stays exactly synchronous while the
+     * worker is fenced before the object can be destroyed. */
+    (void)c; (void)obj_g;
+    return 0;
 }
 
 int pipe_defer_free(uint32_t guest_ptr) {
@@ -1147,7 +1186,7 @@ int pipe_defer_free(uint32_t guest_ptr) {
 }
 
 int pipe_skip_unbind(Ctx* c) {
-    return g_pipe_wbusy && c != g_pipe_wc;
+    return __atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc;
 }
 
 static void pipe_fence(void) {
@@ -1166,14 +1205,12 @@ static void pipe_fence(void) {
     }
     sysMutexUnlock(g_pipe_mtx);
 
-    g_fgen = 0u;
+    __atomic_store_n(&g_fgen, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&g_pipe_wbusy, 0, __ATOMIC_RELEASE);
 
-    for (unsigned k = 0u; k < rc_tls_n; k++) {
-        if (rc_tls_flag[k] & 2u) {
-            memcpy((void*)RC_P(rc_tls_addr0[k]), (const void*)RC_P(g_pipe_wtls[k]), rc_tls_size[k]);
-        }
-    }
+    /* TLS blocks are per-thread state: the worker keeps its own copies and
+     * they are never merged back into main (the old flag&2 loop was dead
+     * because no TLS slot is marked copy-back). */
     if (g_free_late && g_free_n > 0u) {
         sysMutexLock(g_free_mtx, 0);
         uint32_t nf = g_free_n;
@@ -1181,42 +1218,30 @@ static void pipe_fence(void) {
         sysMutexUnlock(g_free_mtx);
         for (uint32_t i = 0u; i < nf; i++) win32_arena_free(g_free_late[i]);
     }
-    if (g_slab && g_slab_n > 0u) {
-        sysMutexLock(g_slab_mtx, 0);
-        uint32_t ns = g_slab_n;
-        g_slab_n = 0u;
-        sysMutexUnlock(g_slab_mtx);
-        for (uint32_t i = 0u; i < ns; i++) {
-            uint32_t args[2] = { g_slab[i * 2u], g_slab[i * 2u + 1u] };
-            win32_guest_call(0x59dca0u, 2, args);
-        }
-    }
-    for (uint32_t i = 0u; i < g_rel_n; i++) {
-        d3d9_rsx_release_deferred(g_rel[i]);
-    }
-    g_rel_n = 0u;
 }
 
 void pipe_fence_d3d(Ctx* c, const char* name) {
-    if (g_pipe_wbusy && c != g_pipe_wc) {
+    if (__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc) {
         g_pipe_why = name;
         pipe_fence();
     }
 }
 
-static uint32_t s_scr_a = 0u, s_scr_b = 0u, s_scr_w = 0u;
+static uint32_t s_scr_a = 0u, s_scr_b = 0u, s_scr_w = 0u, s_scr_sz = 0u;
 
 static int pipe_ensure_scratch_slices(void) {
     uint32_t base = LD32(0x971f08u);
     uint32_t sz   = LD32(0x971f10u);
-    if (base == 0u || sz < 0x10000u) return 0;
-    if (base != s_scr_a && base != s_scr_b) {
+    /* Need at least 512 KB so the worker slice W is >= 64 KB. */
+    if (base == 0u || sz < 0x80000u) return 0;
+    if ((base != s_scr_a && base != s_scr_b) || sz != s_scr_sz) {
         /* Split the game's existing 8 MB scratch arena into A (3.5 MB), B (3.5 MB), W (1.0 MB)
          * so parallel EXEC uses 0 bytes of extra guest heap and 0 extra XDR. */
         uint32_t half = ((sz * 7u) / 16u) & ~15u;
         s_scr_a = base;
         s_scr_b = base + half;
         s_scr_w = base + half * 2u;
+        s_scr_sz = sz;
         g_pipe_wscratch = s_scr_w;
         rc_log("[PIPE] split scratch arena (%u KB): A=0x%08x B=0x%08x W=0x%08x\n",
                sz >> 10, s_scr_a, s_scr_b, s_scr_w);
@@ -1237,11 +1262,15 @@ static void pipe_arena_flip(void) {
 static void pipe_handoff(Ctx* restrict c) {
     if (!g_pipe_wc) pipe_start();
     if (!g_pipe_enabled || !g_pipe_wc || !pipe_ensure_scratch_slices()) {
+#if USM_NATIVE_PROF
         uint64_t t0 = native_read_tb();
+#endif
         fo_76ea10(c);
+#if USM_NATIVE_PROF
         uint64_t dt = native_read_tb() - t0;
         s_tb_ex += dt;
         s_tb_wf_ex += dt;
+#endif
         return;
     }
     g_pipe_mc = c;
@@ -1252,6 +1281,7 @@ static void pipe_handoff(Ctx* restrict c) {
     w->ebp = c->ebp; w->esi = c->esi; w->edi = c->edi;
     w->fsw = c->fsw; w->ftop = c->ftop; w->fdepth = c->fdepth;
     memcpy(w->st, c->st, sizeof(w->st));
+    memcpy(w->mm, c->mm, sizeof(w->mm)); /* MMX state must travel with the job */
     g_pipe_wfcw = c->fcw;
     g_pipe_warg = LD32(c->esp + 4u);
 
@@ -1281,7 +1311,8 @@ static void pipe_handoff(Ctx* restrict c) {
     static uint32_t s_fseq = 0u;
     memset(g_rows_m, 0, sizeof(g_rows_m));
     memset(g_rows_w, 0, sizeof(g_rows_w));
-    g_fgen = ++s_fseq ? s_fseq : ++s_fseq;
+    uint32_t seq = ++s_fseq ? s_fseq : ++s_fseq;
+    __atomic_store_n(&g_fgen, seq, __ATOMIC_RELEASE);
     __atomic_store_n(&g_pipe_wbusy, 1, __ATOMIC_RELEASE);
 
     sysMutexLock(g_pipe_mtx, 0);
@@ -1305,10 +1336,44 @@ static void w_mul(Ctx* restrict c, uint32_t dst, uint32_t a, uint32_t b) {
     }
 }
 
+/* Round v up to the 0x200-byte granularity used by fo_4db590's per-thread
+ * change-stamp protocol: eax = ~(v - 1) & (v + 0x1ff) (4db5af..4db5c2). */
+static inline uint32_t w_align_512(uint32_t v) {
+    return (~(v - 1u)) & (v + 0x1ffu);
+}
+
+/* NAT6(b): lifted f_4d6050(c) call convention used by fo_4db590 at 4db684
+ * and 4db6b5: ecx = node, return address pushed on the guest stack.  The
+ * callee returns via `ret` (popping that sentinel into c->target), so c->esp
+ * is already back at its pre-call value when this returns.  f_4d6050
+ * recomputes the node's local matrix (x+0xc) and updates its flags at x+8
+ * (clears bit 27, sets bit 8). */
+static void w_call_4d6050(Ctx* restrict c, uint32_t x, uint32_t ret_addr) {
+    c->ecx = x;
+    c->esp -= 4u;
+    ST32(c->esp, ret_addr);
+    f_4d6050(c);
+}
+
 static void w_4db590(Ctx* restrict c) {
     uint32_t e = c->ecx, up = LD8(c->esp + 4u);
+    uint32_t tls1 = c->tls[1], tls2 = c->tls[2];
     uint32_t st[256];
     int n = 0;
+
+    /* NAT6(a): change-stamp bookkeeping (lifted 4db590..4db5c4).  The
+     * original reads the current stamp [tls1+0xc] and the saved stamp
+     * [tls1+8]; when they are equal it marks "changed" via [tls2]=1.  It then
+     * advances [tls1+0xc] by align512([tls1+4]) for the duration of the call;
+     * nested lifted calls (f_4d6050 -> f_5bd760 / f_415a30) observe the bumped
+     * stamp.  The worker's TLS[1] block is a private per-job copy whose +8 and
+     * +0xc fields are seeded by pipe_handoff with a 16 KB guest block, so the
+     * same protocol (and buffer allocation) applies in the worker. */
+    uint32_t stamp0 = LD32(tls1 + 0xcu);
+    uint32_t saved  = LD32(tls1 + 8u);
+    if (stamp0 == saved) ST8(tls2, 0x1u);
+    ST32(tls1 + 0xcu, stamp0 + w_align_512(LD32(tls1 + 4u)));
+
     if (LD32(e + 0x14u) != LD32(e + 0x0cu)) {
         for (uint32_t p; (p = LD32(e + 0x20u)) && ((LD32(p + 8u) >> 28) & 1u);) {
             if (up && n < 255) st[n++] = e;
@@ -1322,14 +1387,27 @@ static void w_4db590(Ctx* restrict c) {
         uint32_t w = LD32(x + 0x14u);
         uint32_t l = LD32(x + 0x0cu);
         uint32_t f = LD32(x + 8u);
-        uint32_t dst = 0u;
-        if (w != l && (dst = wov_find(w, 1)) != 0u) {
+        if (w != l) {
             uint32_t par = LD32(x + 0x20u);
+            uint32_t dst = wov_find(w, 1);
+            if (!dst) dst = w; /* overlay exhausted: fall back to lifted in-place write */
             if (!par) {
-                float m[16];
-                read_mat(c, l, m, 16);
-                for (int i = 0; i < 16; i++) STF32(dst + 4u * (uint32_t)i, m[i]);
+                /* 4db6a9..4db6c5: parentless dirty node.  If flags bit 27 is
+                 * set, f_4d6050 recomputes the local matrix first; the raw
+                 * 16-dword copy local -> world must still happen afterwards
+                 * (it is not an else-branch of the bit-27 test in the
+                 * original). */
+                if ((f >> 27) & 1u) w_call_4d6050(c, x, 0x4db6bau);
+                for (int i = 0; i < 16; i++) {
+                    ST32(dst + 4u * (uint32_t)i, LD32(l + 4u * (uint32_t)i));
+                }
             } else {
+                /* 4db633..4db68f: try the bone/capsule matrix slot.  A valid
+                 * slot (x+5 sign, flags bit 27 set and bit 8 clear, index at
+                 * x+0x42 < [o+0xe4]) bypasses f_4d6050 and multiplies the bone
+                 * matrix by the bone owner's world matrix.  Otherwise, flags
+                 * bit 27 triggers f_4d6050(x) (4db677..4db689), which is then
+                 * followed by world = parent.world * local (reloaded x+0xc). */
                 uint32_t a = 0u, owner = par;
                 if ((int8_t)LD8(x + 5u) < 0 && ((f >> 27) & 1u) && !((f >> 8) & 1u)) {
                     uint32_t o = LD32(x + 0x34u);
@@ -1339,16 +1417,36 @@ static void w_4db590(Ctx* restrict c) {
                         owner = o;
                     }
                 }
-                if (!a) a = l;
+                if (!a) {
+                    /* NAT6(b): bit-27 nodes take the f_4d6050 call before the
+                     * local*parent-world product; a valid bone slot above does
+                     * not (4db675 jumps straight to 4db68f). */
+                    if ((f >> 27) & 1u) w_call_4d6050(c, x, 0x4db689u);
+                    a = l; /* refreshed local matrix (x+0xc) after the call */
+                }
                 w_mul(c, dst, a, LD32(owner + 0x14u));
             }
         }
+        /* 4db6cb..4db6da: clear the dirty-world bit (bit 28) on the node using
+         * the refreshed flags (f_4d6050 may have cleared bit 27 / set bit 8). */
+        ST32(x + 8u, LD32(x + 8u) & 0xefffffffu);
         if (!up) {
             for (uint32_t ch = LD32(x + 0x24u); ch && n < 256; ch = LD32(ch + 0x28u)) {
                 st[n++] = ch;
             }
         }
     }
+
+    /* NAT6(a): epilogue (4db6fb..4db72c).  Subtract the aligned size currently
+     * in [tls1+4] from the working stamp; if the restored stamp equals the
+     * saved stamp, clear the "changed" byte [tls2].  Mirror the lifted ret-4
+     * register returns too (eax = stamp difference, ecx = saved stamp). */
+    uint32_t newst = LD32(tls1 + 0xcu) - w_align_512(LD32(tls1 + 4u));
+    ST32(tls1 + 0xcu, newst);
+    uint32_t diff = newst - saved;
+    if (diff == 0u) ST8(tls2, 0x0u);
+    c->eax = diff;
+    c->ecx = saved;
     ret_pop(c, 4u);
 }
 
@@ -1375,9 +1473,13 @@ void f_52b250(Ctx* restrict c) {
         g_pipe_why = "52b250";
         pipe_fence();
     }
+#if USM_NATIVE_PROF
     uint64_t t0 = native_read_tb();
     fo_52b250(c);
     g_m8_tb[5] += (native_read_tb() - t0);
+#else
+    fo_52b250(c);
+#endif
 }
 
 void f_55a680(Ctx* restrict c) {
@@ -1397,7 +1499,10 @@ void f_509d70(Ctx* restrict c) {
 }
 
 void f_775170(Ctx* restrict c) {
-    if (g_pipe_wbusy && LD32(c->esp) == 0x73eb33u && c != g_pipe_wc) {
+    /* The worker always runs fo_775170 itself at the end of the job (see
+     * pipe_worker_main); this main-thread call is the same unbind, so for the
+     * 0x73eb33 return address it is safe to skip the duplicate. */
+    if (__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && LD32(c->esp) == 0x73eb33u && c != g_pipe_wc) {
         ret_pop(c, 0u);
         return;
     }
@@ -1406,28 +1511,23 @@ void f_775170(Ctx* restrict c) {
 
 void f_59dca0(Ctx* restrict c) {
     g_pool_free_gen++;
-    if (g_pipe_wbusy && g_slab && g_defer_mtx_ready && arg(c, 1) && c != g_pipe_wc) {
-        sysMutexLock(g_slab_mtx, 0);
-        int kept = (g_slab_n < SLAB_LATE);
-        if (kept) {
-            g_slab[g_slab_n * 2u]      = arg(c, 1);
-            g_slab[g_slab_n * 2u + 1u] = arg(c, 2);
-            g_slab_n++;
-        }
-        sysMutexUnlock(g_slab_mtx);
-        if (kept) {
-            ret_pop(c, 0u);
-            return;
-        }
-        g_pipe_why = "59dca0 (slab full)";
+    /* Run the lift synchronously just like the original.  If the pipe worker
+     * is busy, fence it first so it can never observe memory freed/reused by
+     * this call (previous code replayed a deferred slab at the next fence,
+     * which changed allocator reuse order and could free a reallocated block). */
+    if (__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc) {
+        g_pipe_why = "59dca0";
         pipe_fence();
     }
     fo_59dca0(c);
 }
 
 void f_55d780(Ctx* restrict c) {
+#if USM_NATIVE_PROF
     static uint64_t s_last_tb = 0ull;
+#endif
     g_logic_tick++;
+#if USM_NATIVE_PROF
     uint64_t t0 = native_read_tb();
     if (s_last_tb != 0ull && (t0 - s_last_tb) > PPU_TB_SLOW_TICKS) {
         if (g_slow < 16) g_slow++;
@@ -1437,12 +1537,21 @@ void f_55d780(Ctx* restrict c) {
     s_last_tb = t0;
     fo_55d780(c);
     s_tb_tk += (native_read_tb() - t0);
+#else
+    (void)g_slow;
+    (void)PPU_TB_SLOW_TICKS;
+    fo_55d780(c);
+#endif
 }
 
 void f_73ea70(Ctx* restrict c) {
+#if USM_NATIVE_PROF
     uint64_t t0 = native_read_tb();
     fo_73ea70(c);
     s_tb_wf += (native_read_tb() - t0);
+#else
+    fo_73ea70(c);
+#endif
 }
 
 void f_76ea10(Ctx* restrict c) {
@@ -1451,33 +1560,49 @@ void f_76ea10(Ctx* restrict c) {
             g_pipe_why = "76ea10 (other)";
             pipe_fence();
         }
+#if USM_NATIVE_PROF
         uint64_t t0 = native_read_tb();
+#endif
         g_m8_cnt[2]++;
         fo_76ea10(c);
+#if USM_NATIVE_PROF
         g_m8_tb[7] += (native_read_tb() - t0);
+#endif
         return;
     }
+#if USM_NATIVE_PROF
     uint64_t t0 = native_read_tb();
+#endif
     if (g_pipe_enabled) {
         pipe_handoff(c);
+#if USM_NATIVE_PROF
         s_tb_wf_ex += (native_read_tb() - t0);
+#endif
     } else {
         fo_76ea10(c);
+#if USM_NATIVE_PROF
         uint64_t dt = native_read_tb() - t0;
         s_tb_ex += dt;
         s_tb_wf_ex += dt;
+#endif
     }
 }
 
 void f_75af90(Ctx* restrict c) {
+#if USM_NATIVE_PROF
     uint64_t t0 = native_read_tb();
     s_cnt_pt++;
     fo_75af90(c);
     s_tb_pt += (native_read_tb() - t0);
+#else
+    fo_75af90(c);
+#endif
 }
 
 void __attribute__((hot)) f_771e40(Ctx* restrict c) {
+#if USM_NATIVE_PROF
     uint64_t t0 = native_read_tb();
+#endif
     uint32_t dst_mesh = arg(c, 1);
     uint32_t dst_idx  = arg(c, 2);
     uint32_t src_mesh = arg(c, 3);
@@ -1498,7 +1623,9 @@ void __attribute__((hot)) f_771e40(Ctx* restrict c) {
     } else {
         fo_771e40(c);
     }
+#if USM_NATIVE_PROF
     s_tb_rc += (native_read_tb() - t0);
+#endif
 }
 
 void f_6bc150(Ctx* restrict c) {
@@ -1564,21 +1691,19 @@ void __attribute__((hot)) native_ehvec_ctor(Ctx* restrict c) {
         return;
     }
     uint32_t saved_ebx = c->ebx, saved_ebp = c->ebp, saved_esi = c->esi, saved_edi = c->edi;
-    rc_fn fn = icall_resolve(ctor);
     uint32_t cur = ptr;
-    if (fn) {
-        for (int32_t i = 0; i < count; i++, cur += stride) {
-            c->ecx = cur;
-            c->esp = esp - 4u;
-            ST32(c->esp, 0x40fcf4u);
-            fn(c);
-        }
-    } else {
-        for (int32_t i = 0; i < count; i++, cur += stride) {
-            c->ecx = cur;
-            c->esp = esp;
-            rc_call(c, ctor, 0x40fcf4u);
-        }
+    for (int32_t i = 0; i < count; i++, cur += stride) {
+        c->ecx = cur;
+        /* Lifted f_40fcd0 pushes ebx/ebp/esi/edi before each ctor call, so the
+         * ctor observes esp = entry - 20 (return address at entry - 20, saved
+         * regs above it).  rc_call pushes 0x40fcf4 at c->esp - 4 and also keeps
+         * icall accounting identical to a lifted call. */
+        ST32(esp - 4u, saved_ebx);
+        ST32(esp - 8u, saved_ebp);
+        ST32(esp - 12u, saved_esi);
+        ST32(esp - 16u, saved_edi);
+        c->esp = esp - 16u;
+        rc_call(c, ctor, 0x40fcf4u);
     }
     c->ebx = saved_ebx;
     c->ebp = saved_ebp;
@@ -1640,6 +1765,92 @@ typedef struct RenderSortEntry {
 
 static const uint32_t g_shell_gaps[8] = { 701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u };
 
+/* Scratch for the <=2048 copies.  Protected by a tiny lock so a concurrent
+ * main-thread and worker-thread sort can never clobber each other's buffer
+ * (previous code had one unguarded static array per function).  No fence or
+ * blocking call runs while the lock is held. */
+static volatile int s_rs_lock = 0;
+static RenderSortEntry s_rs_tmp[2048];
+static RenderSortEntry* rs_tmp_lock(void) {
+    while (__atomic_exchange_n(&s_rs_lock, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&s_rs_lock, __ATOMIC_RELAXED)) {
+            __asm__ volatile("or 27,27,27" ::: "memory");
+        }
+    }
+    return s_rs_tmp;
+}
+static void rs_tmp_unlock(void) {
+    __atomic_store_n(&s_rs_lock, 0, __ATOMIC_RELEASE);
+}
+
+static inline RenderSortEntry rs_ld(uint32_t begin, uint32_t i) {
+    RenderSortEntry e;
+    uint32_t a = begin + (i << 3);
+    e.ptr = LD32(a);
+    e.key = LD32(a + 4u);
+    return e;
+}
+static inline void rs_st(uint32_t begin, uint32_t i, RenderSortEntry e) {
+    uint32_t a = begin + (i << 3);
+    ST32(a, e.ptr);
+    ST32(a + 4u, e.key);
+}
+
+/* Opaque comparator: lifted f_77d520 only compares the unsigned 32-bit key
+ * (cur.key < prev.key => shift), so equal keys keep their relative order. */
+static inline int rs_op_before(RenderSortEntry a, RenderSortEntry b) {
+    return a.key < b.key;
+}
+
+/* Transparent comparator: lifted f_77d5a0 sorts descending by float key
+ * (cur.key > prev.key => shift).  For equal OR unordered (NaN) keys it falls
+ * through to the unsigned pointer tie-break (shift iff cur.ptr < prev.ptr). */
+static inline float rs_bits_f32(uint32_t u) {
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+static inline int rs_tr_before(RenderSortEntry a, RenderSortEntry b) {
+    float fa = rs_bits_f32(a.key), fb = rs_bits_f32(b.key);
+    if (fa > fb) return 1;
+    if (fa < fb) return 0;
+    return a.ptr < b.ptr;
+}
+
+static void rs_heap_sift(uint32_t begin, uint32_t root, uint32_t n, int trans) {
+    for (;;) {
+        uint32_t child = root * 2u + 1u;
+        if (child >= n) break;
+        RenderSortEntry cr = rs_ld(begin, child);
+        if (child + 1u < n) {
+            RenderSortEntry cr1 = rs_ld(begin, child + 1u);
+            int bigger = trans ? rs_tr_before(cr, cr1) : rs_op_before(cr, cr1);
+            if (bigger) { child++; cr = cr1; }
+        }
+        RenderSortEntry rr = rs_ld(begin, root);
+        int swap = trans ? rs_tr_before(rr, cr) : rs_op_before(rr, cr);
+        if (!swap) break;
+        rs_st(begin, root, cr);
+        rs_st(begin, child, rr);
+        root = child;
+    }
+}
+
+/* In-place O(n log n) fallback for >2048 entries (previous shell sort on guest
+ * memory was superlinear with two guest loads/stores per compare). */
+static void rs_heap_sort(uint32_t begin, uint32_t n, int trans) {
+    for (uint32_t start = n / 2u; start > 0u; start--) {
+        rs_heap_sift(begin, start - 1u, n, trans);
+    }
+    for (uint32_t end = n - 1u; end > 0u; end--) {
+        RenderSortEntry a = rs_ld(begin, 0u);
+        RenderSortEntry b = rs_ld(begin, end);
+        rs_st(begin, 0u, b);
+        rs_st(begin, end, a);
+        rs_heap_sift(begin, 0u, end, trans);
+    }
+}
+
 void __attribute__((hot)) native_sort_render_opaque(Ctx* restrict c) {
     uint32_t begin = arg(c, 1);
     uint32_t end   = arg(c, 2);
@@ -1649,60 +1860,40 @@ void __attribute__((hot)) native_sort_render_opaque(Ctx* restrict c) {
     }
     uint32_t n = (end - begin) >> 3;
     if (n <= 2048u) {
-        static RenderSortEntry tmp[2048];
-        for (uint32_t i = 0u; i < n; i++) {
-            uint32_t a = begin + (i << 3);
-            tmp[i].ptr = LD32(a);
-            tmp[i].key = LD32(a + 4u);
-        }
-        for (int g = 0; g < 8; g++) {
-            uint32_t gap = g_shell_gaps[g];
-            if (gap >= n) continue;
-            for (uint32_t i = gap; i < n; i++) {
+        RenderSortEntry* tmp = rs_tmp_lock();
+        for (uint32_t i = 0u; i < n; i++) tmp[i] = rs_ld(begin, i);
+        if (n <= 32u) {
+            /* Base case of the lifted sorter (f_77d520): stable insertion sort. */
+            for (uint32_t i = 1u; i < n; i++) {
                 RenderSortEntry v = tmp[i];
                 uint32_t j = i;
-                /* Lifted f_77d520 compares the unsigned key only: equal keys
-                 * keep their original relative order (stable insertion sort). */
-                while (j >= gap && tmp[j - gap].key > v.key) {
-                    tmp[j] = tmp[j - gap];
-                    j -= gap;
+                while (j > 0u && rs_op_before(v, tmp[j - 1u])) {
+                    tmp[j] = tmp[j - 1u];
+                    j--;
                 }
                 tmp[j] = v;
             }
-        }
-        for (uint32_t i = 0u; i < n; i++) {
-            uint32_t a = begin + (i << 3);
-            ST32(a, tmp[i].ptr);
-            ST32(a + 4u, tmp[i].key);
-        }
-    } else {
-        for (int g = 0; g < 8; g++) {
-            uint32_t gap = g_shell_gaps[g];
-            if (gap >= n) continue;
-            for (uint32_t i = gap; i < n; i++) {
-                uint32_t vp = LD32(begin + (i << 3));
-                uint32_t vk = LD32(begin + (i << 3) + 4u);
-                uint32_t j = i;
-                while (j >= gap) {
-                    uint32_t pk = LD32(begin + ((j - gap) << 3) + 4u);
-                    uint32_t pp = LD32(begin + ((j - gap) << 3));
-                    if (pk <= vk) break;
-                    ST32(begin + (j << 3), pp);
-                    ST32(begin + (j << 3) + 4u, pk);
-                    j -= gap;
+        } else {
+            for (int g = 0; g < 8; g++) {
+                uint32_t gap = g_shell_gaps[g];
+                if (gap >= n) continue;
+                for (uint32_t i = gap; i < n; i++) {
+                    RenderSortEntry v = tmp[i];
+                    uint32_t j = i;
+                    while (j >= gap && rs_op_before(v, tmp[j - gap])) {
+                        tmp[j] = tmp[j - gap];
+                        j -= gap;
+                    }
+                    tmp[j] = v;
                 }
-                ST32(begin + (j << 3), vp);
-                ST32(begin + (j << 3) + 4u, vk);
             }
         }
+        for (uint32_t i = 0u; i < n; i++) rs_st(begin, i, tmp[i]);
+        rs_tmp_unlock();
+    } else {
+        rs_heap_sort(begin, n, 0);
     }
     ret_pop(c, 0u);
-}
-
-static inline float rs_bits_f32(uint32_t u) {
-    float f;
-    memcpy(&f, &u, 4);
-    return f;
 }
 
 void __attribute__((hot)) native_sort_render_trans(Ctx* restrict c) {
@@ -1714,55 +1905,38 @@ void __attribute__((hot)) native_sort_render_trans(Ctx* restrict c) {
     }
     uint32_t n = (end - begin) >> 3;
     if (n <= 2048u) {
-        static RenderSortEntry tmp[2048];
-        for (uint32_t i = 0u; i < n; i++) {
-            uint32_t a = begin + (i << 3);
-            tmp[i].ptr = LD32(a);
-            tmp[i].key = LD32(a + 4u);
-        }
-        for (int g = 0; g < 8; g++) {
-            uint32_t gap = g_shell_gaps[g];
-            if (gap >= n) continue;
-            for (uint32_t i = gap; i < n; i++) {
+        RenderSortEntry* tmp = rs_tmp_lock();
+        for (uint32_t i = 0u; i < n; i++) tmp[i] = rs_ld(begin, i);
+        if (n <= 32u) {
+            /* Base case of the lifted sorter (f_77d5a0). */
+            for (uint32_t i = 1u; i < n; i++) {
                 RenderSortEntry v = tmp[i];
-                float vk = rs_bits_f32(v.key);
                 uint32_t j = i;
-                while (j >= gap) {
-                    float pk = rs_bits_f32(tmp[j - gap].key);
-                    if (pk > vk || (pk == vk && tmp[j - gap].ptr <= v.ptr)) break;
-                    tmp[j] = tmp[j - gap];
-                    j -= gap;
+                while (j > 0u && rs_tr_before(v, tmp[j - 1u])) {
+                    tmp[j] = tmp[j - 1u];
+                    j--;
                 }
                 tmp[j] = v;
             }
-        }
-        for (uint32_t i = 0u; i < n; i++) {
-            uint32_t a = begin + (i << 3);
-            ST32(a, tmp[i].ptr);
-            ST32(a + 4u, tmp[i].key);
-        }
-    } else {
-        for (int g = 0; g < 8; g++) {
-            uint32_t gap = g_shell_gaps[g];
-            if (gap >= n) continue;
-            for (uint32_t i = gap; i < n; i++) {
-                uint32_t vp = LD32(begin + (i << 3));
-                uint32_t vu = LD32(begin + (i << 3) + 4u);
-                float vk = rs_bits_f32(vu);
-                uint32_t j = i;
-                while (j >= gap) {
-                    uint32_t pu = LD32(begin + ((j - gap) << 3) + 4u);
-                    uint32_t pp = LD32(begin + ((j - gap) << 3));
-                    float pk = rs_bits_f32(pu);
-                    if (pk > vk || (pk == vk && pp <= vp)) break;
-                    ST32(begin + (j << 3), pp);
-                    ST32(begin + (j << 3) + 4u, pu);
-                    j -= gap;
+        } else {
+            for (int g = 0; g < 8; g++) {
+                uint32_t gap = g_shell_gaps[g];
+                if (gap >= n) continue;
+                for (uint32_t i = gap; i < n; i++) {
+                    RenderSortEntry v = tmp[i];
+                    uint32_t j = i;
+                    while (j >= gap && rs_tr_before(v, tmp[j - gap])) {
+                        tmp[j] = tmp[j - gap];
+                        j -= gap;
+                    }
+                    tmp[j] = v;
                 }
-                ST32(begin + (j << 3), vp);
-                ST32(begin + (j << 3) + 4u, vu);
             }
         }
+        for (uint32_t i = 0u; i < n; i++) rs_st(begin, i, tmp[i]);
+        rs_tmp_unlock();
+    } else {
+        rs_heap_sort(begin, n, 1);
     }
     ret_pop(c, 0u);
 }
@@ -1787,25 +1961,29 @@ static void adpcm_ensure_tables(void) {
 }
 
 void f_81e430(Ctx* restrict c) {
-    uint32_t n = arg(c, 3);
-    if ((int32_t)n > 0) {
+    int32_t n = (int32_t)arg(c, 3);
+    if (n > 0) {
+        uint32_t in_addr  = arg(c, 2);
+        uint32_t out_addr = arg(c, 1);
         adpcm_ensure_tables();
-        const uint8_t* in = (const uint8_t*)RC_P(arg(c, 2));
-        uint8_t* out = (uint8_t*)RC_P(arg(c, 1));
+        const uint8_t* in = (const uint8_t*)RC_P(in_addr);
+        uint8_t* out = (uint8_t*)RC_P(out_addr);
         uint32_t pred_addr = arg(c, 4);
         uint32_t idx_addr  = arg(c, 5);
         int32_t ch[2][2] = {
             { (int32_t)LD32(pred_addr + 0u), (int32_t)LD32(idx_addr + 0u) },
             { (int32_t)LD32(pred_addr + 4u), (int32_t)LD32(idx_addr + 4u) }
         };
-        if (ch[0][1] < 0) ch[0][1] = 0; else if (ch[0][1] > 88) ch[0][1] = 88;
-        if (ch[1][1] < 0) ch[1][1] = 0; else if (ch[1][1] > 88) ch[1][1] = 88;
-        for (uint32_t i = 0u; i < n; i++, in++, out += 4) {
+        /* Lifted fo_81e430 uses the stored predictor index raw for the step
+         * table lookup (no pre-loop clamp); per-sample updates clamp to [0,88]. */
+        for (int32_t i = 0; i < n; i++, in++, out += 4) {
             uint8_t byte_val = *in;
             for (int k = 0; k < 2; k++) {
                 int32_t nib  = k ? (byte_val >> 4) : (byte_val & 15);
                 int32_t m    = nib & 7;
-                int32_t step = g_adpcm_steps[ch[k][1]];
+                uint32_t si  = (uint32_t)ch[k][1];
+                int32_t step = (si < 89u) ? g_adpcm_steps[si]
+                                          : (int32_t)LD32(0x9551f0u + si * 4u);
                 int32_t x    = ch[k][1] + g_adpcm_adj[m];
                 ch[k][1]     = (x < 0) ? 0 : (x > 88 ? 88 : x);
                 int32_t d    = step >> 3;
@@ -1822,6 +2000,14 @@ void f_81e430(Ctx* restrict c) {
         ST32(idx_addr  + 0u, (uint32_t)ch[0][1]);
         ST32(pred_addr + 4u, (uint32_t)ch[1][0]);
         ST32(idx_addr  + 4u, (uint32_t)ch[1][1]);
+        /* Exit registers of lifted fo_81e430: eax = out + 4n, ecx = in + n. */
+        c->eax = out_addr + 4u * (uint32_t)n;
+        c->ecx = in_addr + (uint32_t)n;
+        c->edx = (uint32_t)(uint16_t)ch[1][0];
+    } else {
+        c->eax = (uint32_t)n;
+        c->ecx = arg(c, 2);
+        /* edx stays as the incoming value, as lifted. */
     }
     ret_pop(c, 0u);
 }
@@ -1836,11 +2022,13 @@ void f_81e320(Ctx* restrict c) {
         uint32_t idx_addr  = arg(c, 5);
         int32_t pred = (int32_t)LD32(pred_addr);
         int32_t idx  = (int32_t)LD32(idx_addr);
-        if (idx < 0) idx = 0; else if (idx > 88) idx = 88;
+        /* Lifted fo_81e320 indexes the step table with the raw initial index. */
         for (int32_t i = 0; i < n; i++, out += 2) {
             int32_t nib  = (i & 1) ? (*in++ >> 4) : (*in & 15);
             int32_t m    = nib & 7;
-            int32_t step = g_adpcm_steps[idx];
+            uint32_t si  = (uint32_t)idx;
+            int32_t step = (si < 89u) ? g_adpcm_steps[si]
+                                      : (int32_t)LD32(0x9551f0u + si * 4u);
             int32_t x    = idx + g_adpcm_adj[m];
             idx          = (x < 0) ? 0 : (x > 88 ? 88 : x);
             int32_t d    = step >> 3;
@@ -1854,6 +2042,13 @@ void f_81e320(Ctx* restrict c) {
         }
         ST32(pred_addr, (uint32_t)pred);
         ST32(idx_addr,  (uint32_t)idx);
+        c->eax = (uint32_t)n;
+        c->ecx = (uint32_t)n;
+        c->edx = (uint32_t)(uint16_t)pred;
+    } else {
+        c->eax = (uint32_t)n;
+        c->ecx = 0u; /* lifted popped the zeroed ebx slot into ecx */
+        /* edx stays as the incoming value, as lifted. */
     }
     ret_pop(c, 0u);
 }
@@ -2399,10 +2594,23 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
 
     uint32_t items = LD32(elem + 4u);
     uint32_t mesh  = LD32(0x95c1d8u);
-    if (!items || !mesh) return;
-
     uint32_t view = LD32(c->tls[4]);
-    if (!view) return;
+    /* NAT7: lifted f_535450 only has the count-1 < 0 early-out at the top
+     * (535461..535466); items/mesh/view are dereferenced inside the loop with
+     * no null guards.  For these degenerate/partial-init states run the lifted
+     * body verbatim so behaviour (including the mesh_34+0x144 frame-counter
+     * write or the original's fault) is identical instead of silently skipping
+     * work.  The generated call sites replace `call 0x535450` with a direct
+     * C call that leaves the three args on the caller stack; synthesize the
+     * return slot f_535450 expects at [esp], then restore esp on return. */
+    if (__builtin_expect(!items || !mesh || !view, 0)) {
+        uint32_t sv_esp = c->esp;
+        c->esp -= 4u;
+        ST32(c->esp, 0x540583u);
+        f_535450(c);
+        c->esp = sv_esp;
+        return;
+    }
 
     float k_d44   = LDF32(0x870d44u);
     float k_s0    = LDF32(0x922440u);
@@ -2438,7 +2646,6 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
     uint32_t bit_cnt     = LD32(0x971e8cu);
     uint32_t bit_idx     = LD32(0x971e94u);
     uint32_t bit_mask    = 1u << (bit_idx & 31u);
-    uint32_t frame_cnt   = LD32(c->tls[5]);
     int      bs_xz_zero  = (fabsf(bs[0]) < 1e-6f && fabsf(bs[2]) < 1e-6f);
 
     /* Hoist 6 frustum planes from view + 0x2ac (plane i: +0x00 nx, +0x04 ny, +0x08 nz, +0x0c d). */
@@ -2466,6 +2673,14 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
         if (flag == 0u) {
             float dx = cam_x - pos_x;
             float dz = cam_z - pos_z;
+            /* NAT7 cull: lifted 535549..535558 does fcomp max_d2; fnstsw ax;
+             * test ah,0x41; jnp 0x535760 (skip).  jnp is taken on PF=0 (odd
+             * parity): ordered "<" gives ah&0x41=0x01 and "==" gives 0x40, both
+             * odd -> skip; ">" gives 0 and unordered/NaN gives C3=C2=C0=1 ->
+             * ah&0x41=0x41 (two bits, even, PF=1) -> jnp not taken -> process.
+             * C's `<=` is false for NaN, so it skips exactly ordered <= and
+             * passes > and NaN, matching the lifted comparison.  (The review's
+             * NaN claim inverted jnp's parity condition; no change needed.) */
             if (dx * dx + dz * dz <= max_d2) continue;
         }
 
@@ -2479,7 +2694,6 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
         float max_s = (abs_y > abs_z) ? abs_y : abs_z;
         if (abs_x > max_s) max_s = abs_x;
         float s_rad = mesh_r * max_s;
-        flags_dirty = 1u;
 
         /* Fast frustum cull before allocating scratch or computing matrix */
         uint32_t raw_ang = (uint32_t)LD8(esi + 0x13u) + ((LD8(esi + 0x12u) & 0x10u) ? 256u : 0u);
@@ -2503,6 +2717,16 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
             if (d < 0.0f) { culled = 1; break; }
         }
         if (culled) continue;
+        /* NAT7 dirty flag: lifted f_770360 (77038e/7703a2/7703aa) calls
+         * f_770230 only when arg2's header dword has bit 1 set and the mesh
+         * is non-null; f_535450 itself builds that header on its stack as 2
+         * at 535742 and passes it as arg2, so the &2 gate is statically true
+         * for this call site.  The remaining condition is reaching the 535754
+         * f_770360 call, i.e. passing both culls above with non-null mesh/view.
+         * Only then does f_770230 run and, if bit 0 is clear, OR it into
+         * [0x9728f8] (7702cf..7702e4).  Marking before the frustum test used
+         * to set the bit for items that never reached f_770360. */
+        flags_dirty = 1u;
 
         if (bs_xz_zero) {
             sn = s_m16_sin[raw_ang & 511u];
@@ -2528,6 +2752,7 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
             }
         }
 
+        uint32_t tls0_iter = tls0_cur; /* f_770360 entry arena top (for its -1 rollback) */
         /* Scratch allocs matching f_535450 */
         uint32_t tls0 = tls0_cur;
         uint32_t alloc_a = (tls0 + 7u) & 0xfffffff8u;
@@ -2609,10 +2834,13 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
         ST32(pcpy + 0x1cu, 0x3f800000u);
 
         /* Enqueue submeshes */
-        uint32_t cnt_sub = 0u;
+        int sub_aborted = 0;
         for (uint32_t s = 0u; s < mesh_sub_n; s++) {
             uint32_t sub = LD32(mesh_sub_p + s * 8u + 4u);
-            cnt_sub += LD32(sub + 0x38u);
+            /* f_770360 770577..77057a adds each submesh's vertex count to
+             * [tls11+4] before invoking its virtual enqueue function, so a -1
+             * abort below keeps the counts of the submeshes already visited. */
+            ST32(c->tls[11] + 4u, LD32(c->tls[11] + 4u) + LD32(sub + 0x38u));
             uint32_t edx_p = LD32(sub + 0x04u);
             uint32_t ecx_p = LD32(edx_p + 0x04u);
             uint32_t vt    = LD32(ecx_p);
@@ -2648,11 +2876,26 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
                 rc_call(c, fn, 0x77058eu);
                 c->esp = sv_esp;
                 tls0_cur = LD32(c->tls[0]);
+                if (__builtin_expect(c->eax == 0xffffffffu, 0)) {
+                    /* f_770360 770548..77055e: a -1 return restores the arena
+                     * top captured at f_770360 entry and skips both counter
+                     * updates and the mesh_34+0x144 frame stamp for this item.
+                     * native_411f30/native_411fc0 return view (never -1), so
+                     * only the generic indirect path can trigger this. */
+                    tls0_cur = tls0_iter;
+                    sub_aborted = 1;
+                    break;
+                }
             }
         }
-        ST32(c->tls[11] + 4u, LD32(c->tls[11] + 4u) + cnt_sub);
+        if (sub_aborted) {
+            ST32(c->tls[0], tls0_cur);
+            continue;
+        }
         ST32(c->tls[11] + 0u, LD32(c->tls[11] + 0u) + mesh_3c);
-        if (mesh_34) ST32(mesh_34 + 0x144u, frame_cnt);
+        /* 7705a6 reads [0x972904] (tls[5]) fresh at write time, after the
+         * submesh calls; keep that load here instead of caching it at entry. */
+        if (mesh_34) ST32(mesh_34 + 0x144u, LD32(c->tls[5]));
     }
     ST32(c->tls[0], tls0_cur);
 

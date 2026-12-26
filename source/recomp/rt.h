@@ -25,13 +25,17 @@
 extern "C" {
 #endif
 
-/* Always use portable double x87 emulation on PPC64 (avoids 128-bit PowerPC long double). */
+/* Always use portable double x87 emulation on PPC64 (avoids 128-bit PowerPC long double).
+ * The lifted static x87 stack uses rc_ff.  It is double (53-bit significand), which matches
+ * the x87 default control word 0x027F (PC = 10b = double precision) and keeps fild/fstp
+ * exact for 32-bit integers.  PC = 24-bit (00b) and PC = 64-bit (11b) cannot be expressed
+ * by a C scalar type; see rc_fldcw() in fpu_port.c. */
 #ifndef RC_PORTABLE
 #define RC_PORTABLE 1
 #endif
 
 typedef double f80;
-typedef float rc_ff;
+typedef double rc_ff;
 
 /* Guest virtual address space parameters (USM.exe PC v1.0.0.1). */
 #define GUEST_BASE        0x00400000u
@@ -189,7 +193,9 @@ typedef struct Ctx {
     f80      st[8];       /* soft x87 stack (64-bit IEEE-754 double) */
     uint64_t mm[8];       /* MMX registers */
     uint32_t tls[16];     /* per-thread redirected guest global addresses */
-    rc_jmprec* jmp;       /* host-allocated array of NJMP records */
+    rc_jmprec* jmp;       /* host-allocated open-addressing hash table of records */
+    uint32_t jmp_cap;     /* capacity of c->jmp (power of two, 0 when not allocated) */
+    uint32_t jmp_used;    /* occupied slots in c->jmp */
 #ifdef RC_PROFILE
     uint32_t pdepth;
     uint32_t pstack[256];

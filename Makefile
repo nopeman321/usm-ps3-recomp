@@ -1,7 +1,8 @@
 #---------------------------------------------------------------------------------
 # Ultimate Spider-Man PS3 (Static Recompilation) - PSL1GHT Build System
 # Target container: ghcr.io/altps3/ps3dev (Cell PPU PPC64 Big-Endian)
-# Produces: usm_ps3.elf, usm_ps3.self, EBOOT.BIN, USM000001.pkg
+# Produces: usm_ps3.elf, usm_ps3.self, EBOOT.BIN, USM<NNNNNN>.pkg
+#   (sequential 6-digit package number; cursor in tools/pkg_counter.txt)
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 
@@ -35,11 +36,25 @@ PKG_STAGE    := $(BUILDDIR)/pkg
 PKG_USRDIR   := $(PKG_STAGE)/USRDIR
 EBOOT_BIN    := $(PKG_USRDIR)/EBOOT.BIN
 PARAM_SFO    := $(PKG_STAGE)/PARAM.SFO
-NEXT_PKG_NUM := $(shell ls -1 $(CURDIR)/USM[0-9][0-9][0-9][0-9][0-9][0-9].pkg 2>/dev/null | sed -n 's/.*USM\([0-9]\{6\}\)\.pkg/\1/p' | sort -n | tail -n 1 | awk '{printf "%06d", $$1 + 1}')
+
+# Sequential package numbering (TOOL8). tools/pkg_counter.txt (tracked) is the
+# next-number cursor; the effective next number is max(cursor, highest local
+# USM######.pkg + 1). A fresh clone therefore continues from the cursor even
+# though *.pkg is git-ignored, and deleting/archiving packages never reuses a
+# number. See the "Package numbering & packaging" section for the rules.
+PYTHON         ?= python3
+PKG_COUNTER_PY := $(CURDIR)/tools/pkg_counter.py
+PKG_COUNTER    := $(CURDIR)/tools/pkg_counter.txt
+NEXT_PKG_NUM   := $(shell $(PYTHON) "$(PKG_COUNTER_PY)" peek "$(CURDIR)" "$(PKG_COUNTER)" 2>/dev/null)
 ifeq ($(strip $(NEXT_PKG_NUM)),)
-NEXT_PKG_NUM := 000001
+$(error Could not read the package counter; run: $(PYTHON) "$(PKG_COUNTER_PY)" peek "$(CURDIR)" "$(PKG_COUNTER)")
 endif
-PKG_OUT      ?= $(CURDIR)/USM$(NEXT_PKG_NUM).pkg
+ifneq ($(strip $(PKG_OUT)),)
+PKG_OUT_CHECK := $(shell $(PYTHON) "$(PKG_COUNTER_PY)" check "$(CURDIR)" "$(PKG_COUNTER)" "$(PKG_OUT)" 2>&1)
+ifneq ($(firstword $(PKG_OUT_CHECK)),OK)
+$(error $(PKG_OUT_CHECK))
+endif
+endif
 
 # Core / runtime / shims compiled with -O2 and full warnings
 CORE_SRCS    := $(SRC_ROOT)/main.c \
@@ -109,13 +124,11 @@ TEXT_MAX_BYTES := 73400320
 #---------------------------------------------------------------------------------
 # Targets
 #---------------------------------------------------------------------------------
-.PHONY: all eboot pkg check-size clean
+.PHONY: all eboot check-size clean
 
 all: $(CURDIR)/$(TARGET).self check-size
 
 eboot: $(EBOOT_BIN)
-
-pkg: $(PKG_OUT)
 
 $(SHADER_DIR)/%.vpo: $(SRC_ROOT)/shaders/%.vcg
 	@mkdir -p $(dir $@)
@@ -218,6 +231,22 @@ $(PARAM_SFO):
 	@mkdir -p $(PKG_STAGE)
 	$(SFO) --title "$(TITLE)" --appid "$(APPID)" -f $(SFOXML) $@
 
+#---------------------------------------------------------------------------------
+# Package numbering & packaging (USM<6 digits>.pkg, +1 per build)
+#---------------------------------------------------------------------------------
+# Without PKG_OUT: reserve the next number atomically, then build that concrete
+# target in a sub-make (so the file rule below sees a real PKG_OUT). The cursor
+# before the build starts, so two concurrent builds can never share a number;
+# the cursor never moves backwards, so a failed build leaves a gap. With an
+# explicit PKG_OUT the parse-time `check` above already validated the
+# name/number; the cursor only moves forward after a successful package
+# (`advance`). USM_ALLOW_PKG_REUSE=1 overrides the "number must be >= next
+# free" rule for a deliberate re-package of an existing number.
+ifneq ($(strip $(PKG_OUT)),)
+.PHONY: pkg _pkg
+pkg: $(PKG_OUT)
+_pkg: $(PKG_OUT)
+
 $(PKG_OUT): $(EBOOT_BIN) $(PARAM_SFO)
 	@if [ -f "$(CURDIR)/assets/ICON0.PNG" ]; then \
 		cp "$(CURDIR)/assets/ICON0.PNG" "$(PKG_STAGE)/ICON0.PNG"; \
@@ -226,7 +255,20 @@ $(PKG_OUT): $(EBOOT_BIN) $(PARAM_SFO)
 	fi
 	$(PKG) --contentid "$(CONTENTID)" "$(PKG_STAGE)/" "$@"
 	$(PACKAGE_FINALIZE) "$@"
+	@$(PYTHON) "$(PKG_COUNTER_PY)" advance "$(CURDIR)" "$(PKG_COUNTER)" "$@" || exit 1
 	@echo "[OK] Built $(PKG_OUT) (TITLE_ID=$(APPID))"
+else
+.PHONY: pkg
+pkg:
+	@if [ -n "$(findstring n,$(firstword -$(MAKEFLAGS)))" ]; then \
+		echo "[dry-run] would reserve the next package number (peek: USM$(NEXT_PKG_NUM).pkg) and build it"; \
+		exit 0; \
+	fi; \
+	out=$$($(PYTHON) "$(PKG_COUNTER_PY)" reserve "$(CURDIR)" "$(PKG_COUNTER)") || exit 1; \
+	num=$$(basename "$$out"); num=$${num#USM}; num=$${num%.pkg}; \
+	echo "[pkg] Reserved $$(basename "$$out")"; \
+	USM_PKG_RESERVED="$$num" $(MAKE) --no-print-directory $(if $(NUM_JOBS),-j$(NUM_JOBS),) _pkg PKG_OUT="$$out"
+endif
 
 clean:
 	rm -rf $(BUILDDIR) $(CURDIR)/$(TARGET).elf $(CURDIR)/$(TARGET).self \
