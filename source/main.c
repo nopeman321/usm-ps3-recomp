@@ -866,9 +866,16 @@ static volatile int g_usm_menu_active = 0;
 static volatile uint32_t g_exit_events_blocked = 0u;
 
 static void usm_xmb_refresh(void) {
-    int open = __atomic_load_n(&g_usm_draw_active, __ATOMIC_ACQUIRE) ||
-               __atomic_load_n(&g_usm_menu_active, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&g_usm_xmb_open, open ? 1 : 0, __ATOMIC_RELEASE);
+    int draw_on = __atomic_load_n(&g_usm_draw_active, __ATOMIC_ACQUIRE);
+    int menu_on = __atomic_load_n(&g_usm_menu_active, __ATOMIC_ACQUIRE);
+    int next = (draw_on || menu_on) ? 1 : 0;
+    int prev = __atomic_exchange_n(&g_usm_xmb_open, next, __ATOMIC_ACQ_REL);
+    if (prev != next) {
+        boot_log("[SYSUTIL] XMB overlay state -> %d (draw=%d menu=%d)\n", next, draw_on, menu_on);
+        if (prev && !next) {
+            d3d9_rsx_notify_xmb_closed();
+        }
+    }
 }
 
 /* Polled by the d3d9 RSX shim on the guest thread that calls Device::Present.

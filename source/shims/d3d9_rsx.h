@@ -65,6 +65,7 @@ int        d3d9_rsx_copy_mesh_buffers(uint32_t dst_vb_g, uint32_t src_vb_g, uint
 /* Shim registration & lifecycle */
 void d3d9_rsx_register_shims(void);
 void d3d9_rsx_shutdown(void);
+void d3d9_rsx_notify_xmb_closed(void);
 void d3d9_rsx_set_overlay_callback(usm_overlay_render_cb cb, void* user);
 void d3d9_rsx_apply_manual_profile_sync(void);
 

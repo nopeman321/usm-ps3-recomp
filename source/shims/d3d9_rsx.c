@@ -36,6 +36,7 @@
 #include <sys/process.h>
 #include <sys/systime.h>
 #include <sysutil/video.h>
+#include <sysutil/sysutil.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1299,6 +1300,12 @@ static uint8_t*        g_disp_buf[2];
 static uint32_t        g_disp_off[2];
 static uint32_t        g_cur_disp_idx    = 0u;
 static int             g_flip_pending    = 0;
+static volatile uint32_t g_xmb_recover_pending = 0u;
+static int             g_last_flip_mode  = -1;
+
+void d3d9_rsx_notify_xmb_closed(void) {
+    __atomic_store_n(&g_xmb_recover_pending, 1u, __ATOMIC_RELEASE);
+}
 
 /* Static <= 32 MB RT Pool */
 static uint8_t*        g_scene_color_ptr = NULL;
@@ -2145,6 +2152,14 @@ static void rsx_set_viewport_helper(uint32_t x, uint32_t y, uint32_t w, uint32_t
     rsxSetViewport(g_ctx, (u16)x, (u16)y, (u16)w, (u16)h, minz, maxz, scale, offset);
 }
 
+static void rsx_apply_zminmax(void) {
+    if (!g_ctx) return;
+    /* Disable near/far primitive culling and enable Z clamp so primitives
+     * crossing clip planes (sky dome, ground) are not dropped on real NV47. */
+    rsxSetZMinMaxControl(g_ctx, GCM_FALSE, GCM_TRUE, GCM_FALSE);
+    rsxSetDepthBoundsTestEnable(g_ctx, GCM_FALSE);
+}
+
 static void rsx_bind_scene_surface(uint32_t w, uint32_t h, int use_msaa_2x) {
     /* Scene color/depth are statically allocated for 1280x720 at 1x.
      * Clamp larger requests and keep MSAA off until a resolve pass exists. */
@@ -2152,6 +2167,7 @@ static void rsx_bind_scene_surface(uint32_t w, uint32_t h, int use_msaa_2x) {
     if (w > 1280u) w = 1280u;
     if (h > 720u) h = 720u;
     int msaa_ok = 0;
+    int was_offscreen = g_cur_surface_is_offscreen;
     uint32_t pitch = ALIGN_UP(w * 4u, 64u);
 
     gcmSurface sf;
@@ -2178,8 +2194,10 @@ static void rsx_bind_scene_surface(uint32_t w, uint32_t h, int use_msaa_2x) {
     sf.y                = 0u;
 
     rsxSetSurface(g_ctx, &sf);
+    rsx_apply_zminmax();
     rsxSetScissor(g_ctx, 0u, 0u, (u16)w, (u16)h);
     rsx_set_viewport_helper(0u, 0u, w, h, 0.0f, 1.0f);
+    if (was_offscreen) rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
     g_cur_surface_is_offscreen = 0;
     g_rt_surface_bound = 1;
     rsx_draw_cache_invalidate();
@@ -2217,6 +2235,7 @@ static void rsx_bind_tex_surface(RsxTex* rt, uint32_t w, uint32_t h) {
     sf.width            = (u16)w;
     sf.height           = (u16)h;
     rsxSetSurface(g_ctx, &sf);
+    rsx_apply_zminmax();
     rsxSetScissor(g_ctx, 0u, 0u, (u16)w, (u16)h);
     rsx_set_viewport_helper(0u, 0u, w, h, 0.0f, 1.0f);
     g_cur_surface_is_offscreen = 1;
@@ -2244,6 +2263,7 @@ static void rsx_bind_display_surface(uint32_t buf_idx) {
     sf.width            = (u16)g_disp_w;
     sf.height           = (u16)g_disp_h;
     rsxSetSurface(g_ctx, &sf);
+    rsx_apply_zminmax();
     rsxSetScissor(g_ctx, 0u, 0u, (u16)g_disp_w, (u16)g_disp_h);
     rsx_set_viewport_helper(0u, 0u, g_disp_w, g_disp_h, 0.0f, 1.0f);
 }
@@ -2482,10 +2502,8 @@ static void rsx_bind_sampler_tex(uint8_t unit, RsxTex* tex,
     memset(&gt, 0, sizeof(gt));
     if (tex && tex->vram_ptr) {
         tex->last_used_frame = g_rt_frame_idx;
-        uint8_t mips = tex->uploaded_levels ? tex->uploaded_levels : 1u;
+        uint8_t mips = tex->swizzled ? (tex->uploaded_levels ? tex->uploaded_levels : 1u) : 1u;
         gt.format    = tex->gcm_fmt | (tex->swizzled ? GCM_TEXTURE_FORMAT_SWZ : GCM_TEXTURE_FORMAT_LIN) | GCM_TEXTURE_FORMAT_NRM;
-        /* RSX-R10: expose uploaded mip levels for linear (NPOT/RT) chains too.
-         * uploaded_levels only counts a contiguous run starting at level 0. */
         gt.mipmap    = mips;
         gt.dimension = GCM_TEXTURE_DIMS_2D;
         gt.cubemap   = GCM_FALSE;
@@ -2520,9 +2538,11 @@ static void rsx_bind_sampler_tex(uint8_t unit, RsxTex* tex,
     else if (target_aniso >= 2)  aniso_code = GCM_TEXTURE_MAX_ANISO_2;
 
     rsxTextureControl(g_ctx, unit, GCM_TRUE, 0u, maxlod, aniso_code);
+    int force_clamp = force_linear_post ||
+                      (tex && !tex->swizzled && (!is_pow2(tex->width) || !is_pow2(tex->height)));
     rsxTextureWrapMode(g_ctx, unit,
-                       force_linear_post ? GCM_TEXTURE_CLAMP_TO_EDGE : addr_u,
-                       force_linear_post ? GCM_TEXTURE_CLAMP_TO_EDGE : addr_v,
+                       force_clamp ? GCM_TEXTURE_CLAMP_TO_EDGE : addr_u,
+                       force_clamp ? GCM_TEXTURE_CLAMP_TO_EDGE : addr_v,
                        GCM_TEXTURE_CLAMP_TO_EDGE,
                        GCM_TEXTURE_UNSIGNED_REMAP_NORMAL,
                        GCM_TEXTURE_ZFUNC_LESS, 0u);
@@ -2794,11 +2814,9 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
     if (!t->vram_ptr) {
         uint64_t total64 = 0u;
         uint32_t mw = w, mh = h;
-        /* RSX-R10: allocate every mip level for every format. Swizzled POT
-         * levels are contiguous (the layout already used for POT A8R8G8B8);
-         * linear (NPOT/RT) levels reserve a full level-0 pitch*height stride,
-         * which keeps each row aligned to the original pitch as GCM expects. */
-        uint32_t eff_levels = levels;
+        /* Real NV47/RSX hardware does not support mipmap chains on linear
+         * (NPOT/RT) textures: allocate single-level linear storage. */
+        uint32_t eff_levels = swizzle ? levels : 1u;
         for (uint32_t l = 0u; l < eff_levels; l++) {
             t->mip_offsets[l] = (uint32_t)total64;
             if (swizzle) {
@@ -3743,32 +3761,13 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     RSX_SET_VP4(18, g_vp_c_lc2,       dd->u_lc2);
 #undef RSX_SET_VP4
 
-    /* Select specialized static FP40 microcode variant */
-    int fp_var = FP_VARIANT_FULL;
+    /* Always bind P5-proven FP_VARIANT_FULL (usm_fshader.fpo) and all 4 samplers
+     * to avoid mid-frame NV47 FP/VP interpolator-mask desync. */
     uint32_t max_samp_bind = MAX_SAMPLERS;
-    if (dd->u_ps_ctrl[0] > 0.5f) {
-        fp_var = FP_VARIANT_POST;
-        max_samp_bind = 2u;
-    } else {
-        int s1_on = (dd->u_tex_mask[1] > 0.5f) && (dd->u_stage1[0] > 0.5f);
-        int s2_on = (dd->u_tex_mask[2] > 0.5f) && (dd->u_stage1[2] > 0.5f);
-        int s3_on = (dd->u_tex_mask[3] > 0.5f) && (dd->u_stage1[3] > 0.5f);
-        int extras = g_cfg_cel_shading || g_cfg_white_webs;
-        if (!s1_on && !s2_on && !s3_on && !extras) {
-            fp_var = FP_VARIANT_S0;
-            max_samp_bind = 1u;
-            g_perf_fp_s0_cnt++;
-        } else if (s1_on && dd->u_stage1[0] < 10.5f && !s2_on && !s3_on && !extras) {
-            fp_var = FP_VARIANT_S1;
-            max_samp_bind = 2u;
-            g_perf_fp_s1_cnt++;
-        } else {
-            fp_var = FP_VARIANT_FULL;
-            max_samp_bind = MAX_SAMPLERS;
-            g_perf_fp_full_cnt++;
-        }
+    rsx_select_and_bind_fp(FP_VARIANT_FULL);
+    if (dd->u_ps_ctrl[0] <= 0.5f) {
+        g_perf_fp_full_cnt++;
     }
-    rsx_select_and_bind_fp(fp_var);
 
     /* Fragment shader constants (packed directly via VP40 TEXCOORD2..7) */
     rsx_upload_fp_constants_mode0(dd);
@@ -4156,33 +4155,29 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     g_rsx_cache.active_attr_mask = cur_mask;
 
     uint32_t vb_eff_off = vb_vram_off + base_vertex * dd->rsx_stride;
-    int skip_attr_bind = (dd->inline_vb_bytes == 0u && !vb_dirty &&
-                          dd->static_vb_layout_sig != 0ull &&
-                          disable_mask == 0u &&
-                          g_rsx_cache.last_vb_off == vb_eff_off &&
-                          g_rsx_cache.last_vb_stride == dd->rsx_stride &&
-                          g_rsx_cache.last_vb_sig == dd->static_vb_layout_sig &&
-                          g_rsx_cache.active_attr_mask == cur_mask);
-    if (!skip_attr_bind) {
-        for (uint32_t a = 0u; a < dd->attr_count; a++) {
-            const RsxAttrDesc* ad = &dd->attrs[a];
-            uint32_t off = vb_eff_off + ad->dst_offset;
-            rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[ad->slot], 0u, off,
-                                     (u8)dd->rsx_stride, ad->dst_elems, ad->dst_type,
-                                     GCM_LOCATION_RSX);
-        }
-        g_rsx_cache.last_vb_off    = vb_eff_off;
-        g_rsx_cache.last_vb_stride = dd->rsx_stride;
-        g_rsx_cache.last_vb_sig    = dd->static_vb_layout_sig;
+    for (uint32_t a = 0u; a < dd->attr_count; a++) {
+        const RsxAttrDesc* ad = &dd->attrs[a];
+        uint32_t off = vb_eff_off + ad->dst_offset;
+        rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[ad->slot], 0u, off,
+                                 (u8)dd->rsx_stride, ad->dst_elems, ad->dst_type,
+                                 GCM_LOCATION_RSX);
     }
-    if (vb_dirty || g_geo_ring_wrapped_since_inval || !g_rsx_cache.vcache_valid) {
+    g_rsx_cache.last_vb_off    = vb_eff_off;
+    g_rsx_cache.last_vb_stride = dd->rsx_stride;
+    g_rsx_cache.last_vb_sig    = dd->static_vb_layout_sig;
+
+    /* Always invalidate both NV47 raw vertex/index prefetch (VERTEX_FILE) and
+     * index-tagged post-transform cache (VERTEX_CACHE_FILE) immediately before
+     * every draw (and after inline IB write + dcache/sync flush). Skipping this
+     * on real PS3 hardware allowed post-VP clip-space vertices to leak across
+     * dynamic UI/particle quads and skinned/world draws (flashing white/lavender
+     * triangles). Costs only 2 FIFO words per draw. */
+    u32 gprim = d3d_prim_to_gcm(dd->prim_type);
+    if (dd->index_count == 0u) {
         rsxInvalidateVertexCache(g_ctx);
         g_geo_ring_wrapped_since_inval = 0;
         g_rsx_cache.vcache_valid = 1;
-    }
-
-    u32 gprim = d3d_prim_to_gcm(dd->prim_type);
-    if (dd->index_count == 0u) {
+        (void)vb_dirty;
         rsxDrawVertexArray(g_ctx, (u8)gprim, 0u, dd->num_verts);
     } else if (dd->inline_ib_bytes > 0u) {
         const uint8_t* ib_src = vb_src + dd->inline_vb_bytes;
@@ -4191,6 +4186,10 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         if (!iptr) return;
         memcpy(iptr, ib_src, dd->inline_ib_bytes);
         rsx_dcache_flush_range(iptr, dd->inline_ib_bytes);
+        rsxInvalidateVertexCache(g_ctx);
+        g_geo_ring_wrapped_since_inval = 0;
+        g_rsx_cache.vcache_valid = 1;
+        (void)vb_dirty;
         rsxDrawIndexArray(g_ctx, (u8)gprim, ioff, dd->index_count,
                           dd->inline_ib_is16 ? GCM_INDEX_TYPE_16B : GCM_INDEX_TYPE_32B,
                           GCM_LOCATION_RSX);
@@ -4199,6 +4198,9 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         if (ib->vram_ptr) {
             uint32_t isz = ib->is16 ? 2u : 4u;
             uint32_t ioff = ib->vram_off + dd->static_ib_start * isz;
+            rsxInvalidateVertexCache(g_ctx);
+            g_geo_ring_wrapped_since_inval = 0;
+            g_rsx_cache.vcache_valid = 1;
             rsxDrawIndexArray(g_ctx, (u8)gprim, ioff, dd->index_count,
                               ib->is16 ? GCM_INDEX_TYPE_16B : GCM_INDEX_TYPE_32B,
                               GCM_LOCATION_RSX);
@@ -4253,11 +4255,48 @@ static void rsx_update_dynamic_resolution(const CmdPresentData* pd, float rsx_ms
     g_int_w = 1280u; g_int_h = 720u; g_dyn_tier = 0; g_dyn_hold_frames = 0u;
 }
 
+static void rsx_recover_after_xmb_overlay(int want_flip_mode) {
+    if (!g_ctx) return;
+    videoConfiguration vcfg;
+    memset(&vcfg, 0, sizeof(vcfg));
+    vcfg.resolution = VIDEO_RESOLUTION_720;
+    vcfg.format     = VIDEO_BUFFER_FORMAT_XRGB;
+    vcfg.pitch      = ALIGN_UP(g_disp_w * 4u, 64u);
+    videoConfigure(0, &vcfg, NULL, 0);
+    for (int i = 0; i < 2; i++) {
+        if (g_disp_buf[i]) {
+            gcmSetDisplayBuffer((u8)i, g_disp_off[i], g_disp_pitch[i], g_disp_w, g_disp_h);
+        }
+    }
+    gcmResetFlipStatus();
+    g_flip_pending   = 0;
+    g_last_flip_mode = -1;
+    gcmSetFlipMode(want_flip_mode);
+    g_last_flip_mode = want_flip_mode;
+    rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
+    rsxInvalidateVertexCache(g_ctx);
+    rsx_draw_cache_invalidate();
+    if (g_vp && g_vp_ucode) {
+        rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
+    }
+    if (g_fp && g_fp_static_ptr) {
+        rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_static_off, GCM_LOCATION_RSX);
+        g_rsx_cache.active_fp_id_plus1 = FP_VARIANT_FULL + 1;
+    }
+    rc_log("[D3D9-RSX] XMB overlay closed: recovered videoConfigure + display buffers + shaders\n");
+}
+
 static void exec_cmd_present(const CmdPresentData* pd) {
     if (!g_ctx) return;
 
+    int want_flip_mode = (pd->vsync == USM_VSYNC_OFF) ? GCM_FLIP_HSYNC : GCM_FLIP_VSYNC;
+    if (__atomic_exchange_n(&g_xmb_recover_pending, 0u, __ATOMIC_ACQ_REL)) {
+        rsx_recover_after_xmb_overlay(want_flip_mode);
+    }
+
     rsx_draw_cache_invalidate();
-    rsx_select_and_bind_fp(FP_VARIANT_POST);
+    rsx_select_and_bind_fp(FP_VARIANT_FULL);
+    rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
     uint64_t pres_tb0 = rsx_read_tb();
     uint64_t fw_tb_this = 0ull;
     u64 start_sec = 0ull, start_nsec = 0ull;
@@ -4342,13 +4381,24 @@ static void exec_cmd_present(const CmdPresentData* pd) {
             uint64_t fw_tb0 = rsx_read_tb();
             u64 fw_s0 = 0ull, fw_ns0 = 0ull, fw_s1 = 0ull, fw_ns1 = 0ull;
             sysGetCurrentTime(&fw_s0, &fw_ns0);
+            int timed_out = 0;
             while (gcmGetFlipStatus() != 0) {
                 usleep(200);
+                sysGetCurrentTime(&fw_s1, &fw_ns1);
+                int64_t dus_chk = (int64_t)(fw_s1 - fw_s0) * 1000000ll + ((int64_t)fw_ns1 - (int64_t)fw_ns0) / 1000ll;
+                if (dus_chk >= 250000ll) {
+                    timed_out = 1;
+                    break;
+                }
             }
             fw_tb_this = rsx_read_tb() - fw_tb0;
             sysGetCurrentTime(&fw_s1, &fw_ns1);
             int64_t dus = (int64_t)(fw_s1 - fw_s0) * 1000000ll + ((int64_t)fw_ns1 - (int64_t)fw_ns0) / 1000ll;
             if (dus > 0) __atomic_fetch_add(&g_rsx_diag.flip_wait_us, (uint32_t)dus, __ATOMIC_RELAXED);
+            if (timed_out) {
+                rc_log("[D3D9-RSX] WARN flip wait timeout (>250 ms); forcing display recovery\n");
+                rsx_recover_after_xmb_overlay(want_flip_mode);
+            }
         }
         gcmResetFlipStatus();
     }
@@ -4391,11 +4441,9 @@ static void exec_cmd_present(const CmdPresentData* pd) {
         g_overlay_cb(g_ctx, g_disp_w, g_disp_h, g_overlay_user);
     }
 
-    static int s_last_flip_mode = -1;
-    int want_flip_mode = (pd->vsync == USM_VSYNC_OFF) ? GCM_FLIP_HSYNC : GCM_FLIP_VSYNC;
-    if (want_flip_mode != s_last_flip_mode) {
+    if (want_flip_mode != g_last_flip_mode) {
         gcmSetFlipMode(want_flip_mode);
-        s_last_flip_mode = want_flip_mode;
+        g_last_flip_mode = want_flip_mode;
     }
     if (gcmSetFlip(g_ctx, (u8)g_cur_disp_idx) == 0) {
         rsxFlushBuffer(g_ctx);
@@ -6768,6 +6816,7 @@ static void shim_Dev_Present(Ctx* c) {
      * frames during that time (dinput_ds3.c already ignores pad input and the
      * watchdog in main.c pauses), so do NOT block here. Only selecting
      * "Quit Game" raises SYSUTIL_EXIT_GAME and sets usm_home_exit_pending. */
+    sysUtilCheckCallback();
     if (usm_home_exit_pending()) {
         usm_home_exit_now();
     }
@@ -6951,9 +7000,8 @@ static void shim_Dev_CreateTexture(Ctx* c) {
                 ut->id         = tex->id;
                 ut->width      = (uint16_t)tex->width;
                 ut->height     = (uint16_t)tex->height;
-                /* Reserve the full chain even though only level 0 is zeroed;
-                 * later LockRect(level>0) uploads reuse the allocation. */
-                ut->levels     = (uint8_t)tex->levels;
+                /* Linear RT textures are single-level on real NV47 hardware. */
+                ut->levels     = 1u;
                 ut->d3d_fmt    = tex->format;
                 ut->usage      = tex->usage;
                 ut->data_bytes = bytes;
@@ -9335,6 +9383,7 @@ void d3d9_rsx_overlay_begin(uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_
     rsxSetStencilTestEnable(g_ctx, GCM_FALSE);
     rsxSetBlendEnable(g_ctx, GCM_TRUE);
     rsxSetBlendFunc(g_ctx, GCM_SRC_ALPHA, GCM_ONE_MINUS_SRC_ALPHA, GCM_ONE, GCM_ZERO);
+    rsxSetBlendEquation(g_ctx, GCM_FUNC_ADD, GCM_FUNC_ADD);
     rsxSetColorMask(g_ctx, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B | GCM_COLOR_MASK_A);
 
     static const float mode4[4] = { 4.0f, 0.0f, 0.0f, 0.0f };
@@ -9370,6 +9419,7 @@ void d3d9_rsx_overlay_begin(uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_
                            GCM_TEXTURE_ZFUNC_LESS, 0u);
         rsxTextureFilter(g_ctx, g_fp_sampler_idx[0], 0u, GCM_TEXTURE_NEAREST, GCM_TEXTURE_NEAREST,
                          GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+        rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
     }
 }
 
