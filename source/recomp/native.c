@@ -30,6 +30,10 @@
 #define USM_NATIVE_PROF 1
 #endif
 
+#ifndef USM_ENABLE_PIPE_WORKER
+#define USM_ENABLE_PIPE_WORKER 0
+#endif
+
 extern float    d3d9_rsx_get_density_cap(void);
 extern void     d3d9_rsx_set_ps_fast(uint32_t ps_g);
 extern void     d3d9_rsx_set_vs_decl_fast(uint32_t decl_g, uint32_t vs_g);
@@ -132,6 +136,10 @@ static inline float bswap_u32_to_f32(uint32_t le_raw) {
 }
 
 static void fork_save(uint32_t a) {
+#if !USM_ENABLE_PIPE_WORKER
+    (void)a;
+    return;
+#else
     uint32_t g = __atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE);
     if (!g || !g_fork) return;
     rows_mark(g_rows_m, a);
@@ -147,9 +155,14 @@ static void fork_save(uint32_t a) {
             return;
         }
     }
+#endif
 }
 
 static const uint32_t* fork_find(uint32_t a) {
+#if !USM_ENABLE_PIPE_WORKER
+    (void)a;
+    return NULL;
+#else
     uint32_t g = __atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE);
     if (!g || !g_fork) return NULL;
     for (uint32_t i = (a * 2654435761u) >> 20, n = 0u; n < 64u; i = (i + 1u) & (FORK_N - 1u), n++) {
@@ -158,9 +171,14 @@ static const uint32_t* fork_find(uint32_t a) {
         if (f->key == a) return f->m;
     }
     return NULL;
+#endif
 }
 
 static uint32_t wov_find(uint32_t a, int add) {
+#if !USM_ENABLE_PIPE_WORKER
+    (void)a; (void)add;
+    return 0u;
+#else
     uint32_t g = __atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE);
     if (!g || !g_wov_mem) return 0u;
     for (uint32_t i = (a * 2654435761u) >> 20, n = 0u; n < 64u; i = (i + 1u) & (WOV_N - 1u), n++) {
@@ -174,6 +192,7 @@ static uint32_t wov_find(uint32_t a, int add) {
         }
     }
     return 0u;
+#endif
 }
 
 static void pipe_fence(void);
@@ -202,6 +221,21 @@ static inline void ret_pop(Ctx* restrict c, uint32_t pop) {
 }
 
 static inline void ldv4(float* d, uint32_t a) {
+    uintptr_t p = RC_P(a);
+    if (__builtin_expect((p & 7u) == 0u, 1)) {
+        const rc_u64* q = (const rc_u64*)p; /* may_alias: guest RAM is also touched by lifted byte/LE accesses */
+        uint64_t w0 = q[0];
+        uint64_t w1 = q[1];
+        uint32_t u0 = __builtin_bswap32((uint32_t)(w0 >> 32));
+        uint32_t u1 = __builtin_bswap32((uint32_t)w0);
+        uint32_t u2 = __builtin_bswap32((uint32_t)(w1 >> 32));
+        uint32_t u3 = __builtin_bswap32((uint32_t)w1);
+        memcpy(&d[0], &u0, 4);
+        memcpy(&d[1], &u1, 4);
+        memcpy(&d[2], &u2, 4);
+        memcpy(&d[3], &u3, 4);
+        return;
+    }
     d[0] = LDF32(a);
     d[1] = LDF32(a + 4u);
     d[2] = LDF32(a + 8u);
@@ -229,6 +263,11 @@ static inline void ldv_n(float* d, uint32_t a, int n) {
 }
 
 static inline void read_mat(Ctx* restrict c, uint32_t mp, float* m, int n) {
+#if !USM_ENABLE_PIPE_WORKER
+    (void)c;
+    ldv_n(m, mp, n);
+    return;
+#else
     if (__builtin_expect(c != g_pipe_wc || !__atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE), 1)) {
         ldv_n(m, mp, n);
         return;
@@ -252,9 +291,15 @@ static inline void read_mat(Ctx* restrict c, uint32_t mp, float* m, int n) {
     if (s) {
         for (int i = 0; i < n; i++) m[i] = bswap_u32_to_f32(s[i]);
     }
+#endif
 }
 
 static inline void ldw(Ctx* restrict c, float* d, uint32_t p, int n) {
+#if !USM_ENABLE_PIPE_WORKER
+    (void)c;
+    ldv_n(d, p, n);
+    return;
+#else
     if (__builtin_expect(c != g_pipe_wc || !__atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE) || !row_kept(p), 1)) {
         ldv_n(d, p, n);
         return;
@@ -273,6 +318,7 @@ static inline void ldw(Ctx* restrict c, float* d, uint32_t p, int n) {
         }
     }
     ldv_n(d, p, n);
+#endif
 }
 
 static inline float ldf(Ctx* restrict c, uint32_t p) {
@@ -466,9 +512,11 @@ void __attribute__((hot)) f_415a30(Ctx* restrict c) {
         if (r < 3) dir3(o + 4 * r, b, b + 4, b + 8, a + 4 * r);
         else pt3(o + 12, b, b + 4, b + 8, b + 12, a + 12);
     }
+#if USM_ENABLE_PIPE_WORKER
     if (__builtin_expect(__atomic_load_n(&g_fgen, __ATOMIC_ACQUIRE) != 0u && c != g_pipe_wc, 0)) {
         fork_save(dst);
     }
+#endif
     for (int r = 0; r < 4; r++) {
         stv4(dst + 16u * (uint32_t)r, o + 4 * r);
     }
@@ -651,10 +699,12 @@ void __attribute__((hot)) f_5044f0(Ctx* restrict c) {
  * ------------------------------------------------------------------------- */
 
 void __attribute__((hot)) f_76dc30(Ctx* restrict c) {
+#if USM_ENABLE_PIPE_WORKER
     if (__builtin_expect(__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc, 0)) {
         g_pipe_why = "76dc30";
         pipe_fence();
     }
+#endif
     uint32_t s = arg(c, 1), t = arg(c, 2), k = s * 14u + t;
     if (LD32(0x971ff0u + 4u * k) != arg(c, 3)) {
         fo_76dc30(c);
@@ -905,10 +955,12 @@ void __attribute__((hot)) f_76a030(Ctx* restrict c) {
 }
 
 void __attribute__((hot)) f_772250(Ctx* restrict c) {
+#if USM_ENABLE_PIPE_WORKER
     if (__builtin_expect(__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc, 0)) {
         g_pipe_why = "772250";
         pipe_fence();
     }
+#endif
     if (!LD32(0x971f94u)) {
         fo_772250(c);
         return;
@@ -920,10 +972,12 @@ void __attribute__((hot)) f_772250(Ctx* restrict c) {
 }
 
 void __attribute__((hot)) f_772270(Ctx* restrict c) {
+#if USM_ENABLE_PIPE_WORKER
     if (__builtin_expect(__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc, 0)) {
         g_pipe_why = "772270";
         pipe_fence();
     }
+#endif
     if (!LD32(0x971f94u)) {
         fo_772270(c);
         return;
@@ -1186,7 +1240,12 @@ int pipe_defer_free(uint32_t guest_ptr) {
 }
 
 int pipe_skip_unbind(Ctx* c) {
+#if !USM_ENABLE_PIPE_WORKER
+    (void)c;
+    return 0;
+#else
     return __atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc;
+#endif
 }
 
 static void pipe_fence(void) {
@@ -1221,10 +1280,15 @@ static void pipe_fence(void) {
 }
 
 void pipe_fence_d3d(Ctx* c, const char* name) {
+#if !USM_ENABLE_PIPE_WORKER
+    (void)c; (void)name;
+    return;
+#else
     if (__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc) {
         g_pipe_why = name;
         pipe_fence();
     }
+#endif
 }
 
 static uint32_t s_scr_a = 0u, s_scr_b = 0u, s_scr_w = 0u, s_scr_sz = 0u;
@@ -1502,10 +1566,12 @@ void f_775170(Ctx* restrict c) {
     /* The worker always runs fo_775170 itself at the end of the job (see
      * pipe_worker_main); this main-thread call is the same unbind, so for the
      * 0x73eb33 return address it is safe to skip the duplicate. */
+#if USM_ENABLE_PIPE_WORKER
     if (__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && LD32(c->esp) == 0x73eb33u && c != g_pipe_wc) {
         ret_pop(c, 0u);
         return;
     }
+#endif
     fo_775170(c);
 }
 
@@ -1515,10 +1581,12 @@ void f_59dca0(Ctx* restrict c) {
      * is busy, fence it first so it can never observe memory freed/reused by
      * this call (previous code replayed a deferred slab at the next fence,
      * which changed allocator reuse order and could free a reallocated block). */
+#if USM_ENABLE_PIPE_WORKER
     if (__atomic_load_n(&g_pipe_wbusy, __ATOMIC_ACQUIRE) && c != g_pipe_wc) {
         g_pipe_why = "59dca0";
         pipe_fence();
     }
+#endif
     fo_59dca0(c);
 }
 

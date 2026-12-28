@@ -91,7 +91,7 @@ static char                  g_phase_detail[64] = "boot";
 /* home_guard defaults OFF: PS/Home -> Quit (SYSUTIL_EXIT_GAME) must always be
  * able to return to the XMB. The opt-in guard only exists for diagnostic runs
  * that explicitly request it in telemetry.cfg (home_guard=1). */
-static UsmTelemConfig        g_cfg = { 1, 0, "255.255.255.255", 9999u, 0, 0, 0, 0, 0, -1, -1 };
+static UsmTelemConfig        g_cfg = { 1, 0, "255.255.255.255", 9999u, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0 };
 
 static TelemThreadSlot g_tthreads[MAX_TELEM_THREADS];
 static __thread TelemThreadSlot* g_tls_telem_slot = NULL;
@@ -290,6 +290,14 @@ static void load_cfg_file(const char* path) {
                 } else if (strcasecmp(key, "fps_cap") == 0) {
                     int fc = atoi(val);
                     g_cfg.fps_cap_override = (fc < 0) ? -1 : fc;
+                } else if (strcasecmp(key, "fp_variants") == 0) {
+                    g_cfg.fp_variants = (atoi(val) != 0) ? 1 : 0;
+                } else if (strcasecmp(key, "native_dxt") == 0) {
+                    g_cfg.native_dxt = (atoi(val) != 0) ? 1 : 0;
+                } else if (strcasecmp(key, "tile_zcull") == 0) {
+                    g_cfg.tile_zcull = (atoi(val) != 0) ? 1 : 0;
+                } else if (strcasecmp(key, "vp_skin") == 0) {
+                    g_cfg.vp_skin = (atoi(val) != 0) ? 1 : 0;
                 }
             }
             if (!nl) break;
@@ -358,9 +366,10 @@ void telemetry_init(void) {
     g_log_bytes = (uint32_t)(sizeof(banner) - 1u);
 
     g_telem_inited = 1;
-    telemetry_log("telem: initialized (hud=%d udp=%d target=%s:%u verbose_fs=%d)\n",
+    telemetry_log("telem: initialized (hud=%d udp=%d target=%s:%u verbose_fs=%d fp_var=%d native_dxt=%d tile_zcull=%d vp_skin=%d)\n",
                   g_cfg.hud_enabled, g_cfg.udp_enabled, g_cfg.udp_ip,
-                  (unsigned)g_cfg.udp_port, g_cfg.verbose_fs);
+                  (unsigned)g_cfg.udp_port, g_cfg.verbose_fs,
+                  g_cfg.fp_variants, g_cfg.native_dxt, g_cfg.tile_zcull, g_cfg.vp_skin);
     if (g_cfg.rsx_diag_alpha_test_off || g_cfg.rsx_diag_blend_off) {
         /* Solo aparece cuando el shim diagnostico tiene overrides activos:
          * con flags a 0 el log de arranque es identico al de la baseline. */
@@ -479,6 +488,10 @@ int  telemetry_rsx_diag_alpha_test_off(void) { return __atomic_load_n(&g_cfg.rsx
 int  telemetry_rsx_diag_blend_off(void) { return __atomic_load_n(&g_cfg.rsx_diag_blend_off, __ATOMIC_ACQUIRE); }
 int  telemetry_get_vsync_override(void) { return __atomic_load_n(&g_cfg.vsync_override, __ATOMIC_ACQUIRE); }
 int  telemetry_get_fps_cap_override(void) { return __atomic_load_n(&g_cfg.fps_cap_override, __ATOMIC_ACQUIRE); }
+int  telemetry_get_fp_variants(void) { return __atomic_load_n(&g_cfg.fp_variants, __ATOMIC_ACQUIRE); }
+int  telemetry_get_native_dxt(void) { return __atomic_load_n(&g_cfg.native_dxt, __ATOMIC_ACQUIRE); }
+int  telemetry_get_tile_zcull(void) { return __atomic_load_n(&g_cfg.tile_zcull, __ATOMIC_ACQUIRE); }
+int  telemetry_get_vp_skin(void) { return __atomic_load_n(&g_cfg.vp_skin, __ATOMIC_ACQUIRE); }
 
 void telemetry_log_vprintf(const char* fmt, va_list ap) {
     if (!fmt || __atomic_load_n(&g_telem_closing, __ATOMIC_ACQUIRE) == 2) return;
@@ -940,7 +953,7 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
         "hb[%u] ph=%s | f=%u %.1ffps(%.1fms ppu=%.1fms) %ux%u->%ux%u drw=%u tri=%u | "
         "vram=%.1fMB(rt=%.1f tex=%.1f geo=%.1f ev=%u qst=%u) | "
         "xdr=%.1f(av=%.1f) heap=%.1f/%.1f(pk=%.1f oom=%u) h=%u(pk=%u) | "
-        "fs=ok:%u/fail:%u/mod:%u/rd:%.1fMB | aud=v:%u/%u dry:%u | pad=%d(p%d) | "
+        "fs=ok:%u/fail:%u/mod:%u/rd:%.1fMB | aud=v:%u/%u dry:%u late:%u | pad=%d(p%d) | "
         "ic=%u sh=%u stubs=%u fn=0x%08x<-0x%08x(%s) | "
         "perf=lg:%.1fms(sub:%.1f vc:%.1f sk:%.1f qw:%.1f) rt:%.1fms(rsk:%.1f/%u rvc:%.1f fw:%.1f) fp=%u/%u/%u | "
         "np=tk:%.1f bd:%.1f ex:%.1f pt:%.1f(%u) an:%.1f rc:%.1f\n",
@@ -959,7 +972,7 @@ void telemetry_emit_heartbeat(uint32_t hb_idx, uint32_t icalls, uint32_t shims,
         h_act, h_peak,
         g_fs_stats.opens_ok, g_fs_stats.opens_fail, g_fs_stats.loose_hits,
         (double)g_fs_stats.bytes_read / ONE_MIB_F,
-        aud.playing_voices, aud.total_buffers, aud.dry_underruns,
+        aud.playing_voices, aud.total_buffers, aud.dry_underruns, aud.libaudio_late,
         inp.connected, inp.active_port,
         icalls, shims, g_stub_total_hits,
         last_guest_fn, last_caller, last_shim ? last_shim : "none",
@@ -1049,7 +1062,7 @@ void telemetry_dump_snapshot(const char* path, const char* reason) {
         "RSX State: %s (last_cmd=%u)\n"
         "Perf     : lg=%.2fms (sub=%.2f vc=%.2f sk=%.2f qw=%.2f)  rt_draw=%.2fms  pres=%.2fms  fw=%.2fms  fp=%u/%u/%u\n"
         "\n[AUDIO / DSOUND -> LIBAUDIO]\n"
-        "Mixer    : active=%d  bufs=%u  playing=%u  streaming=%u  pcm=%.2f MB  blocks=%llu  dry=%u  err=%u\n"
+        "Mixer    : active=%d  bufs=%u  playing=%u  streaming=%u  pcm=%.2f MB  blocks=%llu  dry=%u  late=%u  err=%u\n"
         "\n[INPUT / DINPUT -> DS3]\n"
         "Pad      : inited=%d  conn=%d  port=%d  mask=0x%x  polls=%u  empty=%u  overlay=%d  rumble=(%u,%u)\n"
         "\n[FILESYSTEM / LOOSE LOADER]\n"
@@ -1083,7 +1096,7 @@ void telemetry_dump_snapshot(const char* path, const char* reason) {
         rsxd.fp_s0_draws, rsxd.fp_s1_draws, rsxd.fp_full_draws,
         aud.mixer_active, aud.total_buffers, aud.playing_voices, aud.streaming_voices,
         (double)aud.xdr_pcm_bytes / ONE_MIB_F, (unsigned long long)aud.blocks_mixed,
-        aud.dry_underruns, aud.init_errors,
+        aud.dry_underruns, aud.libaudio_late, aud.init_errors,
         inp.pad_inited, inp.connected, inp.active_port, inp.connected_mask,
         inp.poll_count, inp.empty_polls, inp.overlay_captured,
         (unsigned)inp.small_motor, (unsigned)inp.large_motor,

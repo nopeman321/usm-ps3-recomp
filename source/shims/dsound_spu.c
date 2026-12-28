@@ -12,6 +12,12 @@
  */
 
 #include <audio/audio.h>
+#if defined(__ALTIVEC__)
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#endif
 #include <sys/event_queue.h>
 #include <sys/mutex.h>
 #include <sys/thread.h>
@@ -95,6 +101,7 @@ typedef struct {
     uint32_t obj;
     uint32_t obj3d;
     int      stream;
+    int      is_primary;
     int64_t  fresh;
 } DsBuf;
 
@@ -112,6 +119,9 @@ static uint64_t     g_buf_mask[DS_MAX_BUFS / 64u];
 static DsSharedData g_drefs[DS_MAX_BUFS];
 static uint32_t     g_xdr_pcm_bytes = 0u;
 static uint32_t     g_waits = 0u;
+static uint32_t     g_libaudio_late = 0u;
+static uint32_t     g_master_vol_bits = 0x3F800000u; /* 1.0f */
+static uint32_t     g_vol_log_cnt = 0u;
 static uint32_t     g_stream_logs = 0u;
 static uint64_t     g_blocks_mixed = 0ull;
 static uint32_t     g_init_errors = 0u;
@@ -324,8 +334,13 @@ static void ds_mixer_thread(void* unused) {
     u64 init_read = cfg.readIndex ? *(volatile u64*)(uintptr_t)cfg.readIndex : 0ull;
     u32 write_idx = (u32)((init_read + 2ull) % nblocks);
 
-    static float acc[AUDIO_BLOCK_SAMPLES * 2];
+    static float acc[AUDIO_BLOCK_SAMPLES * 2] __attribute__((aligned(16)));
     sys_event_t ev;
+    uint32_t mix_win_blocks = 0u;
+    uint32_t mix_win_logs   = 0u;
+    float    mix_win_peak   = 0.0f;
+    uint32_t mix_win_voices = 0u;
+    float    mix_win_sumgl  = 0.0f;
 
     while (!__atomic_load_n(&g_mixer_stop, __ATOMIC_ACQUIRE)) {
         s32 ev_rc = sysEventQueueReceive(evq, &ev, 50000);
@@ -336,6 +351,9 @@ static void ds_mixer_thread(void* unused) {
         u32 ridx = (u32)(cur_read % nblocks);
         u32 ahead = (write_idx + nblocks - ridx) % nblocks;
         if (ahead == 0u || ahead >= nblocks - 1u) {
+            if (__atomic_load_n(&g_blocks_mixed, __ATOMIC_RELAXED) > 0ull) {
+                __atomic_fetch_add(&g_libaudio_late, 1u, __ATOMIC_RELAXED);
+            }
             write_idx = (ridx + 2u) % nblocks;
         }
 
@@ -345,6 +363,8 @@ static void ds_mixer_thread(void* unused) {
 
             memset(acc, 0, sizeof(acc));
             uint32_t log_waits = 0u;
+            uint32_t blk_voices = 0u;
+            float    blk_sumgl  = 0.0f;
             ds_lock();
             for (uint32_t word = 0u; word < (DS_MAX_BUFS / 64u); word++) {
                 uint64_t bits = g_buf_mask[word];
@@ -365,6 +385,8 @@ static void ds_mixer_thread(void* unused) {
                     const uint32_t vch       = b->channels;
                     const float gl           = b->gl;
                     const float gr           = b->gr;
+                    blk_voices++;
+                    blk_sumgl += (gl > gr) ? gl : gr;
                     const int looping        = b->looping;
                     const int streaming      = b->stream;
                     int playing              = b->playing;
@@ -435,11 +457,47 @@ static void ds_mixer_thread(void* unused) {
             if (log_waits) rc_log("[DSOUND-SPU] stream ran dry (%u times)\n", log_waits);
 
             float* dst = (float*)(uintptr_t)cfg.audioDataStart + (size_t)write_idx * (size_t)(AUDIO_BLOCK_SAMPLES * 2);
-            for (int s = 0; s < AUDIO_BLOCK_SAMPLES * 2; s++) {
-                float v = acc[s];
-                if (v > 1.0f) v = 1.0f;
-                else if (v < -1.0f) v = -1.0f;
-                dst[s] = v;
+            uint32_t mg_bits = __atomic_load_n(&g_master_vol_bits, __ATOMIC_RELAXED);
+            float mg = 1.0f;
+            memcpy(&mg, &mg_bits, 4);
+#if defined(__ALTIVEC__)
+            if ((((uintptr_t)dst) & 15u) == 0u) {
+                const __vector float v_lo = { -1.0f, -1.0f, -1.0f, -1.0f };
+                const __vector float v_hi = {  1.0f,  1.0f,  1.0f,  1.0f };
+                const __vector float v_mg = vec_splats(mg);
+                for (int s = 0; s < AUDIO_BLOCK_SAMPLES * 2; s += 4) {
+                    __vector float v = vec_ld(0, &acc[s]);
+                    v = vec_madd(v, v_mg, (const __vector float){ 0.0f, 0.0f, 0.0f, 0.0f });
+                    v = vec_min(vec_max(v, v_lo), v_hi);
+                    vec_st(v, 0, &dst[s]);
+                }
+            } else
+#endif
+            {
+                for (int s = 0; s < AUDIO_BLOCK_SAMPLES * 2; s++) {
+                    float v = acc[s] * mg;
+                    if (v > 1.0f) v = 1.0f;
+                    else if (v < -1.0f) v = -1.0f;
+                    dst[s] = v;
+                }
+            }
+            if (mix_win_logs < 20u) {
+                for (int s = 0; s < AUDIO_BLOCK_SAMPLES * 2; s++) {
+                    float av = fabsf(acc[s] * mg);
+                    if (av > mix_win_peak) mix_win_peak = av;
+                }
+                if (blk_voices > mix_win_voices) mix_win_voices = blk_voices;
+                if (blk_sumgl  > mix_win_sumgl)  mix_win_sumgl  = blk_sumgl;
+                mix_win_blocks++;
+                if (mix_win_blocks >= 375u) {
+                    mix_win_logs++;
+                    rc_log("[DSOUND-SPU] mix t=%us peak=%.3f voices=%u sum_gl=%.3f\n",
+                           mix_win_logs * 2u, (double)mix_win_peak, mix_win_voices, (double)mix_win_sumgl);
+                    mix_win_blocks = 0u;
+                    mix_win_peak   = 0.0f;
+                    mix_win_voices = 0u;
+                    mix_win_sumgl  = 0.0f;
+                }
             }
             __asm__ volatile("lwsync" ::: "memory");
             write_idx = (write_idx + 1u) % nblocks;
@@ -609,6 +667,10 @@ static void b_Release(Ctx* c) {
         }
         free_obj = b->obj;
         b->obj = 0u;
+        if (b->is_primary) {
+            __atomic_store_n(&g_master_vol_bits, 0x3F800000u, __ATOMIC_RELAXED);
+            b->is_primary = 0;
+        }
         ds_mask_clear(idx);
         b->in_use = 0;
     }
@@ -741,7 +803,27 @@ static void b_Play(Ctx* c) {
      * sample on, so pre-Play writes cannot stay frozen at a full buffer. */
     b->looping = (flags & DSBPLAY_LOOPING) ? 1 : 0;
     b->playing = 1;
+    static uint32_t s_play_logs = 0u;
+    int log_p = 0;
+    uint32_t lp_slot = 0u, lp_bytes = 0u;
+    int32_t lp_vol = 0;
+    int lp_loop = 0, lp_str = 0;
+    float lp_gl = 0.0f;
+    if (b->bytes >= 65536u && s_play_logs < 12u) {
+        s_play_logs++;
+        log_p    = 1;
+        lp_slot  = (uint32_t)(b - g_bufs);
+        lp_bytes = b->bytes;
+        lp_vol   = b->vol;
+        lp_gl    = b->gl;
+        lp_loop  = b->looping;
+        lp_str   = b->stream;
+    }
     ds_unlock();
+    if (log_p) {
+        rc_log("[DSOUND-SPU] Play slot=%u bytes=%u vol=%d gl=%.3f loop=%d str=%d\n",
+               lp_slot, lp_bytes, lp_vol, (double)lp_gl, lp_loop, lp_str);
+    }
     c->eax = DS_OK;
 }
 
@@ -838,13 +920,38 @@ static void b_SetVolume(Ctx* c) {
     int32_t vol = (int32_t)DS_ARG(c, 1);
     if (vol > 0) vol = 0;            /* DSBVOLUME_MAX */
     if (vol < -10000) vol = -10000;  /* DSBVOLUME_MIN */
+    int log_it = 0;
+    int log_primary = 0, log_playing = 0, log_stream = 0;
+    uint32_t log_bytes = 0u;
+    float log_gain = 1.0f;
+    int32_t old_vol = 0;
     ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
     if (b) {
+        old_vol = b->vol;
         b->vol = vol;
         ds_update_gains(b);
+        if (b->is_primary) {
+            float mg = (vol <= -10000) ? 0.0f : powf(10.0f, (float)vol / 2000.0f);
+            __atomic_store_n(&g_master_vol_bits, bits_of(mg), __ATOMIC_RELAXED);
+            log_gain = mg;
+        } else {
+            log_gain = b->gl;
+        }
+        if (old_vol != vol && (b->is_primary || b->bytes >= 65536u) && g_vol_log_cnt < 24u) {
+            g_vol_log_cnt++;
+            log_it = 1;
+            log_primary = b->is_primary;
+            log_playing = b->playing;
+            log_stream  = b->stream;
+            log_bytes   = b->bytes;
+        }
     }
     ds_unlock();
+    if (log_it) {
+        rc_log("[DSOUND-SPU] SetVolume %d->%d (gain=%.3f prim=%d play=%d str=%d bytes=%u)\n",
+               old_vol, vol, (double)log_gain, log_primary, log_playing, log_stream, log_bytes);
+    }
     c->eax = b ? DS_OK : DSERR_INVALIDPARAM;
 }
 
@@ -1281,6 +1388,10 @@ static void ds_release_slot_locked(uint32_t idx) {
         DsSharedData* d = &g_drefs[b->dref_slot];
         if (d->in_use && d->refs > 0) d->refs--;
     }
+    if (b->is_primary) {
+        __atomic_store_n(&g_master_vol_bits, 0x3F800000u, __ATOMIC_RELAXED);
+        b->is_primary = 0;
+    }
     ds_mask_clear(idx);
     b->in_use = 0;
     b->ref = 0u;
@@ -1421,6 +1532,10 @@ static void ds_CreateSoundBuffer(Ctx* c) {
 
     ds_lock();
     uint32_t obj = ds_buf_alloc_locked(data_guest, dref_slot, bytes, freq, ch, bits);
+    if (obj && primary) {
+        DsBuf* pb = ds_buf_from_obj(obj);
+        if (pb) pb->is_primary = 1;
+    }
     ds_unlock();
     if (!obj) {
         if (data_guest) {
@@ -1474,6 +1589,15 @@ static void ds_DuplicateSoundBuffer(Ctx* c) {
      * source Release cannot free the data in between. */
     uint32_t dup = ds_buf_alloc_locked(src->data_guest, dref_slot, src->bytes,
                                        src->base_freq, src->channels, src->bits);
+    if (dup) {
+        DsBuf* db = ds_buf_from_obj(dup);
+        if (db) {
+            db->vol  = src->vol;
+            db->pan  = src->pan;
+            db->freq = src->freq;
+            ds_update_gains(db);
+        }
+    }
     ds_unlock();
     if (!dup) {
         c->eax = DSERR_OUTOFMEMORY;
@@ -1678,6 +1802,7 @@ void dsound_spu_get_stats(UsmAudioStats* out) {
     out->mixer_active  = __atomic_load_n(&g_mixer_started, __ATOMIC_ACQUIRE);
     out->xdr_pcm_bytes = g_xdr_pcm_bytes;
     out->dry_underruns = g_waits;
+    out->libaudio_late = __atomic_load_n(&g_libaudio_late, __ATOMIC_RELAXED);
     out->blocks_mixed  = __atomic_load_n(&g_blocks_mixed, __ATOMIC_RELAXED);
     out->init_errors   = g_init_errors;
 

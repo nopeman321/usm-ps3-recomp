@@ -13,6 +13,10 @@ verbose_fs=0
 home_guard=0
 rsx_diag_alpha_test_off=0
 rsx_diag_blend_off=0
+fp_variants=0
+native_dxt=0
+tile_zcull=0
+vp_skin=0
 
 # ---- Reference (comments only below this line) ----
 # hud: on-screen debug HUD (1 = enabled at boot, 0 = hidden; toggle with SELECT+L3)
@@ -35,3 +39,10 @@ rsx_diag_blend_off=0
 #   rsx_diag_blend_off=1: force RSX blend OFF (source written unchanged,
 #   equivalent to ONE/ZERO); use together with alpha_test_off          [E4 variant C]
 #   Never enable in a non-diagnostic build; leave both at 0 for normal runs.
+#
+# ---- A/B Optimization Flags (default 0 = safe baseline path) ----
+# fp_variants: 0 = force FP_VARIANT_FULL on all draws; 1 = enable S0/S1/POST (A1.1)
+# native_dxt:  0 = software DXT decode; 1 = RSX native DXT1/3/5 + Morton LUT (A1.2)
+# tile_zcull:  0 = linear surfaces; 1 = Tiled + ZCull (A3)
+# vp_skin:     0 = PPU skinning; 1 = hardware usm_vp_skin.vpa (A3)
+# vsync:       -1 = runtime default, 0 = HSYNC/off, 1 = VSYNC/on (reuse existing key)

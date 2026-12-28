@@ -106,6 +106,7 @@ typedef struct UsmAudioStats {
     uint32_t streaming_voices;
     uint32_t xdr_pcm_bytes;
     uint32_t dry_underruns;
+    uint32_t libaudio_late;
     uint64_t blocks_mixed;
     uint32_t init_errors;
 } UsmAudioStats;
@@ -192,6 +193,10 @@ typedef struct UsmTelemConfig {
     int      rsx_diag_blend_off;      /* DIAGNOSTICO (E4), default 0: fuerza blend OFF (neutro ONE/ZERO) en draws Mode 0 */
     int      vsync_override;          /* -1 = runtime default, 0 = HSYNC/off, 1 = VSYNC/on */
     int      fps_cap_override;        /* -1 = runtime default, 0 = uncapped, 30/60/120 */
+    int      fp_variants;             /* A/B flag (A1.1): 0 = force FULL, 1 = S0/S1/FULL/POST */
+    int      native_dxt;              /* A/B flag (A1.2): 0 = SW decode, 1 = RSX native DXT */
+    int      tile_zcull;              /* A/B flag (A3):   0 = linear, 1 = Tiled + ZCull */
+    int      vp_skin;                 /* A/B flag (A3):   0 = PPU skin, 1 = usm_vp_skin.vpa */
 } UsmTelemConfig;
 
 /* Lifecycle & config */
@@ -207,6 +212,10 @@ int  telemetry_rsx_diag_alpha_test_off(void);
 int  telemetry_rsx_diag_blend_off(void);
 int  telemetry_get_vsync_override(void);
 int  telemetry_get_fps_cap_override(void);
+int  telemetry_get_fp_variants(void);
+int  telemetry_get_native_dxt(void);
+int  telemetry_get_tile_zcull(void);
+int  telemetry_get_vp_skin(void);
 
 /* Logging (thread-safe, unbuffered LV2 write + ring buffer + optional UDP) */
 uint64_t telemetry_elapsed_ms(void);

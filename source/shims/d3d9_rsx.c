@@ -47,17 +47,30 @@
 
 #if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPC__)
 #include <ppu_intrinsics.h>
+#if defined(__ALTIVEC__)
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#endif
 /* M36: make CPU-written RSX-visible ranges coherent before RSX consumes them. */
-static inline void rsx_dcache_flush_range(const void* ptr, uint32_t bytes) {
+static inline void rsx_dcache_flush_range_nosync(const void* ptr, uint32_t bytes) {
     if (!ptr || bytes == 0u) return;
     uintptr_t a = (uintptr_t)ptr & ~(uintptr_t)127u;
     uintptr_t end = (uintptr_t)ptr + bytes;
     for (; a < end; a += 128u) {
         __dcbf((void*)a);
     }
+}
+static inline void rsx_dcache_flush_range(const void* ptr, uint32_t bytes) {
+    if (!ptr || bytes == 0u) return;
+    rsx_dcache_flush_range_nosync(ptr, bytes);
     __sync_synchronize();
 }
 #else
+static inline void rsx_dcache_flush_range_nosync(const void* ptr, uint32_t bytes) {
+    (void)ptr; (void)bytes;
+}
 static inline void rsx_dcache_flush_range(const void* ptr, uint32_t bytes) {
     (void)ptr; (void)bytes;
 }
@@ -74,6 +87,9 @@ extern uint32_t win32_shim_new_d3d(const char* name, usm_shim_fn fn, int pops, u
 
 /* Parallel EXEC pipeline hooks implemented in source/recomp/native.c */
 extern volatile int  g_pipe_wbusy;
+#ifndef USM_ENABLE_PIPE_WORKER
+#define USM_ENABLE_PIPE_WORKER 0
+#endif
 extern Ctx* volatile g_pipe_wc;
 extern void pipe_fence_d3d(Ctx* c, const char* name);
 extern int  pipe_defer_release(Ctx* c, uint32_t obj_g);
@@ -216,7 +232,11 @@ static inline int guest_span_valid(uint32_t addr, uint64_t bytes) {
 #define RSX_XDR_SHADOW_CAP          (12u << 20)  /* 12 MB cap on XDR shadows */
 #define CMD_STREAM_CAP              (3u << 20)   /* 3 MB x 2 double-buffered queue */
 #define RSX_GEO_LABEL_ID            250u         /* Backend label for geo_ring fence */
-#define RSX_FP_LABEL_ID             251u         /* Backend label for fp_ring fence */
+#define RSX_RETIRE_LABEL_ID         251u         /* Backend label for non-blocking VRAM retirement */
+#define RSX_SEG_LABEL_ID            252u         /* Backend label for geo_ring 4x8 MiB sub-segments */
+#define RSX_GEO_SEG_COUNT           4u
+#define RSX_GEO_SEG_SIZE            (RSX_GEO_RING_SIZE / RSX_GEO_SEG_COUNT)
+#define RSX_DISP_BUF_COUNT          3u
 #define BLOOM_W                     256u
 #define BLOOM_H                     144u
 
@@ -1256,7 +1276,7 @@ typedef struct RetireEntry {
     void*    ptr;
     uint32_t bytes;
     uint32_t kind; /* 1=geo, 2=tex */
-    uint32_t retire_frame;
+    uint32_t fence_seq;
 } RetireEntry;
 
 typedef struct RsxDrawCache {
@@ -1276,16 +1296,22 @@ typedef struct RsxDrawCache {
     uint32_t samp_tex_id[MAX_SAMPLERS];
     uint8_t  samp_au[MAX_SAMPLERS], samp_av[MAX_SAMPLERS], samp_min[MAX_SAMPLERS], samp_mag[MAX_SAMPLERS], samp_aniso[MAX_SAMPLERS];
     int      active_fp_id_plus1;
+    uint32_t last_vp_out_mask;
+    int      vp_out_mask_valid;
     int      vcache_valid;
     uint32_t vp_const_mask;
     float    vp_mvp[16];
     float    vp_c[19][4];
+    int      vb_valid;
+    uint16_t last_attr_mask;
+    uint32_t last_attr_count;
     uint32_t last_vb_off;
     uint32_t last_vb_stride;
     uint64_t last_vb_sig;
 } RsxDrawCache;
 
 static RsxDrawCache g_rsx_cache;
+static int          g_tex_cache_dirty = 0;
 
 static void rsx_draw_cache_invalidate(void) {
     memset(&g_rsx_cache, 0, sizeof(g_rsx_cache));
@@ -1295,9 +1321,9 @@ static gcmContextData* g_ctx             = NULL;
 static void*           g_io_buf          = NULL;
 static uint32_t        g_disp_w          = 1280u;
 static uint32_t        g_disp_h          = 720u;
-static uint32_t        g_disp_pitch[2];
-static uint8_t*        g_disp_buf[2];
-static uint32_t        g_disp_off[2];
+static uint32_t        g_disp_pitch[RSX_DISP_BUF_COUNT];
+static uint8_t*        g_disp_buf[RSX_DISP_BUF_COUNT];
+static uint32_t        g_disp_off[RSX_DISP_BUF_COUNT];
 static uint32_t        g_cur_disp_idx    = 0u;
 static int             g_flip_pending    = 0;
 static volatile uint32_t g_xmb_recover_pending = 0u;
@@ -1331,6 +1357,12 @@ static uint32_t           g_geo_ring_off    = 0u;
 static uint32_t           g_geo_ring_pos    = 0u;
 static volatile uint32_t* g_geo_label_ptr   = NULL;
 static uint32_t           g_geo_fence_seq   = 0u;
+static volatile uint32_t* g_retire_label_ptr = NULL;
+static uint32_t           g_retire_fence_seq = 0u;
+static volatile uint32_t* g_seg_label_ptr   = NULL;
+static uint32_t           g_seg_fence_seq   = 0u;
+static uint32_t           g_geo_cur_seg     = 0u;
+static uint32_t           g_geo_seg_fence[RSX_GEO_SEG_COUNT];
 
 static uint8_t*           g_fp_static_ptr   = NULL;
 static uint32_t           g_fp_static_off   = 0u;
@@ -1757,6 +1789,23 @@ static uint32_t rsx_remap_abgr(int force_opaque) {
            (GCM_TEXTURE_REMAP_COLOR_R    << GCM_TEXTURE_REMAP_COLOR_B_SHIFT);
 }
 
+static uint32_t g_morton_dil[2048];
+static int      g_morton_lut_inited = 0;
+
+static void morton_lut_init(void) {
+    if (g_morton_lut_inited) return;
+    for (uint32_t v = 0u; v < 2048u; v++) {
+        uint32_t r = 0u;
+        uint32_t t = v;
+        for (uint32_t b = 0u; b < 11u; b++) {
+            r |= ((t & 1u) << (b * 2u));
+            t >>= 1;
+        }
+        g_morton_dil[v] = r;
+    }
+    g_morton_lut_inited = 1;
+}
+
 static uint32_t morton_2d_index(uint32_t x, uint32_t y, uint32_t log2w, uint32_t log2h) {
     uint32_t offset = 0u;
     uint32_t shift_count = 0u;
@@ -1950,16 +1999,36 @@ static inline void rsx_gpu_wait_idle_fence(void) {
     __sync_synchronize();
 }
 
+static void rsx_retire_drain(int force_all);
+
 static void rsx_retire_queue_add(void* ptr, uint32_t bytes, uint32_t kind) {
     if (!ptr) return;
+    if (g_retire_cnt >= MAX_RETIRE_SLOTS) {
+        /* Try non-blocking drain first */
+        rsx_retire_drain(0);
+    }
+    if (g_retire_cnt >= MAX_RETIRE_SLOTS) {
+        /* Still full: wait on the oldest entry's retire label, then drain */
+        if (g_ctx && g_retire_label_ptr) {
+            uint32_t wait_seq = g_retire[0].fence_seq;
+            if (wait_seq > g_retire_fence_seq) {
+                rsx_gpu_wait_idle_fence();
+            } else {
+                rsxFlushBuffer(g_ctx);
+                while (*g_retire_label_ptr < wait_seq) usleep(50);
+                __sync_synchronize();
+            }
+            rsx_retire_drain(0);
+        }
+    }
     if (g_retire_cnt < MAX_RETIRE_SLOTS) {
-        g_retire[g_retire_cnt].ptr          = ptr;
-        g_retire[g_retire_cnt].bytes        = bytes;
-        g_retire[g_retire_cnt].kind         = kind;
-        g_retire[g_retire_cnt].retire_frame = g_rt_frame_idx + 3u;
+        g_retire[g_retire_cnt].ptr       = ptr;
+        g_retire[g_retire_cnt].bytes     = bytes;
+        g_retire[g_retire_cnt].kind      = kind;
+        g_retire[g_retire_cnt].fence_seq = g_retire_fence_seq + 1u;
         g_retire_cnt++;
     } else {
-        /* M38: never free VRAM that the RSX may still be reading. */
+        /* Last-resort fallback: never free VRAM that the RSX may still be reading. */
         rsx_gpu_wait_idle_fence();
         rsxFlushBuffer(g_ctx);
         rsxFree(ptr);
@@ -1969,20 +2038,14 @@ static void rsx_retire_queue_add(void* ptr, uint32_t bytes, uint32_t kind) {
 }
 
 static void rsx_retire_drain(int force_all) {
-    int have_due = 0;
-    if (!force_all) {
-        for (uint32_t i = 0u; i < g_retire_cnt; i++) {
-            if (g_retire[i].retire_frame <= g_rt_frame_idx) { have_due = 1; break; }
-        }
-    }
-    if (have_due) {
-        /* M38: retirement is by frame count, but the GPU may lag behind the
-         * CPU render thread.  Fence before recycling any retired VRAM. */
+    if (g_retire_cnt == 0u) return;
+    if (force_all) {
         rsx_gpu_wait_idle_fence();
     }
+    uint32_t completed = g_retire_label_ptr ? *g_retire_label_ptr : 0u;
     uint32_t dst = 0u;
     for (uint32_t i = 0u; i < g_retire_cnt; i++) {
-        if (force_all || g_retire[i].retire_frame <= g_rt_frame_idx) {
+        if (force_all || completed >= g_retire[i].fence_seq) {
             rsxFree(g_retire[i].ptr);
             if (g_retire[i].kind == 1u && g_vram_geo_total >= g_retire[i].bytes)
                 g_vram_geo_total -= g_retire[i].bytes;
@@ -2139,6 +2202,13 @@ static inline void rsx_select_and_bind_fp(int variant_id) {
     if (g_rsx_cache.active_fp_id_plus1 != variant_id + 1) {
         rsxLoadFragmentProgramLocation(g_ctx, g_fp_prog[variant_id], g_fp_vram_off[variant_id], GCM_LOCATION_RSX);
         g_rsx_cache.active_fp_id_plus1 = variant_id + 1;
+        /* Keep NV47 VP->FP interpolator output mask explicitly synced on every FP transition */
+        if (g_vp) {
+            u32 mask = g_vp->output_mask;
+            rsxSetVertexAttribOutputMask(g_ctx, mask);
+            g_rsx_cache.last_vp_out_mask  = mask;
+            g_rsx_cache.vp_out_mask_valid = 1;
+        }
     }
 }
 
@@ -2290,6 +2360,14 @@ static void rsx_hw_init(void) {
     g_geo_label_ptr = (volatile uint32_t*)gcmGetLabelAddress((u8)RSX_GEO_LABEL_ID);
     if (g_geo_label_ptr) *g_geo_label_ptr = 0u;
     g_geo_fence_seq = 0u;
+    g_retire_label_ptr = (volatile uint32_t*)gcmGetLabelAddress((u8)RSX_RETIRE_LABEL_ID);
+    if (g_retire_label_ptr) *g_retire_label_ptr = 0u;
+    g_retire_fence_seq = 0u;
+    g_seg_label_ptr = (volatile uint32_t*)gcmGetLabelAddress((u8)RSX_SEG_LABEL_ID);
+    if (g_seg_label_ptr) *g_seg_label_ptr = 0u;
+    g_seg_fence_seq = 0u;
+    g_geo_cur_seg = 0u;
+    memset(g_geo_seg_fence, 0, sizeof(g_geo_seg_fence));
     /* FP is static in VRAM (no ring label needed) */
 
     videoConfiguration vcfg;
@@ -2300,12 +2378,12 @@ static void rsx_hw_init(void) {
     videoConfigure(0, &vcfg, NULL, 0);
     gcmSetFlipMode(GCM_FLIP_VSYNC);
 
-    /* Allocate Static <= 32 MB RT Pool */
+    /* Allocate Static <= 32 MB RT Pool (triple buffer, 64 KiB aligned for A1.3/Q2) */
     uint32_t disp_pitch = ALIGN_UP(g_disp_w * 4u, 64u);
-    uint32_t disp_bytes = disp_pitch * g_disp_h;
-    for (int i = 0; i < 2; i++) {
+    uint32_t disp_bytes = ALIGN_UP(disp_pitch * g_disp_h, 65536u);
+    for (int i = 0; i < (int)RSX_DISP_BUF_COUNT; i++) {
         g_disp_pitch[i] = disp_pitch;
-        g_disp_buf[i]   = (uint8_t*)rsxMemalign(128u, disp_bytes);
+        g_disp_buf[i]   = (uint8_t*)rsxMemalign(65536u, disp_bytes);
         if (!g_disp_buf[i]) {
             rc_log("[D3D9-RSX] FATAL: rsxMemalign(%u) for display buffer %d failed\n", disp_bytes, i);
             return;
@@ -2401,24 +2479,34 @@ static uint32_t geo_ring_alloc(uint32_t bytes, uint8_t** out_ptr) {
         return 0u;
     }
     uint32_t need = ALIGN_UP(bytes, 64u);
-    if (need > RSX_GEO_RING_SIZE) {
-        rc_log("[D3D9-RSX] ERROR: geo_ring_alloc(%u -> %u) exceeds RSX_GEO_RING_SIZE (%u)\n",
-               bytes, need, RSX_GEO_RING_SIZE);
+    if (need > RSX_GEO_SEG_SIZE) {
+        rc_log("[D3D9-RSX] ERROR: geo_ring_alloc(%u -> %u) exceeds RSX_GEO_SEG_SIZE (%u)\n",
+               bytes, need, RSX_GEO_SEG_SIZE);
         if (out_ptr) *out_ptr = NULL;
         return 0u;
     }
-    if (g_geo_ring_pos + need > RSX_GEO_RING_SIZE) {
-        if (g_ctx && g_geo_label_ptr) {
-            rsxSetWriteBackendLabel(g_ctx, (u8)RSX_GEO_LABEL_ID, ++g_geo_fence_seq);
+    uint32_t seg_end = (g_geo_cur_seg + 1u) * RSX_GEO_SEG_SIZE;
+    if (g_geo_ring_pos + need > seg_end) {
+        /* A1.3: close current 8 MiB sub-segment with label 252u */
+        if (g_ctx && g_seg_label_ptr) {
+            rsxSetWriteBackendLabel(g_ctx, (u8)RSX_SEG_LABEL_ID, ++g_seg_fence_seq);
+            g_geo_seg_fence[g_geo_cur_seg] = g_seg_fence_seq;
+        }
+        uint32_t next_seg = (g_geo_cur_seg + 1u) % RSX_GEO_SEG_COUNT;
+        if (next_seg == 0u) {
+            g_geo_ring_wrapped_since_inval = 1;
+            __atomic_fetch_add(&g_rsx_diag.geo_ring_wraps, 1u, __ATOMIC_RELAXED);
+        }
+        if (g_ctx && g_seg_label_ptr && g_geo_seg_fence[next_seg] != 0u &&
+            *g_seg_label_ptr < g_geo_seg_fence[next_seg]) {
             rsxFlushBuffer(g_ctx);
-            while (*g_geo_label_ptr < g_geo_fence_seq) {
+            while (*g_seg_label_ptr < g_geo_seg_fence[next_seg]) {
                 usleep(50);
             }
             __sync_synchronize();
         }
-        g_geo_ring_pos = 0u;
-        g_geo_ring_wrapped_since_inval = 1;
-        __atomic_fetch_add(&g_rsx_diag.geo_ring_wraps, 1u, __ATOMIC_RELAXED);
+        g_geo_cur_seg  = next_seg;
+        g_geo_ring_pos = next_seg * RSX_GEO_SEG_SIZE;
     }
     uint32_t off = g_geo_ring_off + g_geo_ring_pos;
     if (out_ptr) *out_ptr = g_geo_ring_ptr + g_geo_ring_pos;
@@ -2600,6 +2688,7 @@ static void rsx_draw_fullscreen_quad(float u_max, float v_max) {
         rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[i], 0u, 0u, 0u, 0u,
                                  GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     }
+    g_rsx_cache.vb_valid = 0;
     const float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     rsxDrawVertex4f(g_ctx, (u8)g_vp_attr_idx[3], white);
     rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[0], 0u, off, 32u, 4u,
@@ -2636,7 +2725,6 @@ static void exec_cmd_clear(const CmdClearData* cd) {
     if (mask) {
         rsxClearSurface(g_ctx, mask);
     }
-    rsx_draw_cache_invalidate();
 }
 
 static void exec_cmd_upload_vb(const CmdUploadBufData* ud) {
@@ -2798,7 +2886,8 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
         default: break;
     }
 
-    if (is_dxt) {
+    int use_native_dxt = telemetry_get_native_dxt();
+    if (is_dxt && !use_native_dxt) {
         if (ut->d3d_fmt == D3DFMT_DXT1) {
             gfmt       = GCM_TEXTURE_FORMAT_A1R5G5B5;
             remap      = rsx_remap_rgba_default();
@@ -2821,6 +2910,14 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
             t->mip_offsets[l] = (uint32_t)total64;
             if (swizzle) {
                 total64 += calc_swizzled_level_size(gfmt, mw, mh);
+            } else if (is_dxt && use_native_dxt) {
+                uint32_t bw = (w + 3u) >> 2;
+                uint32_t bh = (h + 3u) >> 2;
+                if (bw == 0u) bw = 1u;
+                if (bh == 0u) bh = 1u;
+                uint32_t pitch = ALIGN_UP(bw * elem_bytes, 64u);
+                t->pitch = pitch;
+                total64 += (uint64_t)pitch * (uint64_t)bh;
             } else {
                 uint32_t pitch = ALIGN_UP(w * elem_bytes, 64u);
                 t->pitch = pitch;
@@ -2876,7 +2973,33 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
          * draw; drain the RSX before overwriting pixels already uploaded.
          * A level uploaded for the first time cannot be referenced yet, so
          * it must not stall the whole pipeline. */
-        if (t->level_mask & (uint16_t)(1u << ut->level)) rsx_gpu_wait_idle_fence();
+        /* A1.3: on re-upload of an existing mip, retire the old VRAM buffer and
+         * allocate a fresh one when within RSX_VRAM_HARD_BUDGET; fall back to
+         * rsx_gpu_wait_idle_fence() only under critical VRAM pressure. */
+        if (t->level_mask & (uint16_t)(1u << ut->level)) {
+            int replaced = 0;
+            uint64_t hard_need = (uint64_t)g_vram_rt_total + (uint64_t)g_vram_geo_total +
+                                 (uint64_t)g_vram_tex_total + (uint64_t)t->vram_bytes;
+            if (hard_need <= (uint64_t)RSX_VRAM_HARD_BUDGET) {
+                uint8_t* new_ptr = (uint8_t*)rsxMemalign(128u, t->vram_bytes);
+                if (new_ptr) {
+                    if (t->levels > 1u) {
+                        memcpy(new_ptr, t->vram_ptr, t->vram_bytes);
+                    }
+                    rsx_retire_queue_add(t->vram_ptr, t->vram_bytes, 2u);
+                    t->vram_ptr = new_ptr;
+                    rsxAddressToOffset(t->vram_ptr, &t->vram_off);
+                    g_vram_tex_total += t->vram_bytes;
+                    for (uint32_t s = 0u; s < MAX_SAMPLERS; s++) {
+                        if (g_rsx_cache.samp_tex_id[s] == t->id) g_rsx_cache.samp_valid[s] = 0;
+                    }
+                    replaced = 1;
+                }
+            }
+            if (!replaced) {
+                rsx_gpu_wait_idle_fence();
+            }
+        }
         t->level_mask |= (uint16_t)(1u << ut->level);
         uint8_t cnt = 0u;
         while (cnt < t->levels && (t->level_mask & (1u << cnt)) != 0u) cnt++;
@@ -2885,7 +3008,26 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
         uint32_t lh = h >> ut->level; if (lh == 0u) lh = 1u;
         uint8_t* dst_lvl = t->vram_ptr + t->mip_offsets[ut->level];
 
-        if (is_dxt) {
+        if (is_dxt && use_native_dxt) {
+            uint32_t bw = (lw + 3u) >> 2;
+            uint32_t bh = (lh + 3u) >> 2;
+            if (bw == 0u) bw = 1u;
+            if (bh == 0u) bh = 1u;
+            uint32_t row_bytes = bw * elem_bytes;
+            if (t->swizzled) {
+                /* POT DXT on NV47: 4x4 blocks in linear row-major order (no Morton per block). */
+                uint32_t copy_bytes = bh * row_bytes;
+                if (copy_bytes > ut->data_bytes) copy_bytes = ut->data_bytes;
+                memcpy(dst_lvl, ut->xdr_copy, copy_bytes);
+            } else {
+                /* NPOT/RT DXT: linear layout with 64 B aligned row pitch. */
+                for (uint32_t by = 0u; by < bh; by++) {
+                    uint32_t src_off = by * row_bytes;
+                    if (src_off + row_bytes > ut->data_bytes) break;
+                    memcpy(dst_lvl + by * t->pitch, ut->xdr_copy + src_off, row_bytes);
+                }
+            }
+        } else if (is_dxt) {
             if (ut->d3d_fmt == D3DFMT_DXT1) {
                 uint16_t* tmp = (uint16_t*)malloc(lw * lh * 2u);
                 if (tmp) {
@@ -2927,9 +3069,13 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
             }
         } else if (swizzle) {
             uint32_t l2w = u32_log2(lw), l2h = u32_log2(lh);
+            int use_lut = (lw == lh && lw <= 2048u);
+            if (use_lut) morton_lut_init();
             for (uint32_t y = 0u; y < lh; y++) {
+                uint32_t y_part = use_lut ? (g_morton_dil[y] << 1) : 0u;
                 for (uint32_t x = 0u; x < lw; x++) {
-                    uint32_t midx = morton_2d_index(x, y, l2w, l2h);
+                    uint32_t midx = use_lut ? (g_morton_dil[x] | y_part)
+                                            : morton_2d_index(x, y, l2w, l2h);
                     const uint8_t* s = ut->xdr_copy + (y * lw + x) * elem_bytes;
                     uint8_t* d = dst_lvl + midx * elem_bytes;
                     if (elem_bytes == 4u) {
@@ -2979,7 +3125,7 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
         rsx_dcache_flush_range(t->vram_ptr + lvl_off, lvl_bytes);
     }
 
-    rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
+    g_tex_cache_dirty = 1;
     for (uint32_t s = 0u; s < MAX_SAMPLERS; s++) {
         if (g_rsx_cache.samp_tex_id[s] == ut->id) g_rsx_cache.samp_valid[s] = 0;
     }
@@ -3761,16 +3907,40 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     RSX_SET_VP4(18, g_vp_c_lc2,       dd->u_lc2);
 #undef RSX_SET_VP4
 
-    /* Always bind P5-proven FP_VARIANT_FULL (usm_fshader.fpo) and all 4 samplers
-     * to avoid mid-frame NV47 FP/VP interpolator-mask desync. */
+    /* A1.1: Select specialized FP variant (S0 / S1 / FULL) when fp_variants=1.
+     * Force FULL whenever cel_shading or white_webs is active because S0/S1 omit
+     * i.f_ctrl.y (cel) and i.f_ctrl.z (white webs). */
+    int fp_var = FP_VARIANT_FULL;
     uint32_t max_samp_bind = MAX_SAMPLERS;
-    rsx_select_and_bind_fp(FP_VARIANT_FULL);
+    if (telemetry_get_fp_variants() && dd->u_ps_ctrl[0] <= 0.5f &&
+        !g_cfg_cel_shading && !g_cfg_white_webs) {
+        int has_s23 = (dd->u_tex_mask[2] > 0.5f || dd->u_tex_mask[3] > 0.5f ||
+                       dd->u_stage1[2] > 0.001f || dd->u_stage1[3] > 0.001f ||
+                       dd->u_stage1[0] > 10.5f);
+        int has_s1  = (dd->u_tex_mask[1] > 0.5f && dd->u_stage1[0] > 0.5f);
+        if (!has_s23 && !has_s1) {
+            fp_var = FP_VARIANT_S0;
+            max_samp_bind = 1u;
+        } else if (!has_s23) {
+            fp_var = FP_VARIANT_S1;
+            max_samp_bind = 2u;
+        }
+    }
+    rsx_select_and_bind_fp(fp_var);
     if (dd->u_ps_ctrl[0] <= 0.5f) {
-        g_perf_fp_full_cnt++;
+        if (fp_var == FP_VARIANT_S0)      g_perf_fp_s0_cnt++;
+        else if (fp_var == FP_VARIANT_S1) g_perf_fp_s1_cnt++;
+        else                              g_perf_fp_full_cnt++;
     }
 
     /* Fragment shader constants (packed directly via VP40 TEXCOORD2..7) */
     rsx_upload_fp_constants_mode0(dd);
+
+    /* A1.2: Flush texture cache once per batch after texture uploads */
+    if (g_tex_cache_dirty) {
+        rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
+        g_tex_cache_dirty = 0;
+    }
 
     for (uint32_t s = 0u; s < max_samp_bind; s++) {
         uint32_t tid = dd->samp.tex_id[s];
@@ -4017,7 +4187,11 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         vb_vram_off = geo_ring_alloc(dd->inline_vb_bytes, &vptr);
         if (!vptr) return;
         memcpy(vptr, vb_src, dd->inline_vb_bytes);
-        rsx_dcache_flush_range(vptr, dd->inline_vb_bytes);
+        if (dd->inline_ib_bytes > 0u) {
+            rsx_dcache_flush_range_nosync(vptr, dd->inline_vb_bytes);
+        } else {
+            rsx_dcache_flush_range(vptr, dd->inline_vb_bytes);
+        }
         base_vertex = 0u;
     } else if (dd->static_vb_id > 0u && dd->static_vb_id < MAX_VB_SLOT && g_rsx_vbs[dd->static_vb_id]) {
         RsxVB* vb = g_rsx_vbs[dd->static_vb_id];
@@ -4140,6 +4314,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         g_rsx_cache.active_attr_mask = 0x3FFu;
     }
     uint16_t disable_mask = g_rsx_cache.active_attr_mask & (uint16_t)~cur_mask;
+    if (disable_mask) g_rsx_cache.vb_valid = 0;
     for (int i = 0; i < 10; i++) {
         if (disable_mask & (uint16_t)(1u << i)) {
             rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[i], 0u, 0u, 0u, 0u,
@@ -4155,16 +4330,27 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     g_rsx_cache.active_attr_mask = cur_mask;
 
     uint32_t vb_eff_off = vb_vram_off + base_vertex * dd->rsx_stride;
-    for (uint32_t a = 0u; a < dd->attr_count; a++) {
-        const RsxAttrDesc* ad = &dd->attrs[a];
-        uint32_t off = vb_eff_off + ad->dst_offset;
-        rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[ad->slot], 0u, off,
-                                 (u8)dd->rsx_stride, ad->dst_elems, ad->dst_type,
-                                 GCM_LOCATION_RSX);
+    if (!g_rsx_cache.vb_valid ||
+        g_rsx_cache.last_vb_off != vb_eff_off ||
+        g_rsx_cache.last_vb_stride != dd->rsx_stride ||
+        g_rsx_cache.last_vb_sig != dd->static_vb_layout_sig ||
+        g_rsx_cache.last_attr_mask != cur_mask ||
+        g_rsx_cache.last_attr_count != dd->attr_count ||
+        dd->static_vb_layout_sig == 0ull) {
+        for (uint32_t a = 0u; a < dd->attr_count; a++) {
+            const RsxAttrDesc* ad = &dd->attrs[a];
+            uint32_t off = vb_eff_off + ad->dst_offset;
+            rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[ad->slot], 0u, off,
+                                     (u8)dd->rsx_stride, ad->dst_elems, ad->dst_type,
+                                     GCM_LOCATION_RSX);
+        }
+        g_rsx_cache.vb_valid        = 1;
+        g_rsx_cache.last_vb_off     = vb_eff_off;
+        g_rsx_cache.last_vb_stride  = dd->rsx_stride;
+        g_rsx_cache.last_vb_sig     = dd->static_vb_layout_sig;
+        g_rsx_cache.last_attr_mask  = cur_mask;
+        g_rsx_cache.last_attr_count = dd->attr_count;
     }
-    g_rsx_cache.last_vb_off    = vb_eff_off;
-    g_rsx_cache.last_vb_stride = dd->rsx_stride;
-    g_rsx_cache.last_vb_sig    = dd->static_vb_layout_sig;
 
     /* Always invalidate both NV47 raw vertex/index prefetch (VERTEX_FILE) and
      * index-tagged post-transform cache (VERTEX_CACHE_FILE) immediately before
@@ -4185,7 +4371,9 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         uint32_t ioff = geo_ring_alloc(dd->inline_ib_bytes, &iptr);
         if (!iptr) return;
         memcpy(iptr, ib_src, dd->inline_ib_bytes);
-        rsx_dcache_flush_range(iptr, dd->inline_ib_bytes);
+        /* A2/A5: single __sync_synchronize() covering inline VB + inline IB */
+        rsx_dcache_flush_range_nosync(iptr, dd->inline_ib_bytes);
+        __sync_synchronize();
         rsxInvalidateVertexCache(g_ctx);
         g_geo_ring_wrapped_since_inval = 0;
         g_rsx_cache.vcache_valid = 1;
@@ -4263,7 +4451,7 @@ static void rsx_recover_after_xmb_overlay(int want_flip_mode) {
     vcfg.format     = VIDEO_BUFFER_FORMAT_XRGB;
     vcfg.pitch      = ALIGN_UP(g_disp_w * 4u, 64u);
     videoConfigure(0, &vcfg, NULL, 0);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < (int)RSX_DISP_BUF_COUNT; i++) {
         if (g_disp_buf[i]) {
             gcmSetDisplayBuffer((u8)i, g_disp_off[i], g_disp_pitch[i], g_disp_w, g_disp_h);
         }
@@ -4295,8 +4483,9 @@ static void exec_cmd_present(const CmdPresentData* pd) {
     }
 
     rsx_draw_cache_invalidate();
-    rsx_select_and_bind_fp(FP_VARIANT_FULL);
+    rsx_select_and_bind_fp(telemetry_get_fp_variants() ? FP_VARIANT_POST : FP_VARIANT_FULL);
     rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
+    g_tex_cache_dirty = 0;
     uint64_t pres_tb0 = rsx_read_tb();
     uint64_t fw_tb_this = 0ull;
     u64 start_sec = 0ull, start_nsec = 0ull;
@@ -4379,22 +4568,18 @@ static void exec_cmd_present(const CmdPresentData* pd) {
             __atomic_fetch_add(&g_rsx_diag.flip_waits, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&g_rsx_diag.rt_state, "FLIP_WAIT", __ATOMIC_RELEASE);
             uint64_t fw_tb0 = rsx_read_tb();
-            u64 fw_s0 = 0ull, fw_ns0 = 0ull, fw_s1 = 0ull, fw_ns1 = 0ull;
-            sysGetCurrentTime(&fw_s0, &fw_ns0);
+            const uint64_t timeout_ticks = 250ull * 79800ull; /* 250 ms at 79.8 MHz */
             int timed_out = 0;
             while (gcmGetFlipStatus() != 0) {
                 usleep(200);
-                sysGetCurrentTime(&fw_s1, &fw_ns1);
-                int64_t dus_chk = (int64_t)(fw_s1 - fw_s0) * 1000000ll + ((int64_t)fw_ns1 - (int64_t)fw_ns0) / 1000ll;
-                if (dus_chk >= 250000ll) {
+                if ((rsx_read_tb() - fw_tb0) >= timeout_ticks) {
                     timed_out = 1;
                     break;
                 }
             }
             fw_tb_this = rsx_read_tb() - fw_tb0;
-            sysGetCurrentTime(&fw_s1, &fw_ns1);
-            int64_t dus = (int64_t)(fw_s1 - fw_s0) * 1000000ll + ((int64_t)fw_ns1 - (int64_t)fw_ns0) / 1000ll;
-            if (dus > 0) __atomic_fetch_add(&g_rsx_diag.flip_wait_us, (uint32_t)dus, __ATOMIC_RELAXED);
+            uint64_t dus = (fw_tb_this * 10ull) / 798ull;
+            if (dus > 0ull) __atomic_fetch_add(&g_rsx_diag.flip_wait_us, (uint32_t)dus, __ATOMIC_RELAXED);
             if (timed_out) {
                 rc_log("[D3D9-RSX] WARN flip wait timeout (>250 ms); forcing display recovery\n");
                 rsx_recover_after_xmb_overlay(want_flip_mode);
@@ -4431,9 +4616,11 @@ static void exec_cmd_present(const CmdPresentData* pd) {
     }
     rsx_draw_fullscreen_quad(1.0f, 1.0f);
 
-    /* Drain retirements behind a fence queued BEFORE the flip: a label written
-     * after gcmSetFlip cannot retire until the flip completes, which would
-     * serialize the render thread on vblank. */
+    /* A1.3: Non-blocking retirement behind label 251u queued BEFORE gcmSetFlip.
+     * Writing the label after gcmSetFlip cannot retire until vblank completes. */
+    if (g_retire_label_ptr) {
+        rsxSetWriteBackendLabel(g_ctx, (u8)RSX_RETIRE_LABEL_ID, ++g_retire_fence_seq);
+    }
     rsx_retire_drain(0);
 
     /* Optional M4 Overlay Hook on Render Thread before flip */
@@ -4453,7 +4640,7 @@ static void exec_cmd_present(const CmdPresentData* pd) {
         rsxFlushBuffer(g_ctx);
     }
 
-    g_cur_disp_idx ^= 1u;
+    g_cur_disp_idx = (g_cur_disp_idx + 1u) % RSX_DISP_BUF_COUNT;
     g_rt_frame_idx++;
     if (!g_first_present_logged) {
         g_first_present_logged = 1;
@@ -4659,7 +4846,7 @@ static void ensure_render_thread_started(void) {
         g_render_started = 1;
         static char k_thr_name[] = "usm_rsx_render";
         sysThreadCreate(&g_render_thread, render_thread_entry, NULL,
-                        1001, 128u * 1024u, THREAD_JOINABLE, k_thr_name);
+                        1000, 128u * 1024u, THREAD_JOINABLE, k_thr_name);
         (void)q_alloc_cmd(CMD_INIT, 0u);
         flush_queue_sync();
     }
@@ -6393,6 +6580,7 @@ static void shim_IUnknown_AddRef(Ctx* c) {
 
 static void shim_IUnknown_Release(Ctx* c) {
     uint32_t obj_g = D3D_ARG(0);
+#if USM_ENABLE_PIPE_WORKER
     if (__builtin_expect(g_pipe_wbusy && c != g_pipe_wc, 0)) {
         if (pipe_defer_release(c, obj_g)) {
             c->eax = 1u;
@@ -6400,6 +6588,7 @@ static void shim_IUnknown_Release(Ctx* c) {
         }
         pipe_fence_d3d(c, "IUnknown::Release");
     }
+#endif
     ComHeader* h = (ComHeader*)unwrap_com_any(obj_g);
     if (!h) { c->eax = 0u; return; }
     int32_t rc = --h->refcount;
@@ -8042,6 +8231,7 @@ static void shim_Dev_SetStreamSource(Ctx* c) {
     uint32_t vbg    = D3D_ARG(2);
     uint32_t off    = D3D_ARG(3);
     uint32_t stride = D3D_ARG(4);
+#if USM_ENABLE_PIPE_WORKER
     if (__builtin_expect(g_pipe_wbusy && c != g_pipe_wc, 0)) {
         if (num == 0u && vbg == 0u && off == 0u && stride == 0u && pipe_skip_unbind(c)) {
             c->eax = D3D_OK;
@@ -8049,6 +8239,7 @@ static void shim_Dev_SetStreamSource(Ctx* c) {
         }
         pipe_fence_d3d(c, "Device::SetStreamSource");
     }
+#endif
     if (dev && num < MAX_STREAMS) {
         uint32_t cur_g = dev->st.stream_vb[num] ? dev->st.stream_vb[num]->hdr.guest_addr : 0u;
         if (cur_g == vbg && dev->st.stream_offset[num] == off && dev->st.stream_stride[num] == stride) {
@@ -9393,6 +9584,7 @@ void d3d9_rsx_overlay_begin(uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_
         rsxBindVertexArrayAttrib(g_ctx, (u8)g_vp_attr_idx[i], 0u, 0u, 0u, 0u,
                                  GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
     }
+    g_rsx_cache.vb_valid = 0;
 
     memset(g_ov_fp_vals, 0, sizeof(g_ov_fp_vals));
     g_ov_fp_vals[0][0] = 4.0f;

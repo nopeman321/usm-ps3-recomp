@@ -62,6 +62,9 @@ extern void     dinput_ds3_register_shims(void);
 
 /* Parallel EXEC pipeline hooks implemented in source/recomp/native.c */
 extern volatile int  g_pipe_wbusy;
+#ifndef USM_ENABLE_PIPE_WORKER
+#define USM_ENABLE_PIPE_WORKER 0
+#endif
 extern Ctx* volatile g_pipe_wc;
 extern void pipe_fence_d3d(Ctx* c, const char* name);
 extern int  pipe_defer_free(uint32_t guest_ptr);
@@ -416,9 +419,11 @@ void win32_arena_free(uint32_t guest_ptr) {
         return;
     }
 
+#if USM_ENABLE_PIPE_WORKER
     if (__builtin_expect(g_pipe_wbusy && pipe_defer_free(guest_ptr), 0)) {
         return;
     }
+#endif
 
     uint32_t off = (guest_ptr - GUEST_BASE) - BLOCK_HDR_SIZE;
     sysMutexLock(g_heap_mutex, 0);
@@ -750,9 +755,11 @@ int usm_shim_dispatch(Ctx* c, uint32_t target) {
         uint32_t caller = g_usm_last_caller;
         telemetry_record_stub_hit(s->dll, s->name, s->pops, caller);
     }
+#if USM_ENABLE_PIPE_WORKER
     if (__builtin_expect(s->d3d_fence_mode == 1u && g_pipe_wbusy && c != g_pipe_wc, 0)) {
         pipe_fence_d3d(c, s->name);
     }
+#endif
     s->fn(c);
     if (s->pops > 0) {
         c->esp += (uint32_t)s->pops;
@@ -1879,7 +1886,7 @@ static void sh_CreateThread(Ctx* c) {
         &t->ppu_tid,
         ppu_guest_thread_trampoline,
         t,
-        1002,
+        1003,
         PPU_WORKER_STACK_SIZE,
         0,
         "usm_worker"

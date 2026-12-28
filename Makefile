@@ -106,10 +106,14 @@ COMMON_MACH  := -mcpu=cell -mhard-float -ffunction-sections -fdata-sections \
                 -mminimal-toc -pipe
 # Every non-release build carries its UTC build timestamp (also logged at boot).
 BUILD_TIMESTAMP ?= $(shell date -u '+%Y-%m-%d %H:%M:%S UTC')
+USM_PROF     ?= 1
 COMMON_DEFS  := -D__PSL1GHT__ -D__PS3__ -DRC_PORTABLE -DRC_RELEASE \
                 -DUSM_BUILD_TIMESTAMP='"$(BUILD_TIMESTAMP)"'
+ifeq ($(USM_PROF),0)
+COMMON_DEFS  += -DUSM_NATIVE_PROF=0
+endif
 
-CORE_CFLAGS  := -std=gnu99 -O2 -Wall -Wextra -mlongcall -DUSM_ENABLE_UDP_TELEMETRY $(COMMON_MACH) $(COMMON_DEFS) $(INCLUDES) -MMD -MP
+CORE_CFLAGS  := -std=gnu99 -O2 -Wall -Wextra -mlongcall -maltivec -mabi=altivec -DUSM_ENABLE_UDP_TELEMETRY $(COMMON_MACH) $(COMMON_DEFS) $(INCLUDES) -MMD -MP
 # -Os triggers GCC 7.2 rs6000 ICE (rs6000_savres_routine_name) on lifted code; use -O1.
 RECOMP_OPT   ?= -O1
 RECOMP_CFLAGS = -std=gnu99 $(RECOMP_OPT) -w -fno-strict-aliasing -fwrapv $(COMMON_MACH) $(COMMON_DEFS) $(INCLUDES) -MMD -MP
@@ -180,6 +184,11 @@ $(SHADER_DIR)/%.fpo.o: $(SHADER_DIR)/%.fpo
 	@rm -f $@.s
 
 $(BUILDDIR)/obj/shims/d3d9_rsx.o: $(SHADER_HDRS)
+
+# P5: compile only the 3 hottest lifted TUs (f_540380, f_547250/f_54e1b0, f_7419c0/f_73af90) with -O2
+$(BUILDDIR)/obj/recomp/recomp_040.o: RECOMP_OPT := -O2
+$(BUILDDIR)/obj/recomp/recomp_041.o: RECOMP_OPT := -O2
+$(BUILDDIR)/obj/recomp/recomp_100.o: RECOMP_OPT := -O2
 
 $(BUILDDIR)/obj/recomp/recomp_%.o: $(SRC_ROOT)/recomp/recomp_%.c
 	@mkdir -p $(dir $@)
