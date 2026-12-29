@@ -40,13 +40,16 @@
 #define WIN32_OPEN_ALWAYS       4u
 #define WIN32_TRUNCATE_EXISTING 5u
 
-#define WIN32_FILE_ATTR_DIRECTORY 0x00000010u
-#define WIN32_FILE_ATTR_NORMAL    0x00000080u
+#define WIN32_FILE_ATTR_DIRECTORY   0x00000010u
+#define WIN32_FILE_ATTR_NORMAL      0x00000080u
+#define WIN32_FILE_FLAG_OVERLAPPED  0x40000000u
 
-#define WIN32_ERROR_FILE_NOT_FOUND 2u
-#define WIN32_ERROR_PATH_NOT_FOUND 3u
-#define WIN32_ERROR_NO_MORE_FILES  18u
-#define WIN32_ERROR_ALREADY_EXISTS 183u
+#define WIN32_ERROR_FILE_NOT_FOUND  2u
+#define WIN32_ERROR_PATH_NOT_FOUND  3u
+#define WIN32_ERROR_NO_MORE_FILES   18u
+#define WIN32_ERROR_HANDLE_EOF      38u
+#define WIN32_ERROR_ALREADY_EXISTS  183u
+#define WIN32_ERROR_IO_PENDING      997u
 
 typedef void (*usm_shim_fn)(Ctx* c);
 extern uint32_t win32_shim_register(const char* dll, const char* name, usm_shim_fn fn, int pops);
@@ -523,6 +526,7 @@ int fs_apc_run(Ctx* c) {
 typedef struct Ps3FileObj {
     sys_mutex_t lock;
     int      lock_ok;
+    int      overlapped;
     s32      fd;
     uint32_t access;
     uint64_t pos;
@@ -664,7 +668,8 @@ static int wildcard_match_ci(const char* pat, const char* str) {
  * Win32 File API Shims
  * ============================================================================ */
 
-static uint32_t open_win32_file_common(const char* wpath, uint32_t access, uint32_t disp) {
+static uint32_t open_win32_file_common(const char* wpath, uint32_t access, uint32_t disp,
+                                       uint32_t flags_and_attrs) {
     int want_write = (access & WIN32_GENERIC_WRITE) != 0u ||
                      disp == WIN32_CREATE_NEW ||
                      disp == WIN32_CREATE_ALWAYS ||
@@ -741,10 +746,11 @@ static uint32_t open_win32_file_common(const char* wpath, uint32_t access, uint3
         telemetry_record_fs_open(wpath, ps3_path, 0, 0, 0ull);
         return USM_INVALID_HANDLE_VALUE;
     }
-    f->fd     = fd;
-    f->access = access;
-    f->pos    = 0u;
-    f->size   = (uint64_t)st.st_size;
+    f->fd         = fd;
+    f->overlapped = (flags_and_attrs & WIN32_FILE_FLAG_OVERLAPPED) != 0u;
+    f->access     = access;
+    f->pos        = 0u;
+    f->size       = (uint64_t)st.st_size;
     snprintf(f->path, sizeof(f->path), "%s", ps3_path);
 
     uint32_t h = handle_alloc(f, USM_HANDLE_FILE);
@@ -768,7 +774,7 @@ static uint32_t open_win32_file_common(const char* wpath, uint32_t access, uint3
 static void sh_CreateFileA(Ctx* c) {
     char wpath[USM_MAX_PATH];
     read_guest_path(ARG(0), wpath, sizeof(wpath));
-    c->eax = open_win32_file_common(wpath, ARG(1), ARG(4));
+    c->eax = open_win32_file_common(wpath, ARG(1), ARG(4), ARG(5));
 }
 
 static void sh_CreateFileW(Ctx* c) {
@@ -783,7 +789,7 @@ static void sh_CreateFileW(Ctx* c) {
         }
     }
     wpath[i] = '\0';
-    c->eax = open_win32_file_common(wpath, ARG(1), ARG(4));
+    c->eax = open_win32_file_common(wpath, ARG(1), ARG(4), ARG(5));
 }
 
 typedef struct Ps3FileMapObj {
@@ -947,6 +953,29 @@ static void sh_ReadFile(Ctx* c) {
         telemetry_thread_leave_wait();
     }
     telemetry_record_fs_io(0, total, io_err);
+
+    if (f->overlapped && ov_addr) {
+        /* Overlapped ReadFile contract (used by USM's WBK audio streamer f_81f100):
+         * return FALSE + ERROR_HANDLE_EOF when starting at/past EOF, or
+         * FALSE + ERROR_IO_PENDING with the read already completed in dst/OVERLAPPED
+         * so callers advance their stream offset and harvest via GetOverlappedResult. */
+        int at_eof = (io_err == 0 && to_read > 0u && total == 0u);
+        uint32_t status = io_err ? 0xC0000001u : (at_eof ? 0xC0000011u : 0u);
+        ST32(ov_addr + 0u, status);
+        ST32(ov_addr + 4u, (uint32_t)total);
+        uint32_t ev = LD32(ov_addr + 16u);
+        if (ev) win32_event_signal_handle(ev);
+        if (out_n) ST32(out_n, 0u);
+        if (io_err != 0) {
+            win32_set_last_error(5u);
+        } else if (at_eof) {
+            win32_set_last_error(WIN32_ERROR_HANDLE_EOF);
+        } else {
+            win32_set_last_error(WIN32_ERROR_IO_PENDING);
+        }
+        c->eax = 0u;
+        return;
+    }
 
     if (out_n) {
         ST32(out_n, (uint32_t)total);
@@ -1211,9 +1240,26 @@ static void sh_FlushFileBuffers(Ctx* c) {
 static void sh_GetOverlappedResult(Ctx* c) {
     uint32_t ov_addr = ARG(1);
     uint32_t out_n   = ARG(2);
-    if (ov_addr && out_n) {
+    if (!ov_addr) {
+        win32_set_last_error(87u); /* ERROR_INVALID_PARAMETER */
+        c->eax = 0u;
+        return;
+    }
+    uint32_t st = LD32(ov_addr + 0u);
+    if (out_n) {
         ST32(out_n, LD32(ov_addr + 4u));
     }
+    if (st == 0xC0000011u) {
+        win32_set_last_error(WIN32_ERROR_HANDLE_EOF);
+        c->eax = 0u;
+        return;
+    }
+    if (st != 0u) {
+        win32_set_last_error(5u);
+        c->eax = 0u;
+        return;
+    }
+    win32_set_last_error(0u);
     c->eax = 1u;
 }
 

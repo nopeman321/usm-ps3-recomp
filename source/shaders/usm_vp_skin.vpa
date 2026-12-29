@@ -28,13 +28,13 @@ OPTION NV_vertex_program3;
 #   c[119]     : u_w_keep (per-lane mask for supplied blend weights)
 #   c[120]     : u_w_rem  (one-hot lane receiving max(0, 1-sum))
 #   c[121]     : { 0.0, 1.0, 2.0, 0.5 }
-#   c[122]     : { 1.5, 2.5, 3.5, 4.5 }
+#   c[122]     : { 0.5, 1.5, 2.5, 3.5 }
 #   c[123]     : { 1e-6, 1e-12, 93.0, 0.0 }
 
 PARAM c[124] = {
     program.local[0..120],
     { 0.0, 1.0, 2.0, 0.5 },
-    { 1.5, 2.5, 3.5, 4.5 },
+    { 0.5, 1.5, 2.5, 3.5 },
     { 1e-6, 1e-12, 93.0, 0.0 }
 };
 
@@ -145,10 +145,8 @@ MOV   result.position, R0;
 MOV   R6.w, R0.w;
 
 # --- Diffuse color selection (u_mode.y: 0=v0*u_mat, 1=u_mat, 2=v0.xxxw*u_mat, 3=v0.xxx*u_mat.rgb+a, 4=u_mat*ndl+u_amb) ---
-SGE   R7.x, c[102].y, c[121].w;      # >= 0.5
-SGE   R7.y, c[102].y, c[122].x;      # >= 1.5
-SGE   R7.z, c[102].y, c[122].y;      # >= 2.5
-SGE   R7.w, c[102].y, c[122].z;      # >= 3.5
+MOV   R9, c[102].yyyy;
+SGE   R7, R9, c[122];                # x:(>=0.5), y:(>=1.5), z:(>=2.5), w:(>=3.5)
 
 ADD   R8.x, c[121].y, -R7.x;         # cm0 = (y < 0.5)
 ADD   R8.y, c[121].y, -R7.y;
@@ -169,27 +167,27 @@ MUL   R1, R1, c[101];
 MAD   R0, R1, R8.w, R0;              # + col_m3
 
 DP3_SAT R2.x, R5, c[104];            # ndl = saturate(dot(N, u_light_dir))
-MAD   R1, c[101], R2.x, c[113];      # col_m4 = u_mat * ndl + u_amb
+MUL   R1, c[101], R2.x;              # u_mat * ndl
+ADD   R1, R1, c[113];                # col_m4 = u_mat * ndl + u_amb
 MAD_SAT R0, R1, R7.w, R0;            # + col_m4 (saturate)
 
-# Optional texture-factor tint (u_ps_ctrl.z >= 0.5)
-SGE   R2.y, c[105].z, c[121].w;
+# Optional texture-factor tint (u_ps_ctrl.z >= 0.5) & specular (u_ps_ctrl.y >= 0.5)
+MOV   R9, c[105];
+SGE   R2.y, R9.z, c[121].w;
 MUL_SAT R1, R0, c[109];
 ADD   R1, R1, -R0;
 MAD   result.color, R2.y, R1, R0;
 
 # Optional specular (u_ps_ctrl.y >= 0.5)
-SGE   R2.z, c[105].y, c[121].w;
+SGE   R2.z, R9.y, c[121].w;
 MUL   result.color.secondary, vertex.attrib[4], R2.z;
 
 # --- TEXCOORD0 (affine transform) ---
 MAD   R1.xy, vertex.attrib[6], c[115].xyxy, c[115].zwzw;
 
 # --- TEXCOORD1 generation (u_skin.y: 0=tc1, 1=N4*u_tc1, 2=vpos0*u_tc1, 3=tc0*u_tc1.xy, 4=tc2+u_tc1.xy) ---
-SGE   R7.x, c[103].y, c[121].w;      # >= 0.5
-SGE   R7.y, c[103].y, c[122].x;      # >= 1.5
-SGE   R7.z, c[103].y, c[122].y;      # >= 2.5
-SGE   R7.w, c[103].y, c[122].z;      # >= 3.5
+MOV   R9, c[103].yyyy;
+SGE   R7, R9, c[122];                # x:(>=0.5), y:(>=1.5), z:(>=2.5), w:(>=3.5)
 
 ADD   R8.x, c[121].y, -R7.x;         # tg0
 ADD   R8.y, c[121].y, -R7.y;

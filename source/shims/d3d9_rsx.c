@@ -19,6 +19,7 @@
 #include "telemetry.h"
 #include "shims/handle_table.h"
 #include "usm_vshader_vpo.h"
+#include "usm_vp_skin_vpo.h"
 #include "usm_fshader_fpo.h"
 #include "usm_fp_s0_fpo.h"
 #include "usm_fp_s1_fpo.h"
@@ -1296,6 +1297,9 @@ typedef struct RsxDrawCache {
     uint32_t samp_tex_id[MAX_SAMPLERS];
     uint8_t  samp_au[MAX_SAMPLERS], samp_av[MAX_SAMPLERS], samp_min[MAX_SAMPLERS], samp_mag[MAX_SAMPLERS], samp_aniso[MAX_SAMPLERS];
     int      active_fp_id_plus1;
+    int      active_vp;
+    int      vp_mvp_valid;
+    int      skin_vc_valid;
     uint32_t last_vp_out_mask;
     int      vp_out_mask_valid;
     int      vcache_valid;
@@ -1311,10 +1315,12 @@ typedef struct RsxDrawCache {
 } RsxDrawCache;
 
 static RsxDrawCache g_rsx_cache;
+static float        g_last_skin_vc[MAX_VS_CONSTS * 4];
 static int          g_tex_cache_dirty = 0;
 
 static void rsx_draw_cache_invalidate(void) {
     memset(&g_rsx_cache, 0, sizeof(g_rsx_cache));
+    g_rsx_cache.active_vp = -1;
 }
 
 static gcmContextData* g_ctx             = NULL;
@@ -1379,6 +1385,7 @@ enum {
     FP_VARIANT_COUNT = 4
 };
 static const rsxVertexProgram*   g_vp        = NULL;
+static const rsxVertexProgram*   g_vp_skin   = NULL;
 static const rsxFragmentProgram* g_fp        = NULL;
 static const rsxFragmentProgram* g_fp_prog[FP_VARIANT_COUNT];
 static uint8_t*                  g_fp_vram_ptr[FP_VARIANT_COUNT];
@@ -1386,6 +1393,8 @@ static uint32_t                  g_fp_vram_off[FP_VARIANT_COUNT];
 static uint32_t                  g_fp_sizes[FP_VARIANT_COUNT];
 static void*                     g_vp_ucode  = NULL;
 static uint32_t                  g_vp_size   = 0u;
+static void*                     g_vp_skin_ucode = NULL;
+static uint32_t                  g_vp_skin_size  = 0u;
 static void*                     g_fp_ucode  = NULL;
 static uint32_t                  g_fp_size   = 0u;
 
@@ -2097,10 +2106,12 @@ static void rsx_evict_lru_textures(uint32_t need_bytes, int desperate) {
 }
 
 static void rsx_bind_shaders_and_init_constants(void) {
-    g_vp = (const rsxVertexProgram*)usm_vshader_vpo;
-    g_fp = (const rsxFragmentProgram*)usm_fshader_fpo;
+    g_vp      = (const rsxVertexProgram*)usm_vshader_vpo;
+    g_vp_skin = (const rsxVertexProgram*)usm_vp_skin_vpo;
+    g_fp      = (const rsxFragmentProgram*)usm_fshader_fpo;
 
     rsxVertexProgramGetUCode(g_vp, &g_vp_ucode, &g_vp_size);
+    rsxVertexProgramGetUCode(g_vp_skin, &g_vp_skin_ucode, &g_vp_skin_size);
     rsxFragmentProgramGetUCode(g_fp, &g_fp_ucode, &g_fp_size);
 
     static const char* const k_attr_names[10] = {
@@ -2180,6 +2191,7 @@ static void rsx_bind_shaders_and_init_constants(void) {
     g_fp_static_off = g_fp_vram_off[FP_VARIANT_FULL];
 
     rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
+    g_rsx_cache.active_vp = 0;
     rsxLoadFragmentProgramLocation(g_ctx, g_fp_prog[FP_VARIANT_FULL], g_fp_vram_off[FP_VARIANT_FULL], GCM_LOCATION_RSX);
     g_rsx_cache.active_fp_id_plus1 = FP_VARIANT_FULL + 1;
 
@@ -2191,10 +2203,32 @@ static void rsx_bind_shaders_and_init_constants(void) {
     for (int i = 0; i < 8; i++) {
         if (k_vp_fp_consts[i]) vp_fp_ok++;
     }
-    rc_log("[D3D9-RSX] Shaders loaded: VP=%u B (%u regs, vc=%d mvp=%d, vp_fp_ok=%d/8), FP s0=%u B s1=%u B full=%u B post=%u B\n",
+    rc_log("[D3D9-RSX] Shaders loaded: VP=%u B (%u regs, vc=%d mvp=%d, vp_fp_ok=%d/8), vp_skin=%uB(%ur), FP s0=%u B s1=%u B full=%u B post=%u B\n",
            g_vp_size, g_vp->num_regs, g_vc_base_reg, g_mvp_base_reg, vp_fp_ok,
+           g_vp_skin_size, g_vp_skin ? g_vp_skin->num_regs : 0u,
            g_fp_sizes[FP_VARIANT_S0], g_fp_sizes[FP_VARIANT_S1],
            g_fp_sizes[FP_VARIANT_FULL], g_fp_sizes[FP_VARIANT_POST]);
+}
+
+static inline void rsx_ensure_vp(int want_skin) {
+    if (want_skin && g_vp_skin && g_vp_skin_ucode) {
+        if (g_rsx_cache.active_vp != 1) {
+            rsxLoadVertexProgram(g_ctx, g_vp_skin, g_vp_skin_ucode);
+            g_rsx_cache.active_vp     = 1;
+            g_rsx_cache.vp_const_mask = 0u;
+            g_rsx_cache.vp_mvp_valid  = 0;
+            g_last_fp_valid           = 0;
+        }
+    } else {
+        if (g_rsx_cache.active_vp != 0) {
+            rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
+            g_rsx_cache.active_vp     = 0;
+            g_rsx_cache.vp_const_mask = 0u;
+            g_rsx_cache.vp_mvp_valid  = 0;
+            g_rsx_cache.skin_vc_valid = 0;
+            g_last_fp_valid           = 0;
+        }
+    }
 }
 
 static inline void rsx_select_and_bind_fp(int variant_id) {
@@ -2203,8 +2237,9 @@ static inline void rsx_select_and_bind_fp(int variant_id) {
         rsxLoadFragmentProgramLocation(g_ctx, g_fp_prog[variant_id], g_fp_vram_off[variant_id], GCM_LOCATION_RSX);
         g_rsx_cache.active_fp_id_plus1 = variant_id + 1;
         /* Keep NV47 VP->FP interpolator output mask explicitly synced on every FP transition */
-        if (g_vp) {
-            u32 mask = g_vp->output_mask;
+        const rsxVertexProgram* cur_vp = (g_rsx_cache.active_vp == 1 && g_vp_skin) ? g_vp_skin : g_vp;
+        if (cur_vp) {
+            u32 mask = cur_vp->output_mask;
             rsxSetVertexAttribOutputMask(g_ctx, mask);
             g_rsx_cache.last_vp_out_mask  = mask;
             g_rsx_cache.vp_out_mask_valid = 1;
@@ -3870,42 +3905,131 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     /* Vertex shader parameters (cached across draws to eliminate redundant FIFO writes) */
     const uint8_t* payload = (const uint8_t*)(dd + 1);
     uint32_t vc_bytes = dd->vc_count * 16u;
-    if (g_mvp_base_reg >= 0) {
-        if (!cvalid || memcmp(g_rsx_cache.vp_mvp, dd->u_mvp, 64u) != 0) {
-            rsxLoadVertexProgramParameterBlock(g_ctx, (u32)g_mvp_base_reg, 4u, dd->u_mvp);
-            memcpy(g_rsx_cache.vp_mvp, dd->u_mvp, 64u);
+
+    /* A3.2: Evaluate hardware skinning path (usm_vp_skin.vpa) under vp_skin flag */
+    int use_vp_skin = 0;
+    const RsxAttrDesc* sk_ad_pos  = NULL;
+    const RsxAttrDesc* sk_ad_bw   = NULL;
+    const RsxAttrDesc* sk_ad_norm = NULL;
+    const RsxAttrDesc* sk_ad_bi   = NULL;
+    if (telemetry_get_vp_skin() && g_vp_skin && dd->rt_skin_en &&
+        vc_bytes == MAX_VS_CONSTS * 16u &&
+        dd->u_mode[1] < 4.5f && dd->u_light_dir[3] < 0.5f) {
+        for (uint32_t a = 0u; a < dd->attr_count; a++) {
+            uint8_t sl = dd->attrs[a].slot;
+            if (sl == 0u) sk_ad_pos = &dd->attrs[a];
+            else if (sl == 1u) sk_ad_bw = &dd->attrs[a];
+            else if (sl == 2u) sk_ad_norm = &dd->attrs[a];
+            else if (sl == 5u) sk_ad_bi = &dd->attrs[a];
+        }
+        int bi_ok = (sk_ad_bi && (sk_ad_bi->src_type == D3DDECLTYPE_D3DCOLOR ||
+                                  sk_ad_bi->src_type == D3DDECLTYPE_UBYTE4 ||
+                                  sk_ad_bi->src_type == D3DDECLTYPE_UBYTE4N ||
+                                  sk_ad_bi->src_type == D3DDECLTYPE_FLOAT4));
+        int bw_ok = (!sk_ad_bw || (sk_ad_bw->src_type <= D3DDECLTYPE_FLOAT4 &&
+                                   sk_ad_bw->dst_elems >= 1u && sk_ad_bw->dst_elems <= 4u));
+        if (sk_ad_pos && bi_ok && bw_ok) {
+            use_vp_skin = 1;
         }
     }
+
+    if (use_vp_skin) {
+        rsx_ensure_vp(1);
+        if (!g_rsx_cache.skin_vc_valid ||
+            memcmp(g_last_skin_vc, payload, MAX_VS_CONSTS * 16u) != 0) {
+            rsxLoadVertexProgramParameterBlock(g_ctx, 0u, MAX_VS_CONSTS, (const float*)payload);
+            memcpy(g_last_skin_vc, payload, MAX_VS_CONSTS * 16u);
+            g_rsx_cache.skin_vc_valid = 1;
+        }
+        const float (*vs_c)[4] = (const float (*)[4])payload;
+        float c90_scale = (fabsf(vs_c[90][0]) >= 1e-6f)
+            ? vs_c[90][0]
+            : ((sk_ad_bi->src_type == D3DDECLTYPE_D3DCOLOR) ? 765.0f : 3.0f);
+        float eff_bias = (dd->rt_skin_bone_base == 0u) ? vs_c[90][1] : 0.0f;
+        float bi_scale_rsx = (sk_ad_bi->src_type == D3DDECLTYPE_UBYTE4) ? (c90_scale * 255.0f) : c90_scale;
+        uint32_t bw_ne = sk_ad_bw ? sk_ad_bw->dst_elems : 0u;
+        float skin_c[28][4];
+        memcpy(skin_c[0], dd->u_mvp, 64u);
+        memcpy(skin_c[4], dd->u_fix, 16u);
+        memcpy(skin_c[5], dd->u_mat, 16u);
+        memcpy(skin_c[6], dd->u_mode, 16u);
+        memcpy(skin_c[7], dd->u_skin, 16u);
+        memcpy(skin_c[8], dd->u_light_dir, 16u);
+        skin_c[9][0] = dd->u_ps_ctrl[0];
+        skin_c[9][1] = dd->u_ps_ctrl[1];
+        skin_c[9][2] = dd->u_ps_ctrl[2];
+        skin_c[9][3] = g_cfg_cel_shading ? 1.0f : 0.0f;
+        memcpy(skin_c[10], dd->u_tex_mask, 16u);
+        memcpy(skin_c[11], dd->u_stage0, 16u);
+        skin_c[12][0] = dd->u_stage1[0];
+        skin_c[12][1] = g_cfg_white_webs ? 1.0f : 0.0f;
+        skin_c[12][2] = dd->u_stage1[2];
+        skin_c[12][3] = dd->u_stage1[3];
+        memcpy(skin_c[13], dd->u_tf, 16u);
+        memcpy(skin_c[14], dd->u_pc0, 16u);
+        memcpy(skin_c[15], dd->u_fog, 16u);
+        memcpy(skin_c[16], dd->u_fogc, 16u);
+        memcpy(skin_c[17], dd->u_amb, 16u);
+        memcpy(skin_c[18], dd->u_pos_scale, 16u);
+        memcpy(skin_c[19], dd->u_uv0_xform, 16u);
+        memcpy(skin_c[20], dd->u_tc1_u, 16u);
+        memcpy(skin_c[21], dd->u_tc1_v, 16u);
+        skin_c[22][0] = bi_scale_rsx;
+        skin_c[22][1] = eff_bias + 0.5f;
+        skin_c[22][2] = (float)dd->rt_skin_bone_base;
+        skin_c[22][3] = sk_ad_norm ? dd->rt_skin_outline_extr : 0.0f;
+        skin_c[23][0] = (bw_ne >= 1u) ? 1.0f : 0.0f;
+        skin_c[23][1] = (bw_ne >= 2u) ? 1.0f : 0.0f;
+        skin_c[23][2] = (bw_ne >= 3u) ? 1.0f : 0.0f;
+        skin_c[23][3] = (bw_ne >= 4u) ? 1.0f : 0.0f;
+        skin_c[24][0] = (bw_ne == 0u) ? 1.0f : 0.0f;
+        skin_c[24][1] = (bw_ne == 1u) ? 1.0f : 0.0f;
+        skin_c[24][2] = (bw_ne == 2u) ? 1.0f : 0.0f;
+        skin_c[24][3] = (bw_ne == 3u) ? 1.0f : 0.0f;
+        skin_c[25][0] = 0.0f; skin_c[25][1] = 1.0f; skin_c[25][2] = 2.0f; skin_c[25][3] = 0.5f;
+        skin_c[26][0] = 0.5f; skin_c[26][1] = 1.5f; skin_c[26][2] = 2.5f; skin_c[26][3] = 3.5f;
+        skin_c[27][0] = 1e-6f; skin_c[27][1] = 1e-12f; skin_c[27][2] = 93.0f; skin_c[27][3] = 0.0f;
+        rsxLoadVertexProgramParameterBlock(g_ctx, 96u, 28u, &skin_c[0][0]);
+    } else {
+        rsx_ensure_vp(0);
+        if (g_mvp_base_reg >= 0) {
+            if (!cvalid || !g_rsx_cache.vp_mvp_valid || memcmp(g_rsx_cache.vp_mvp, dd->u_mvp, 64u) != 0) {
+                rsxLoadVertexProgramParameterBlock(g_ctx, (u32)g_mvp_base_reg, 4u, dd->u_mvp);
+                memcpy(g_rsx_cache.vp_mvp, dd->u_mvp, 64u);
+                g_rsx_cache.vp_mvp_valid = 1;
+            }
+        }
 #define RSX_SET_VP4(bit, hnd, val4) do { \
-        if (hnd) { \
-            uint32_t _m = (1u << (bit)); \
-            if (!(g_rsx_cache.vp_const_mask & _m) || !rsx_vec4_eq(g_rsx_cache.vp_c[bit], (val4))) { \
-                rsxSetVertexProgramParameter(g_ctx, g_vp, (hnd), (val4)); \
-                rsx_vec4_copy(g_rsx_cache.vp_c[bit], (val4)); \
-                g_rsx_cache.vp_const_mask |= _m; \
+            if (hnd) { \
+                uint32_t _m = (1u << (bit)); \
+                if (!(g_rsx_cache.vp_const_mask & _m) || !rsx_vec4_eq(g_rsx_cache.vp_c[bit], (val4))) { \
+                    rsxSetVertexProgramParameter(g_ctx, g_vp, (hnd), (val4)); \
+                    rsx_vec4_copy(g_rsx_cache.vp_c[bit], (val4)); \
+                    g_rsx_cache.vp_const_mask |= _m; \
+                } \
             } \
-        } \
-    } while (0)
-    RSX_SET_VP4(0,  g_vp_c_fix,       dd->u_fix);
-    RSX_SET_VP4(1,  g_vp_c_mat,       dd->u_mat);
-    RSX_SET_VP4(2,  g_vp_c_mode,      dd->u_mode);
-    RSX_SET_VP4(3,  g_vp_c_skin,      dd->u_skin);
-    RSX_SET_VP4(4,  g_vp_c_light_dir, dd->u_light_dir);
-    RSX_SET_VP4(5,  g_vp_c_amb,       dd->u_amb);
-    RSX_SET_VP4(6,  g_vp_c_pos_scale, dd->u_pos_scale);
-    RSX_SET_VP4(7,  g_vp_c_uv0_xform, dd->u_uv0_xform);
-    RSX_SET_VP4(8,  g_vp_c_tc1_u,     dd->u_tc1_u);
-    RSX_SET_VP4(9,  g_vp_c_tc1_v,     dd->u_tc1_v);
-    RSX_SET_VP4(10, g_vp_c_tc2_u,     dd->u_tc2_u);
-    RSX_SET_VP4(11, g_vp_c_tc2_v,     dd->u_tc2_v);
-    RSX_SET_VP4(12, g_vp_c_l0,        dd->u_l0);
-    RSX_SET_VP4(13, g_vp_c_l1,        dd->u_l1);
-    RSX_SET_VP4(14, g_vp_c_l2,        dd->u_l2);
-    RSX_SET_VP4(15, g_vp_c_l3,        dd->u_l3);
-    RSX_SET_VP4(16, g_vp_c_lc0,       dd->u_lc0);
-    RSX_SET_VP4(17, g_vp_c_lc1,       dd->u_lc1);
-    RSX_SET_VP4(18, g_vp_c_lc2,       dd->u_lc2);
+        } while (0)
+        RSX_SET_VP4(0,  g_vp_c_fix,       dd->u_fix);
+        RSX_SET_VP4(1,  g_vp_c_mat,       dd->u_mat);
+        RSX_SET_VP4(2,  g_vp_c_mode,      dd->u_mode);
+        RSX_SET_VP4(3,  g_vp_c_skin,      dd->u_skin);
+        RSX_SET_VP4(4,  g_vp_c_light_dir, dd->u_light_dir);
+        RSX_SET_VP4(5,  g_vp_c_amb,       dd->u_amb);
+        RSX_SET_VP4(6,  g_vp_c_pos_scale, dd->u_pos_scale);
+        RSX_SET_VP4(7,  g_vp_c_uv0_xform, dd->u_uv0_xform);
+        RSX_SET_VP4(8,  g_vp_c_tc1_u,     dd->u_tc1_u);
+        RSX_SET_VP4(9,  g_vp_c_tc1_v,     dd->u_tc1_v);
+        RSX_SET_VP4(10, g_vp_c_tc2_u,     dd->u_tc2_u);
+        RSX_SET_VP4(11, g_vp_c_tc2_v,     dd->u_tc2_v);
+        RSX_SET_VP4(12, g_vp_c_l0,        dd->u_l0);
+        RSX_SET_VP4(13, g_vp_c_l1,        dd->u_l1);
+        RSX_SET_VP4(14, g_vp_c_l2,        dd->u_l2);
+        RSX_SET_VP4(15, g_vp_c_l3,        dd->u_l3);
+        RSX_SET_VP4(16, g_vp_c_lc0,       dd->u_lc0);
+        RSX_SET_VP4(17, g_vp_c_lc1,       dd->u_lc1);
+        RSX_SET_VP4(18, g_vp_c_lc2,       dd->u_lc2);
 #undef RSX_SET_VP4
+    }
 
     /* A1.1: Select specialized FP variant (S0 / S1 / FULL) when fp_variants=1.
      * Force FULL whenever cel_shading or white_webs is active because S0/S1 omit
@@ -3934,7 +4058,9 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     }
 
     /* Fragment shader constants (packed directly via VP40 TEXCOORD2..7) */
-    rsx_upload_fp_constants_mode0(dd);
+    if (!use_vp_skin) {
+        rsx_upload_fp_constants_mode0(dd);
+    }
 
     /* A1.2: Flush texture cache once per batch after texture uploads */
     if (g_tex_cache_dirty) {
@@ -3967,9 +4093,135 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     const uint8_t* vb_src = payload + vc_bytes;
     uint32_t vb_vram_off = 0u;
     uint32_t base_vertex = 0u;
+    uint64_t eff_vb_sig = dd->static_vb_layout_sig;
     int vb_dirty = 0;
 
-    if (dd->rt_skin_en) {
+    if (dd->rt_skin_en && use_vp_skin) {
+        const uint8_t* sptrs[MAX_STREAMS];
+        uint32_t sstrides[MAX_STREAMS];
+        memset((void*)sptrs, 0, sizeof(sptrs));
+        memset(sstrides, 0, sizeof(sstrides));
+        int single_stream = 1;
+        for (uint32_t a = 0u; a < dd->attr_count; a++) {
+            if (dd->attrs[a].src_stream != 0u) single_stream = 0;
+        }
+        for (uint32_t s = 0u; s < MAX_STREAMS; s++) {
+            uint32_t vid = dd->rt_skin_vb_id[s];
+            uint32_t off = dd->rt_skin_vb_off[s];
+            if (vid > 0u && vid < MAX_VB_SLOT && g_rsx_vbs[vid] && g_rsx_vbs[vid]->xdr_raw &&
+                off < g_rsx_vbs[vid]->xdr_raw_bytes) {
+                sptrs[s]    = g_rsx_vbs[vid]->xdr_raw + off;
+                sstrides[s] = dd->rt_skin_vb_stride[s];
+            }
+        }
+        if (!sptrs[0]) return;
+        uint32_t vid0 = dd->rt_skin_vb_id[0];
+        RsxVB* vb0 = (vid0 > 0u && vid0 < MAX_VB_SLOT) ? g_rsx_vbs[vid0] : NULL;
+        int cached_ok = 0;
+        if (single_stream && vb0 && vb0->xdr_raw && dd->rt_skin_vb_stride[0] > 0u &&
+            dd->rt_skin_vb_off[0] < vb0->xdr_raw_bytes) {
+            uint64_t lsig = 1469598103934665603ull;
+            for (uint32_t a = 0u; a < dd->attr_count; a++) {
+                const RsxAttrDesc* ad = &dd->attrs[a];
+                uint64_t v = ((uint64_t)ad->slot << 40) | ((uint64_t)ad->src_offset << 24) |
+                             ((uint64_t)ad->src_type << 16) | ((uint64_t)ad->dst_elems << 8) |
+                             ((uint64_t)ad->dst_type << 1) | (uint64_t)ad->swap_bgra;
+                lsig = (lsig ^ v) * 1099511628211ull;
+            }
+            lsig = (lsig ^ (uint64_t)dd->rsx_stride) * 1099511628211ull;
+            if (lsig == 0ull) lsig = 1ull;
+            uint32_t boff = dd->rt_skin_vb_off[0];
+            uint32_t sstr = dd->rt_skin_vb_stride[0];
+            if (boff == 0u && (vb0->cached_sig == 0ull ||
+                (vb0->cached_sig == lsig && vb0->cached_stride == dd->rsx_stride))) {
+                if (!vb0->vram_ptr || vb0->cached_sig == 0ull) {
+                    uint32_t max_verts = vb0->xdr_raw_bytes / sstr;
+                    if (max_verts > 0u) {
+                        uint32_t need_bytes = ALIGN_UP(max_verts * dd->rsx_stride, 64u);
+                        if (!vb0->vram_ptr || vb0->vram_bytes < need_bytes) {
+                            if (vb0->vram_ptr) rsx_retire_queue_add(vb0->vram_ptr, vb0->vram_bytes, 1u);
+                            vb0->vram_ptr = (uint8_t*)rsxMemalign(64u, need_bytes);
+                            if (vb0->vram_ptr) {
+                                rsxAddressToOffset(vb0->vram_ptr, &vb0->vram_off);
+                                vb0->vram_bytes = need_bytes;
+                                g_vram_geo_total += need_bytes;
+                            }
+                        }
+                        if (vb0->vram_ptr) {
+                            const uint8_t* sp[MAX_STREAMS] = { vb0->xdr_raw, vb0->xdr_raw, vb0->xdr_raw, vb0->xdr_raw };
+                            uint32_t ss[MAX_STREAMS]       = { sstr, 0u, 0u, 0u };
+                            convert_vertices_le_to_be(sp, ss, dd->attrs, dd->attr_count,
+                                                      dd->rsx_stride, 0u, max_verts, vb0->vram_ptr);
+                            rsx_dcache_flush_range(vb0->vram_ptr, need_bytes);
+                            vb0->cached_sig    = lsig;
+                            vb0->cached_stride = dd->rsx_stride;
+                            vb_dirty = 1;
+                        }
+                    }
+                }
+                if (vb0->vram_ptr) {
+                    vb_vram_off = vb0->vram_off;
+                    base_vertex = dd->rt_skin_vbase;
+                    eff_vb_sig  = lsig;
+                    cached_ok   = 1;
+                }
+            } else {
+                RsxVBCacheEntry* hit = NULL;
+                for (uint32_t i = 0u; i < vb0->slice_cnt; i++) {
+                    RsxVBCacheEntry* e = &vb0->slices[i];
+                    if (e->byte_off == boff && e->layout_sig == lsig &&
+                        e->src_stride == sstr && e->rsx_stride == dd->rsx_stride) {
+                        hit = e;
+                        break;
+                    }
+                }
+                if (!hit && vb0->slice_cnt < MAX_VB_SLICES) {
+                    uint32_t max_verts = (vb0->xdr_raw_bytes - boff) / sstr;
+                    if (max_verts > 0u) {
+                        uint32_t need_bytes = ALIGN_UP(max_verts * dd->rsx_stride, 64u);
+                        uint8_t* vp = (uint8_t*)rsxMemalign(64u, need_bytes);
+                        if (vp) {
+                            uint32_t voff = 0u;
+                            rsxAddressToOffset(vp, &voff);
+                            g_vram_geo_total += need_bytes;
+                            const uint8_t* bp = vb0->xdr_raw + boff;
+                            const uint8_t* sp[MAX_STREAMS] = { bp, bp, bp, bp };
+                            uint32_t ss[MAX_STREAMS]       = { sstr, 0u, 0u, 0u };
+                            convert_vertices_le_to_be(sp, ss, dd->attrs, dd->attr_count,
+                                                      dd->rsx_stride, 0u, max_verts, vp);
+                            rsx_dcache_flush_range(vp, need_bytes);
+                            hit = &vb0->slices[vb0->slice_cnt++];
+                            hit->layout_sig = lsig;
+                            hit->byte_off   = boff;
+                            hit->src_stride = sstr;
+                            hit->rsx_stride = dd->rsx_stride;
+                            hit->vram_ptr   = vp;
+                            hit->vram_off   = voff;
+                            hit->vram_bytes = need_bytes;
+                            vb_dirty = 1;
+                        }
+                    }
+                }
+                if (hit && hit->vram_ptr) {
+                    vb_vram_off = hit->vram_off;
+                    base_vertex = dd->rt_skin_vbase;
+                    eff_vb_sig  = lsig;
+                    cached_ok   = 1;
+                }
+            }
+        }
+        if (!cached_ok) {
+            uint32_t need_b = dd->num_verts * dd->rsx_stride;
+            uint8_t* vptr = NULL;
+            vb_vram_off = geo_ring_alloc(need_b, &vptr);
+            if (!vptr) return;
+            convert_vertices_le_to_be(sptrs, sstrides, dd->attrs, dd->attr_count,
+                                      dd->rsx_stride, dd->rt_skin_vbase, dd->num_verts, vptr);
+            rsx_dcache_flush_range(vptr, need_b);
+            base_vertex = 0u;
+            eff_vb_sig  = 0ull;
+        }
+    } else if (dd->rt_skin_en) {
         uint32_t need_b = dd->num_verts * dd->rsx_stride;
         uint8_t* vptr = NULL;
         vb_vram_off = geo_ring_alloc(need_b, &vptr);
@@ -4333,10 +4585,10 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
     if (!g_rsx_cache.vb_valid ||
         g_rsx_cache.last_vb_off != vb_eff_off ||
         g_rsx_cache.last_vb_stride != dd->rsx_stride ||
-        g_rsx_cache.last_vb_sig != dd->static_vb_layout_sig ||
+        g_rsx_cache.last_vb_sig != eff_vb_sig ||
         g_rsx_cache.last_attr_mask != cur_mask ||
         g_rsx_cache.last_attr_count != dd->attr_count ||
-        dd->static_vb_layout_sig == 0ull) {
+        eff_vb_sig == 0ull) {
         for (uint32_t a = 0u; a < dd->attr_count; a++) {
             const RsxAttrDesc* ad = &dd->attrs[a];
             uint32_t off = vb_eff_off + ad->dst_offset;
@@ -4347,7 +4599,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         g_rsx_cache.vb_valid        = 1;
         g_rsx_cache.last_vb_off     = vb_eff_off;
         g_rsx_cache.last_vb_stride  = dd->rsx_stride;
-        g_rsx_cache.last_vb_sig     = dd->static_vb_layout_sig;
+        g_rsx_cache.last_vb_sig     = eff_vb_sig;
         g_rsx_cache.last_attr_mask  = cur_mask;
         g_rsx_cache.last_attr_count = dd->attr_count;
     }
@@ -4466,6 +4718,7 @@ static void rsx_recover_after_xmb_overlay(int want_flip_mode) {
     rsx_draw_cache_invalidate();
     if (g_vp && g_vp_ucode) {
         rsxLoadVertexProgram(g_ctx, g_vp, g_vp_ucode);
+        g_rsx_cache.active_vp = 0;
     }
     if (g_fp && g_fp_static_ptr) {
         rsxLoadFragmentProgramLocation(g_ctx, g_fp, g_fp_static_off, GCM_LOCATION_RSX);
@@ -4483,6 +4736,7 @@ static void exec_cmd_present(const CmdPresentData* pd) {
     }
 
     rsx_draw_cache_invalidate();
+    rsx_ensure_vp(0);
     rsx_select_and_bind_fp(telemetry_get_fp_variants() ? FP_VARIANT_POST : FP_VARIANT_FULL);
     rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
     g_tex_cache_dirty = 0;
@@ -9577,6 +9831,7 @@ void d3d9_rsx_overlay_begin(uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_
     rsxSetBlendEquation(g_ctx, GCM_FUNC_ADD, GCM_FUNC_ADD);
     rsxSetColorMask(g_ctx, GCM_COLOR_MASK_R | GCM_COLOR_MASK_G | GCM_COLOR_MASK_B | GCM_COLOR_MASK_A);
 
+    rsx_ensure_vp(0);
     static const float mode4[4] = { 4.0f, 0.0f, 0.0f, 0.0f };
     if (g_vp_c_mode) rsxSetVertexProgramParameter(g_ctx, g_vp, g_vp_c_mode, mode4);
 

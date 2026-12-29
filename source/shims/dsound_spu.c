@@ -121,7 +121,6 @@ static uint32_t     g_xdr_pcm_bytes = 0u;
 static uint32_t     g_waits = 0u;
 static uint32_t     g_libaudio_late = 0u;
 static uint32_t     g_master_vol_bits = 0x3F800000u; /* 1.0f */
-static uint32_t     g_vol_log_cnt = 0u;
 static uint32_t     g_stream_logs = 0u;
 static uint64_t     g_blocks_mixed = 0ull;
 static uint32_t     g_init_errors = 0u;
@@ -336,11 +335,6 @@ static void ds_mixer_thread(void* unused) {
 
     static float acc[AUDIO_BLOCK_SAMPLES * 2] __attribute__((aligned(16)));
     sys_event_t ev;
-    uint32_t mix_win_blocks = 0u;
-    uint32_t mix_win_logs   = 0u;
-    float    mix_win_peak   = 0.0f;
-    uint32_t mix_win_voices = 0u;
-    float    mix_win_sumgl  = 0.0f;
 
     while (!__atomic_load_n(&g_mixer_stop, __ATOMIC_ACQUIRE)) {
         s32 ev_rc = sysEventQueueReceive(evq, &ev, 50000);
@@ -363,8 +357,6 @@ static void ds_mixer_thread(void* unused) {
 
             memset(acc, 0, sizeof(acc));
             uint32_t log_waits = 0u;
-            uint32_t blk_voices = 0u;
-            float    blk_sumgl  = 0.0f;
             ds_lock();
             for (uint32_t word = 0u; word < (DS_MAX_BUFS / 64u); word++) {
                 uint64_t bits = g_buf_mask[word];
@@ -385,8 +377,6 @@ static void ds_mixer_thread(void* unused) {
                     const uint32_t vch       = b->channels;
                     const float gl           = b->gl;
                     const float gr           = b->gr;
-                    blk_voices++;
-                    blk_sumgl += (gl > gr) ? gl : gr;
                     const int looping        = b->looping;
                     const int streaming      = b->stream;
                     int playing              = b->playing;
@@ -462,41 +452,38 @@ static void ds_mixer_thread(void* unused) {
             memcpy(&mg, &mg_bits, 4);
 #if defined(__ALTIVEC__)
             if ((((uintptr_t)dst) & 15u) == 0u) {
-                const __vector float v_lo = { -1.0f, -1.0f, -1.0f, -1.0f };
-                const __vector float v_hi = {  1.0f,  1.0f,  1.0f,  1.0f };
-                const __vector float v_mg = vec_splats(mg);
+                const __vector float v_zero = { 0.0f, 0.0f, 0.0f, 0.0f };
+                const __vector float v_knee = { 0.85f, 0.85f, 0.85f, 0.85f };
+                const __vector float v_mg   = vec_splats(mg);
                 for (int s = 0; s < AUDIO_BLOCK_SAMPLES * 2; s += 4) {
-                    __vector float v = vec_ld(0, &acc[s]);
-                    v = vec_madd(v, v_mg, (const __vector float){ 0.0f, 0.0f, 0.0f, 0.0f });
-                    v = vec_min(vec_max(v, v_lo), v_hi);
-                    vec_st(v, 0, &dst[s]);
+                    __vector float v = vec_madd(vec_ld(0, &acc[s]), v_mg, v_zero);
+                    if (__builtin_expect(!vec_any_gt(vec_abs(v), v_knee), 1)) {
+                        vec_st(v, 0, &dst[s]);
+                    } else {
+                        for (int k = 0; k < 4; k++) {
+                            float sv = acc[s + k] * mg;
+                            float av = fabsf(sv);
+                            if (av > 0.85f) {
+                                float d = av - 0.85f;
+                                float lim = 0.85f + (0.13f * d) / (0.13f + d);
+                                sv = (sv >= 0.0f) ? lim : -lim;
+                            }
+                            dst[s + k] = sv;
+                        }
+                    }
                 }
             } else
 #endif
             {
                 for (int s = 0; s < AUDIO_BLOCK_SAMPLES * 2; s++) {
-                    float v = acc[s] * mg;
-                    if (v > 1.0f) v = 1.0f;
-                    else if (v < -1.0f) v = -1.0f;
-                    dst[s] = v;
-                }
-            }
-            if (mix_win_logs < 20u) {
-                for (int s = 0; s < AUDIO_BLOCK_SAMPLES * 2; s++) {
-                    float av = fabsf(acc[s] * mg);
-                    if (av > mix_win_peak) mix_win_peak = av;
-                }
-                if (blk_voices > mix_win_voices) mix_win_voices = blk_voices;
-                if (blk_sumgl  > mix_win_sumgl)  mix_win_sumgl  = blk_sumgl;
-                mix_win_blocks++;
-                if (mix_win_blocks >= 375u) {
-                    mix_win_logs++;
-                    rc_log("[DSOUND-SPU] mix t=%us peak=%.3f voices=%u sum_gl=%.3f\n",
-                           mix_win_logs * 2u, (double)mix_win_peak, mix_win_voices, (double)mix_win_sumgl);
-                    mix_win_blocks = 0u;
-                    mix_win_peak   = 0.0f;
-                    mix_win_voices = 0u;
-                    mix_win_sumgl  = 0.0f;
+                    float sv = acc[s] * mg;
+                    float av = fabsf(sv);
+                    if (av > 0.85f) {
+                        float d = av - 0.85f;
+                        float lim = 0.85f + (0.13f * d) / (0.13f + d);
+                        sv = (sv >= 0.0f) ? lim : -lim;
+                    }
+                    dst[s] = sv;
                 }
             }
             __asm__ volatile("lwsync" ::: "memory");
@@ -803,27 +790,7 @@ static void b_Play(Ctx* c) {
      * sample on, so pre-Play writes cannot stay frozen at a full buffer. */
     b->looping = (flags & DSBPLAY_LOOPING) ? 1 : 0;
     b->playing = 1;
-    static uint32_t s_play_logs = 0u;
-    int log_p = 0;
-    uint32_t lp_slot = 0u, lp_bytes = 0u;
-    int32_t lp_vol = 0;
-    int lp_loop = 0, lp_str = 0;
-    float lp_gl = 0.0f;
-    if (b->bytes >= 65536u && s_play_logs < 12u) {
-        s_play_logs++;
-        log_p    = 1;
-        lp_slot  = (uint32_t)(b - g_bufs);
-        lp_bytes = b->bytes;
-        lp_vol   = b->vol;
-        lp_gl    = b->gl;
-        lp_loop  = b->looping;
-        lp_str   = b->stream;
-    }
     ds_unlock();
-    if (log_p) {
-        rc_log("[DSOUND-SPU] Play slot=%u bytes=%u vol=%d gl=%.3f loop=%d str=%d\n",
-               lp_slot, lp_bytes, lp_vol, (double)lp_gl, lp_loop, lp_str);
-    }
     c->eax = DS_OK;
 }
 
@@ -920,38 +887,17 @@ static void b_SetVolume(Ctx* c) {
     int32_t vol = (int32_t)DS_ARG(c, 1);
     if (vol > 0) vol = 0;            /* DSBVOLUME_MAX */
     if (vol < -10000) vol = -10000;  /* DSBVOLUME_MIN */
-    int log_it = 0;
-    int log_primary = 0, log_playing = 0, log_stream = 0;
-    uint32_t log_bytes = 0u;
-    float log_gain = 1.0f;
-    int32_t old_vol = 0;
     ds_lock();
     DsBuf* b = ds_buf_from_arg0(c);
     if (b) {
-        old_vol = b->vol;
         b->vol = vol;
         ds_update_gains(b);
         if (b->is_primary) {
             float mg = (vol <= -10000) ? 0.0f : powf(10.0f, (float)vol / 2000.0f);
             __atomic_store_n(&g_master_vol_bits, bits_of(mg), __ATOMIC_RELAXED);
-            log_gain = mg;
-        } else {
-            log_gain = b->gl;
-        }
-        if (old_vol != vol && (b->is_primary || b->bytes >= 65536u) && g_vol_log_cnt < 24u) {
-            g_vol_log_cnt++;
-            log_it = 1;
-            log_primary = b->is_primary;
-            log_playing = b->playing;
-            log_stream  = b->stream;
-            log_bytes   = b->bytes;
         }
     }
     ds_unlock();
-    if (log_it) {
-        rc_log("[DSOUND-SPU] SetVolume %d->%d (gain=%.3f prim=%d play=%d str=%d bytes=%u)\n",
-               old_vol, vol, (double)log_gain, log_primary, log_playing, log_stream, log_bytes);
-    }
     c->eax = b ? DS_OK : DSERR_INVALIDPARAM;
 }
 
