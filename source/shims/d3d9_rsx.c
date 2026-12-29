@@ -1312,6 +1312,8 @@ typedef struct RsxDrawCache {
     uint32_t last_vb_off;
     uint32_t last_vb_stride;
     uint64_t last_vb_sig;
+    int      zcull_valid;
+    int      zcull_en;
 } RsxDrawCache;
 
 static RsxDrawCache g_rsx_cache;
@@ -1351,6 +1353,9 @@ static uint32_t        g_offscreen_depth_off = 0u;
 static uint8_t*        g_bloom_ptr[2]    = { NULL, NULL };
 static uint32_t        g_bloom_off[2]    = { 0u, 0u };
 static uint32_t        g_vram_rt_total   = 0u;
+static uint32_t        g_scene_rt_pitch  = 0u;
+static uint32_t        g_tile_bound_mask = 0u;
+static int             g_zcull_bound     = 0;
 
 static uint32_t        g_int_w           = 1280u;
 static uint32_t        g_int_h           = 720u;
@@ -2273,7 +2278,8 @@ static void rsx_bind_scene_surface(uint32_t w, uint32_t h, int use_msaa_2x) {
     if (h > 720u) h = 720u;
     int msaa_ok = 0;
     int was_offscreen = g_cur_surface_is_offscreen;
-    uint32_t pitch = ALIGN_UP(w * 4u, 64u);
+    uint32_t pitch = (g_scene_rt_pitch != 0u && w == g_disp_w && h == g_disp_h)
+                   ? g_scene_rt_pitch : ALIGN_UP(w * 4u, 64u);
 
     gcmSurface sf;
     memset(&sf, 0, sizeof(sf));
@@ -2298,6 +2304,7 @@ static void rsx_bind_scene_surface(uint32_t w, uint32_t h, int use_msaa_2x) {
     sf.x                = 0u;
     sf.y                = 0u;
 
+    if (g_zcull_bound) rsxSetZCullEnable(g_ctx, GCM_FALSE, GCM_FALSE);
     rsxSetSurface(g_ctx, &sf);
     rsx_apply_zminmax();
     rsxSetScissor(g_ctx, 0u, 0u, (u16)w, (u16)h);
@@ -2316,8 +2323,12 @@ static void rsx_bind_tex_surface(RsxTex* rt, uint32_t w, uint32_t h) {
      * otherwise the 1280x720 scene depth buffer. Refuse a bind that would
      * write past the selected depth allocation. */
     uint32_t depth_pitch = ALIGN_UP(w * 4u, 64u);
-    uint64_t depth_need  = (uint64_t)depth_pitch * (uint64_t)h;
     int use_small_depth  = (g_offscreen_depth_ptr && w <= 512u && h <= 512u);
+    if (!use_small_depth && (g_tile_bound_mask & (1u << 1)) != 0u && g_scene_rt_pitch != 0u) {
+        /* Never bind tiled/Z-compressed g_scene_depth_off with a mismatched pitch. */
+        depth_pitch = g_scene_rt_pitch;
+    }
+    uint64_t depth_need  = (uint64_t)depth_pitch * (uint64_t)h;
     if (!use_small_depth && depth_need > (uint64_t)g_scene_depth_bytes) return;
     rt->last_used_frame = g_rt_frame_idx;
     gcmSurface sf;
@@ -2339,6 +2350,7 @@ static void rsx_bind_tex_surface(RsxTex* rt, uint32_t w, uint32_t h) {
     sf.depthPitch       = depth_pitch;
     sf.width            = (u16)w;
     sf.height           = (u16)h;
+    if (g_zcull_bound) rsxSetZCullEnable(g_ctx, GCM_FALSE, GCM_FALSE);
     rsxSetSurface(g_ctx, &sf);
     rsx_apply_zminmax();
     rsxSetScissor(g_ctx, 0u, 0u, (u16)w, (u16)h);
@@ -2367,6 +2379,7 @@ static void rsx_bind_display_surface(uint32_t buf_idx) {
     sf.depthPitch       = g_disp_pitch[buf_idx];
     sf.width            = (u16)g_disp_w;
     sf.height           = (u16)g_disp_h;
+    if (g_zcull_bound) rsxSetZCullEnable(g_ctx, GCM_FALSE, GCM_FALSE);
     rsxSetSurface(g_ctx, &sf);
     rsx_apply_zminmax();
     rsxSetScissor(g_ctx, 0u, 0u, (u16)g_disp_w, (u16)g_disp_h);
@@ -2405,20 +2418,25 @@ static void rsx_hw_init(void) {
     memset(g_geo_seg_fence, 0, sizeof(g_geo_seg_fence));
     /* FP is static in VRAM (no ring label needed) */
 
+    uint32_t req_pitch   = ALIGN_UP(g_disp_w * 4u, 64u);
+    uint32_t tiled_pitch = gcmGetTiledPitchSize(req_pitch);
+    uint32_t disp_pitch  = (tiled_pitch != 0u) ? tiled_pitch : req_pitch;
+    uint32_t rt_h_align  = ALIGN_UP(g_disp_h, (uint32_t)GCM_TILE_LOCAL_ALIGN_HEIGHT);
+    uint32_t disp_bytes  = ALIGN_UP(disp_pitch * rt_h_align, (uint32_t)GCM_TILE_ALIGN_SIZE);
+    g_scene_rt_pitch     = disp_pitch;
+
     videoConfiguration vcfg;
     memset(&vcfg, 0, sizeof(vcfg));
     vcfg.resolution = VIDEO_RESOLUTION_720;
     vcfg.format     = VIDEO_BUFFER_FORMAT_XRGB;
-    vcfg.pitch      = ALIGN_UP(g_disp_w * 4u, 64u);
+    vcfg.pitch      = disp_pitch;
     videoConfigure(0, &vcfg, NULL, 0);
     gcmSetFlipMode(GCM_FLIP_VSYNC);
 
-    /* Allocate Static <= 32 MB RT Pool (triple buffer, 64 KiB aligned for A1.3/Q2) */
-    uint32_t disp_pitch = ALIGN_UP(g_disp_w * 4u, 64u);
-    uint32_t disp_bytes = ALIGN_UP(disp_pitch * g_disp_h, 65536u);
+    /* Allocate Static <= 32 MB RT Pool (triple buffer, 64 KiB aligned for A1.3/Q2 + A3.1 tiles) */
     for (int i = 0; i < (int)RSX_DISP_BUF_COUNT; i++) {
         g_disp_pitch[i] = disp_pitch;
-        g_disp_buf[i]   = (uint8_t*)rsxMemalign(65536u, disp_bytes);
+        g_disp_buf[i]   = (uint8_t*)rsxMemalign(GCM_TILE_ALIGN_OFFSET, disp_bytes);
         if (!g_disp_buf[i]) {
             rc_log("[D3D9-RSX] FATAL: rsxMemalign(%u) for display buffer %d failed\n", disp_bytes, i);
             return;
@@ -2430,16 +2448,15 @@ static void rsx_hw_init(void) {
         g_vram_rt_total += disp_bytes;
     }
 
-    /* Scene Color + Depth sized for the 1280x720 target (no 1080p realloc needed). */
-    uint32_t max_rt_bytes = ALIGN_UP(1280u * 4u, 64u) * 720u; /* 3,686,400 B (~3.52 MiB) */
-    g_scene_color_bytes = max_rt_bytes;
-    g_scene_depth_bytes = max_rt_bytes;
-    g_scene_color_ptr   = (uint8_t*)rsxMemalign(128u, g_scene_color_bytes);
+    /* Scene Color + Depth sized for the 1280x720 target (64 KiB aligned for Tile + ZCull). */
+    g_scene_color_bytes = disp_bytes;
+    g_scene_depth_bytes = disp_bytes;
+    g_scene_color_ptr   = (uint8_t*)rsxMemalign(GCM_TILE_ALIGN_OFFSET, g_scene_color_bytes);
     if (!g_scene_color_ptr) {
         rc_log("[D3D9-RSX] FATAL: rsxMemalign(%u) for scene color failed\n", g_scene_color_bytes);
         return;
     }
-    g_scene_depth_ptr   = (uint8_t*)rsxMemalign(128u, g_scene_depth_bytes);
+    g_scene_depth_ptr   = (uint8_t*)rsxMemalign(GCM_TILE_ALIGN_OFFSET, g_scene_depth_bytes);
     if (!g_scene_depth_ptr) {
         rc_log("[D3D9-RSX] FATAL: rsxMemalign(%u) for scene depth failed\n", g_scene_depth_bytes);
         return;
@@ -2447,6 +2464,56 @@ static void rsx_hw_init(void) {
     rsxAddressToOffset(g_scene_color_ptr, &g_scene_color_off);
     rsxAddressToOffset(g_scene_depth_ptr, &g_scene_depth_off);
     g_vram_rt_total += g_scene_color_bytes + g_scene_depth_bytes;
+
+    /* Fase A3.1: RSX Tile + ZCull on 1280x720 scene color/depth + display buffers */
+    g_tile_bound_mask = 0u;
+    g_zcull_bound     = 0;
+    if (telemetry_get_tile_zcull() && tiled_pitch != 0u) {
+        const uint32_t tile_offs[5]  = { g_scene_color_off, g_scene_depth_off,
+                                         g_disp_off[0], g_disp_off[1], g_disp_off[2] };
+        const uint8_t  tile_comps[5] = { GCM_COMPMODE_DISABLED, GCM_COMPMODE_Z32_SEPSTENCIL_REGULAR,
+                                         GCM_COMPMODE_DISABLED, GCM_COMPMODE_DISABLED, GCM_COMPMODE_DISABLED };
+        const uint8_t  tile_banks[5] = { 0u, 1u, 2u, 3u, 0u };
+        for (u8 ti = 0u; ti < 5u; ti++) {
+            s32 trc = gcmSetTileInfo(ti, GCM_LOCATION_RSX, tile_offs[ti], disp_bytes,
+                                     disp_pitch, tile_comps[ti], 0u, tile_banks[ti]);
+            if (trc != 0 && ti == 1u) {
+                /* Fallback: try Z32_SEPSTENCIL or uncompressed tile on depth */
+                trc = gcmSetTileInfo(ti, GCM_LOCATION_RSX, tile_offs[ti], disp_bytes,
+                                     disp_pitch, GCM_COMPMODE_Z32_SEPSTENCIL, 0u, tile_banks[ti]);
+                if (trc != 0) {
+                    trc = gcmSetTileInfo(ti, GCM_LOCATION_RSX, tile_offs[ti], disp_bytes,
+                                         disp_pitch, GCM_COMPMODE_DISABLED, 0u, tile_banks[ti]);
+                }
+            }
+            if (trc == 0 && gcmBindTile(ti) == 0) {
+                g_tile_bound_mask |= (1u << ti);
+            } else {
+                rc_log("[D3D9-RSX] WARN tile %u bind failed (trc=%d)\n", (unsigned)ti, trc);
+            }
+        }
+        if ((g_tile_bound_mask & (1u << 1)) != 0u) {
+            u32 zw = ALIGN_UP(g_disp_w, (uint32_t)GCM_ZCULL_ALIGN_WIDTH);
+            u32 zh = ALIGN_UP(g_disp_h, (uint32_t)GCM_ZCULL_ALIGN_HEIGHT);
+            s32 zrc = gcmBindZcull(0u, g_scene_depth_off, zw, zh, 0u,
+                                   GCM_ZCULL_Z24S8, GCM_SURFACE_CENTER_1,
+                                   GCM_ZCULL_LESS, GCM_ZCULL_MSB,
+                                   GCM_SCULL_SFUNC_ALWAYS, 0u, 0u);
+            if (zrc == 0) {
+                g_zcull_bound = 1;
+                rsxSetZCullControl(g_ctx, GCM_ZCULL_LESS, GCM_ZCULL_MSB);
+                rsxSetZCullLimit(g_ctx, 0x0100u, 0x0100u);
+                rsxSetSCullControl(g_ctx, GCM_SCULL_SFUNC_ALWAYS, 0u, 0u);
+                rsxSetZCullStatsEnable(g_ctx, GCM_FALSE);
+                rsxSetZCullEnable(g_ctx, GCM_FALSE, GCM_FALSE);
+                rsxSetClearZCullSurface(g_ctx, GCM_TRUE, GCM_TRUE);
+            } else {
+                rc_log("[D3D9-RSX] WARN gcmBindZcull failed (zrc=%d)\n", zrc);
+            }
+        }
+        rc_log("[D3D9-RSX] Tile/ZCull: pitch=%u (req=%u) size=%u tiles=0x%x zcull=%d\n",
+               disp_pitch, req_pitch, disp_bytes, g_tile_bound_mask, g_zcull_bound);
+    }
 
     uint32_t off_depth_bytes = 512u * 512u * 4u;
     g_offscreen_depth_ptr = (uint8_t*)rsxMemalign(128u, off_depth_bytes);
@@ -2759,6 +2826,12 @@ static void exec_cmd_clear(const CmdClearData* cd) {
     }
     if (mask) {
         rsxClearSurface(g_ctx, mask);
+        if (g_zcull_bound && !cd->to_rt &&
+            (mask & (GCM_CLEAR_Z | GCM_CLEAR_S)) != 0u) {
+            rsxSetClearZCullSurface(g_ctx,
+                                    (mask & GCM_CLEAR_Z) ? GCM_TRUE : GCM_FALSE,
+                                    (mask & GCM_CLEAR_S) ? GCM_TRUE : GCM_FALSE);
+        }
     }
 }
 
@@ -3808,6 +3881,19 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         rsxSetDepthFunc(g_ctx, d3d_cmp_to_gcm(dd->z_func));
         g_rsx_cache.z_func = dd->z_func;
     }
+    if (g_zcull_bound) {
+        int want_zc = (!dd->to_offscreen_rt && dd->z_en &&
+                       (dd->z_func == 2u || dd->z_func == 4u)) ? 1 : 0;
+        if (!g_rsx_cache.zcull_valid || g_rsx_cache.zcull_en != want_zc) {
+            rsxSetZCullEnable(g_ctx, want_zc ? GCM_TRUE : GCM_FALSE, GCM_FALSE);
+            g_rsx_cache.zcull_valid = 1;
+            g_rsx_cache.zcull_en    = want_zc;
+        }
+        /* Non-LESS/LEQUAL depth writes invalidate conservative LESS ZCull bounds. */
+        if (!want_zc && !dd->to_offscreen_rt && dd->z_en && dd->z_write) {
+            rsxSetZCullInvalidate(g_ctx);
+        }
+    }
 
     if (!cvalid || g_rsx_cache.alpha_test_en != eff_alpha_test_en) {
         rsxSetAlphaTestEnable(g_ctx, eff_alpha_test_en ? GCM_TRUE : GCM_FALSE);
@@ -4701,7 +4787,7 @@ static void rsx_recover_after_xmb_overlay(int want_flip_mode) {
     memset(&vcfg, 0, sizeof(vcfg));
     vcfg.resolution = VIDEO_RESOLUTION_720;
     vcfg.format     = VIDEO_BUFFER_FORMAT_XRGB;
-    vcfg.pitch      = ALIGN_UP(g_disp_w * 4u, 64u);
+    vcfg.pitch      = g_disp_pitch[0] ? g_disp_pitch[0] : ALIGN_UP(g_disp_w * 4u, 64u);
     videoConfigure(0, &vcfg, NULL, 0);
     for (int i = 0; i < (int)RSX_DISP_BUF_COUNT; i++) {
         if (g_disp_buf[i]) {
@@ -4788,9 +4874,10 @@ static void exec_cmd_present(const CmdPresentData* pd) {
         for (int i = 1; i < 4; i++) { bs.colorLocation[i] = GCM_LOCATION_RSX; bs.colorPitch[i] = 64u; }
         bs.depthFormat = GCM_SURFACE_ZETA_Z24S8;
         bs.depthLocation = GCM_LOCATION_RSX;
-        bs.depthOffset = g_scene_depth_off;
-        bs.depthPitch = bloom_pitch;
+        bs.depthOffset = g_offscreen_depth_ptr ? g_offscreen_depth_off : g_scene_depth_off;
+        bs.depthPitch = g_offscreen_depth_ptr ? bloom_pitch : (g_scene_rt_pitch ? g_scene_rt_pitch : bloom_pitch);
         bs.width = (u16)BLOOM_W; bs.height = (u16)BLOOM_H;
+        if (g_zcull_bound) rsxSetZCullEnable(g_ctx, GCM_FALSE, GCM_FALSE);
 
         /* Pass 1: Bright pass + downsample into bloom[0] */
         rsxSetSurface(g_ctx, &bs);
@@ -5070,6 +5157,16 @@ static void render_thread_entry(void* arg) {
     if (g_ctx) {
         rsxFlushBuffer(g_ctx);
         rsxSetWaitForIdle(g_ctx);
+        if (g_zcull_bound) {
+            gcmUnbindZcull(0u);
+            g_zcull_bound = 0;
+        }
+        for (u8 ti = 0u; ti < 8u; ti++) {
+            if (g_tile_bound_mask & (1u << ti)) {
+                gcmUnbindTile(ti);
+            }
+        }
+        g_tile_bound_mask = 0u;
     }
     rsx_retire_drain(1);
     telemetry_thread_unregister(rt_tid);
