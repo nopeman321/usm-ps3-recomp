@@ -20,6 +20,7 @@
 #include <sys/thread.h>
 
 #include "recomp/recomp.h"
+#include "shims/dinput_ds3.h"
 #include "shims/handle_table.h"
 #include "telemetry.h"
 
@@ -49,6 +50,10 @@ extern uint32_t win32_guest_call(uint32_t fn, int nargs, const uint32_t* args);
 extern void     fo_76dc70(Ctx* restrict c);
 extern void     fo_76dba0(Ctx* restrict c);
 extern void     fo_7754b0(Ctx* restrict c);
+extern void     fo_7791a0(Ctx* restrict c);
+extern void     fo_779570(Ctx* restrict c);
+extern void     fo_81c580(Ctx* restrict c);
+extern void     fo_820890(Ctx* restrict c);
 extern void     fo_55f6c0(Ctx* restrict c);
 extern void     fo_41f890(Ctx* restrict c);
 extern void     fo_4209c0(Ctx* restrict c);
@@ -3011,4 +3016,239 @@ void __attribute__((hot)) native_535450(Ctx* restrict c) {
     if (flags_dirty) {
         ST32(0x9728f8u, LD32(0x9728f8u) | 1u);
     }
+}
+
+/* ============================================================================
+ * DualShock 3 Button Labels, Prompt Icons & Resume Text Overrides
+ * (Overrides weak wrappers in recomp_table.c; Big-Endian safe via LD/ST.)
+ * ============================================================================ */
+
+static const uint8_t k_ds3_icon_char[6] = { 0x80u, 0x81u, 0x8Du, 0x8Fu, 0x90u, 0x9Du };
+
+static int ds3_is_icon_char(uint8_t ch) {
+    for (size_t i = 0u; i < sizeof(k_ds3_icon_char); i++) {
+        if (k_ds3_icon_char[i] == ch) return 1;
+    }
+    return 0;
+}
+
+/* 820890: Display name of a binding (thiscall: input_mgr, device, code; ret 8).
+ * Replaces PC strings ("Button 5", "LZ+") with DualShock 3 icons/labels and
+ * skips fake keyboard/mouse slots from the tutorial token loop (0x595664..92). */
+void f_820890(Ctx* restrict c) {
+    uint32_t from = LD32(c->esp);
+    uint32_t dev  = LD32(c->esp + 4u);
+    uint32_t code = LD32(c->esp + 8u);
+
+    if (dev <= 2u && (from == 0x595664u || from == 0x59567bu || from == 0x595692u)) {
+        c->target = from;
+        c->esp += 12u;
+        c->eax = 0u;
+        return;
+    }
+
+    const char* s = NULL;
+    if (dev >= 3u && dev <= 12u) {
+        int swap_cf = dinput_ds3_get_swap_confirm();
+        int trig_m  = dinput_ds3_get_trigger_mode();
+        const char* b_jump = swap_cf ? "\x81" : "\x80";
+        const char* b_wall = swap_cf ? "\x80" : "\x81";
+        const char* b_zip  = (trig_m == DS3_TRIG_TRIGGERS_SWAP) ? "L2" : "\x90";
+        const char* b_swng = (trig_m == DS3_TRIG_TRIGGERS_SWAP) ? "R2" : "\x9d";
+        const char* b_l2   = (trig_m == DS3_TRIG_TRIGGERS_SWAP) ? "\x90" : "L2";
+        const char* b_r2   = (trig_m == DS3_TRIG_TRIGGERS_SWAP) ? "\x9d" : "R2";
+
+        if (code >= 0x15u && code <= 0x24u) {
+            static const char* const k_fixed[16] = {
+                NULL, NULL, "\x8d", "\x8f", NULL, NULL, NULL, NULL,
+                "SELECT", "START", "L3", "R3",
+                "D-PAD UP", "D-PAD RIGHT", "D-PAD DOWN", "D-PAD LEFT"
+            };
+            switch (code) {
+                case 0x15u: s = b_jump; break;
+                case 0x16u: s = b_wall; break;
+                case 0x19u: s = b_zip;  break;
+                case 0x1Au: s = b_swng; break;
+                case 0x1Bu: s = b_l2;   break;
+                case 0x1Cu: s = b_r2;   break;
+                default:    s = k_fixed[code - 0x15u]; break;
+            }
+        } else if (code >= 1u && code <= 12u) {
+            static const char* const k_ax[12] = {
+                "LEFT STICK RIGHT",  "LEFT STICK LEFT",
+                "LEFT STICK DOWN",   "LEFT STICK UP",
+                "RIGHT STICK RIGHT", "RIGHT STICK LEFT",
+                "L2",                "L2",
+                "R2",                "R2",
+                "RIGHT STICK DOWN",  "RIGHT STICK UP"
+            };
+            s = k_ax[code - 1u];
+        } else if (code >= 0x11u && code <= 0x14u) {
+            static const char* const k_pov[4] = {
+                "D-PAD RIGHT", "D-PAD LEFT", "D-PAD DOWN", "D-PAD UP"
+            };
+            s = k_pov[code - 0x11u];
+        }
+    }
+
+    if (!s) {
+        fo_820890(c);
+        return;
+    }
+
+    const uint32_t buf = 0x987a20u; /* original 80-byte pad label buffer */
+    if (!usm_guest_ptr_valid(buf, 80u)) {
+        fo_820890(c);
+        return;
+    }
+    char* dst = (char*)RC_H(buf);
+    memset(dst, 0, 80u);
+    snprintf(dst, 80u, "%s", s);
+
+    c->target = from;
+    c->esp += 12u;
+    c->eax = buf;
+}
+
+/* 7791a0: Font constructor (cdecl: name, descriptor_text -> Font*).
+ * Injects 6 square icon glyph slots (0x80, 0x81, 0x8d, 0x8f, 0x90, 0x9d)
+ * pointing at sentinel UVs (1000+k, -1000)..(1001+k, -999) which d3d9_rsx.c
+ * replaces with the procedural DualShock 3 RGBA atlas. */
+void f_7791a0(Ctx* restrict c) {
+    fo_7791a0(c);
+    uint32_t f = c->eax;
+    if (!f || !usm_guest_ptr_valid(f, 0x50u)) return;
+
+    uint32_t first = LD32(f + 0x38u);
+    uint32_t num   = LD32(f + 0x3Cu);
+    uint32_t gl    = LD32(f + 0x28u);
+    uint32_t uv    = LD32(f + 0x4Cu);
+    if (!gl || !uv || first > (uint32_t)'A' || first + num <= (uint32_t)'A' ||
+        first > (uint32_t)' ' || first + num <= (uint32_t)' ') {
+        return;
+    }
+    if (!usm_guest_ptr_valid(gl, (uint64_t)num * 0x1Cu) ||
+        !usm_guest_ptr_valid(uv, (uint64_t)num * 16u)) {
+        return;
+    }
+
+    if (first + num <= 0x9Du) {
+        uint32_t n  = 0x9Eu - first;
+        uint32_t g2 = win32_arena_alloc(n * 0x1Cu);
+        uint32_t u2 = win32_arena_alloc(n * 16u);
+        if (!g2 || !u2) return;
+        memcpy(RC_H(g2), RC_H(gl), (size_t)num * 0x1Cu);
+        memcpy(RC_H(u2), RC_H(uv), (size_t)num * 16u);
+        const uint8_t* sp_g = (const uint8_t*)RC_H(gl + ((uint32_t)' ' - first) * 0x1Cu);
+        const uint8_t* sp_u = (const uint8_t*)RC_H(uv + ((uint32_t)' ' - first) * 16u);
+        for (uint32_t i = num; i < n; i++) {
+            memcpy(RC_H(g2 + i * 0x1Cu), sp_g, 0x1Cu);
+            memcpy(RC_H(u2 + i * 16u),   sp_u, 16u);
+        }
+        gl = g2;
+        uv = u2;
+        ST32(f + 0x28u, gl);
+        ST32(f + 0x4Cu, uv);
+        ST32(f + 0x3Cu, n);
+    }
+
+    uint32_t a  = gl + ((uint32_t)'A' - first) * 0x1Cu;
+    int32_t  ay = (int32_t)LD32(a + 20u);
+    int32_t  ah = (int32_t)LD32(a + 12u);
+    if (ah <= 0) ah = 16;
+    int32_t  s  = (ah * 5) / 4;
+    for (int k = 0; k < 6; k++) {
+        uint32_t g = gl + ((uint32_t)k_ds3_icon_char[k] - first) * 0x1Cu;
+        uint32_t t = uv + ((uint32_t)k_ds3_icon_char[k] - first) * 16u;
+        ST32(g +  8u, (uint32_t)s);
+        ST32(g + 12u, (uint32_t)s);
+        ST32(g + 16u, 0u);
+        ST32(g + 20u, (uint32_t)(ay + ah / 2 - s / 2));
+        ST32(g + 24u, (uint32_t)(s - s / 16));
+        STF32(t +  0u, 1000.0f + (float)k);
+        STF32(t +  4u, -1000.0f);
+        STF32(t +  8u, 1001.0f + (float)k);
+        STF32(t + 12u, -999.0f);
+    }
+}
+
+/* 779570: Text layout (cdecl: font, out, x, y, sx, sy, color, text, count).
+ * Removes quotes around DualShock 3 icon tokens (PRESS "X" -> PRESS X icon). */
+void f_779570(Ctx* restrict c) {
+    uint32_t sp   = c->esp;
+    uint32_t text = LD32(sp + 32u);
+    if (!text || !usm_guest_ptr_valid(text, 2u)) {
+        fo_779570(c);
+        return;
+    }
+    const uint8_t* s = (const uint8_t*)RC_H(text);
+    int has = 0;
+    size_t len = 0u;
+    while (len < 255u && s[len] != 0u) {
+        if (s[len] == '"' && (ds3_is_icon_char(s[len + 1u]) ||
+                              (len > 0u && ds3_is_icon_char(s[len - 1u])))) {
+            has = 1;
+        }
+        len++;
+    }
+    if (!has || len >= 255u) {
+        fo_779570(c);
+        return;
+    }
+
+    static struct { char key[256]; uint32_t copy; } s_cache[32];
+    static uint32_t s_next = 0u;
+    int k = -1;
+    for (int i = 0; i < 32; i++) {
+        if (s_cache[i].copy && strncmp(s_cache[i].key, (const char*)s, 255u) == 0) {
+            k = i;
+            break;
+        }
+    }
+    if (k < 0) {
+        k = (int)(s_next++ & 31u);
+        memcpy(s_cache[k].key, s, len);
+        s_cache[k].key[len] = '\0';
+        if (!s_cache[k].copy) {
+            s_cache[k].copy = win32_arena_alloc(256u);
+        }
+        if (!s_cache[k].copy) {
+            fo_779570(c);
+            return;
+        }
+        char* o = (char*)RC_H(s_cache[k].copy);
+        for (size_t i = 0u; i < len; i++) {
+            if (!(s[i] == '"' && (ds3_is_icon_char(s[i + 1u]) ||
+                                  (i > 0u && ds3_is_icon_char(s[i - 1u]))))) {
+                *o++ = (char)s[i];
+            }
+        }
+        *o = '\0';
+    }
+    ST32(sp + 32u, s_cache[k].copy);
+    fo_779570(c);
+    ST32(sp + 32u, text);
+}
+
+/* 81c580: Localized text table lookup (cdecl: table, key -> const char*).
+ * Replaces PC "PRESS \"SPACE\" TO RESUME" with DualShock 3 START prompt. */
+void f_81c580(Ctx* restrict c) {
+    static uint32_t s_resume_g = 0u;
+    uint32_t key_g = LD32(c->esp + 8u);
+    if (key_g && usm_guest_ptr_valid(key_g, 7u) &&
+        strcmp((const char*)RC_H(key_g), "RESUME") == 0) {
+        if (!s_resume_g) {
+            s_resume_g = win32_arena_alloc(32u);
+            if (s_resume_g) {
+                snprintf((char*)RC_H(s_resume_g), 32u, "PRESS \"START\" TO RESUME");
+            }
+        }
+        if (s_resume_g) {
+            c->target = LD32(c->esp);
+            c->esp += 4u;
+            c->eax = s_resume_g;
+            return;
+        }
+    }
+    fo_81c580(c);
 }

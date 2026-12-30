@@ -5,8 +5,10 @@
  * Toggleable in real time via SELECT + L3 (or telemetry.cfg: hud=0/1).
  */
 #include "overlay/debug_hud.h"
+#include "overlay/overlay_menu.h"
 #include "telemetry.h"
 #include "shims/d3d9_rsx.h"
+#include "shims/dinput_ds3.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -150,13 +152,16 @@ extern volatile const char* g_usm_last_shim;
 extern volatile uint32_t g_usm_icall_count;
 extern volatile uint32_t g_usm_shim_calls;
 
-static void debug_hud_render(gcmContextData* ctx, uint32_t out_w, uint32_t out_h, void* user) {
-    (void)ctx;
-    (void)user;
-    if (!telemetry_is_hud_enabled()) return;
+void debug_hud_draw_text(float x_px, float y_px, float scale, uint32_t argb, const char* str) {
+    draw_text(x_px, y_px, scale, argb, str);
+}
 
+static void debug_hud_render(gcmContextData* ctx, uint32_t out_w, uint32_t out_h, void* user) {
+    (void)user;
     ensure_font_texture();
     if (!g_font_vram_off) return;
+
+    if (telemetry_is_hud_enabled() && !overlay_menu_is_open()) {
 
     UsmStats rsx;
     UsmRsxDiagStats rsxd;
@@ -218,6 +223,10 @@ static void debug_hud_render(gcmContextData* ctx, uint32_t out_w, uint32_t out_h
     draw_text(pad_x, pad_y + lh,         scale, 0xFFE6EEF8u, line2);
     draw_text(pad_x, pad_y + lh * 2.0f,  scale, 0xFFA8F0B0u, line3);
     d3d9_rsx_overlay_end();
+    }
+
+    overlay_menu_tick_and_render(ctx, out_w, out_h, g_font_vram_off,
+                                 FONT_TEX_W, FONT_TEX_H, FONT_TEX_W * 4u);
 }
 
 void debug_hud_init(void) {

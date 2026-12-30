@@ -33,13 +33,13 @@
 #include "shims/handle_table.h"
 #include "shims/d3d9_rsx.h"
 
-/* Optional on-screen debug telemetry HUD (strong impl in source/overlay/debug_hud.c). */
+/* Optional on-screen debug telemetry HUD & in-game overlay menu. */
 __attribute__((weak)) void debug_hud_init(void) {}
+__attribute__((weak)) void overlay_menu_init(void) {}
 
 /* Win32 Core & DirectInput 8 DualShock 3 shim lifecycle (M1). */
 extern void     win32_core_init(void);
 extern uint32_t win32_bind_pe_imports(uint32_t image_base);
-extern void     dinput_ds3_register_shims(void);
 extern void     dinput_ds3_shutdown(void);
 extern void     dsound_spu_shutdown(void);
 
@@ -725,6 +725,38 @@ static uint32_t load_usm_pe(void) {
     }
 
     free(file);
+
+    /* Patch USM.exe's default gamepad binding table (rows 0x88d888..0x88da38,
+     * slot +0x40 = (device 3 << 16) | code) only when the slot is unbound. */
+    static const struct { uint32_t row; uint32_t code; const char* name; } k_pad_patch[] = {
+        { 0x88d888u, 0x1Au, "ThrowWeb"     }, /* Button 6: R1/R2 Web Swing */
+        { 0x88d8d0u, 0x19u, "BlackButton"  }, /* Button 5: L1/L2 Web Zip */
+        { 0x88d918u, 0x0Cu, "CameraUp"     }, /* Rz- */
+        { 0x88d960u, 0x0Bu, "CameraDown"   }, /* Rz+ */
+        { 0x88d9a8u, 0x06u, "CameraLeft"   }, /* Z- */
+        { 0x88d9f0u, 0x05u, "CameraRight"  }, /* Z+ */
+        { 0x88da38u, 0x20u, "CameraCenter" }, /* Button 12: R3 */
+    };
+    uint32_t patched = 0u;
+    for (size_t i = 0u; i < sizeof(k_pad_patch) / sizeof(k_pad_patch[0]); i++) {
+        uint32_t addr = k_pad_patch[i].row + 0x40u;
+        if (addr >= img_base && (uint64_t)(addr - img_base) + 4ull <= (uint64_t)img_size) {
+            uint32_t orig = LD32(addr);
+            if (orig == 0u || (orig & 0xFFFFu) == 0xFFFFu) {
+                uint32_t val = (3u << 16) | k_pad_patch[i].code;
+                ST32(addr, val);
+                patched++;
+                boot_log("controls: patched %s [0x%08x] 0x%08x -> 0x%08x\n",
+                         k_pad_patch[i].name, addr, orig, val);
+            } else {
+                boot_log("controls: kept %s [0x%08x] existing=0x%08x\n",
+                         k_pad_patch[i].name, addr, orig);
+            }
+        }
+    }
+    boot_log("controls: default gamepad table check complete (%u/%u patched)\n",
+             patched, (unsigned)(sizeof(k_pad_patch) / sizeof(k_pad_patch[0])));
+
     uint32_t entry = img_base + ep_rva;
     boot_log("loader: USM.exe mapped (base=0x%08x size=0x%08x sections=%u entry=0x%08x)\n",
              img_base, img_size, (unsigned)nsec, entry);
@@ -1011,8 +1043,8 @@ int main(int argc, char* argv[]) {
     if (entry != 0u) {
         telemetry_set_phase(USM_PHASE_WIN32_INIT, "initializing Win32/RSX/DS3/DSound shims");
         win32_core_init();
-        dinput_ds3_register_shims();
         debug_hud_init();
+        overlay_menu_init();
         uint32_t bound = win32_bind_pe_imports(GUEST_BASE);
         boot_log("win32: bound %u PE32 IAT entries at 0x%08x\n", bound, GUEST_BASE);
     }
