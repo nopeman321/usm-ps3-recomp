@@ -10,10 +10,9 @@ Proyecto experimental que traduce el ejecutable original a C PPC64 big-endian y 
 
 ## Estado actual
 
-- Último código: **M38 (`520691b`) más los arreglos de la revisión y del backlog del 2026-12-25/26** (ver `git log`), empaquetado como `USM000073.pkg` (no versionado en git). Informe completo: [Revisión de código 2026-12-25](docs/reviews/CODE_REVIEW_2026-12-25.md).
-- **PS3 real (2026-12-26):** `USM000073.pkg` arranca con audio y registra 60 fps a 1280x720 (`XDR av=15.6 MB`, `oom=0`, `ev=0`, sin traps), **pero no muestra imagen en hardware real**. El paquete M38 anterior (`USM000071.pkg`) sí se ve y llegó a gameplay poblado (~17 fps, `XDR av=6.9 MB`). Falta probar en hardware la build de bisección T1 (RSX de M38 + resto de fase 2, `build/bisect/USM000074.pkg`); ver informe §8.
-- **RPCS3:** la build intermedia de fase 2 `P2A` pasó menú → perfil → gameplay con 7 capturas; la ejecución final `P2B` se detuvo al pasar la validación a hardware real únicamente (informe §6).
-- **Objetivo activo:** corregir la regresión de imagen en hardware y después alcanzar 60 FPS estables en gameplay poblado a **720p en PS3 real**, respetando los hard gates.
+- Último código en git: **Fases A1–A3.2 más las variantes FP S2/agua, el arreglo oCol de `cgcomp`, los ajustes y el menú superpuesto de DualShock 3 y el empaquetado PPU de partículas** (ver `git log`). Diseño: [Plan Cell/RSX 60 FPS](docs/designs/cell-rsx-60fps-optimization.md); revisión: [EGM review 2026-12-28](docs/reviews/EGM_REVIEW_cell-rsx-60fps_2026-12-28.md). El último paquete local es `USM000107.pkg` (no versionado en git).
+- **PS3 real:** las rondas de optimización A1–A3.2 están validadas en hardware en [docs/perf_matrix.md](docs/perf_matrix.md): la ciudad alcanzó **24.3 FPS** (frente a 5.0 de baseline) y el estadio **24.2 FPS** con `tile_zcull=0`. La regresión de imagen de `USM000073.pkg` es histórica; paquetes posteriores renderizan correctamente. El objetivo de 720p60 aún no se alcanzó.
+- **Objetivo activo:** alcanzar 60 FPS estables en gameplay poblado a **720p en PS3 real**, respetando los hard gates.
 
 ## Hard gates PS3
 
@@ -29,11 +28,11 @@ Requisitos: Docker con la imagen `usm-ps3dev:cg` (construida desde `tools/docker
 
 ```powershell
 # nproc dentro del contenedor = todos los hilos del host (12 aquí)
-docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg `
+docker run --rm -v "E:\DSH\USM:/src" -w /src usm-ps3dev:cg `
   bash -c 'make -j$(nproc) pkg'
 ```
 
-El número de paquete es un contador secuencial de 6 dígitos (`USM<NNNNNN>.pkg`, +1 por build). `tools/pkg_counter.txt` (versionado en git) es el cursor del siguiente número; el siguiente número efectivo es `max(cursor, mayor USM<NNNNNN>.pkg local + 1)`, así un clon limpio continúa desde el cursor y borrar paquetes locales nunca reutiliza un número publicado. `make pkg` sin `PKG_OUT` reserva el siguiente número de forma atómica bajo un lock (builds concurrentes reciben números distintos) y lo construye; un build fallido deja un hueco en vez de reutilizar su número reservado. `PKG_OUT` se valida: debe ser una ruta `USM<NNNNNN>.pkg` cuyo número no sea menor que el siguiente libre (`USM000073.pkg` es el último paquete completo de fase 2; `USM000074.pkg` fue una build de bisección guardada en `build/bisect/`; el cursor rastreado es `000075`, así que el siguiente número libre es `USM000075.pkg`); para reempaquetar deliberadamente un número existente define `USM_ALLOW_PKG_REUSE=1`. Cada build exitoso avanza `tools/pkg_counter.txt`, así que haz commit de ese fichero junto con el build al que pertenece. No subas `.pkg`, `.elf`, `.self` ni `build/` al repositorio. Cada build recompila `main.o` para que el timestamp UTC del boot log sea actual, y `check-size` falla de forma cerrada si no puede medir `.text`.
+El número de paquete es un contador secuencial de 6 dígitos (`USM<NNNNNN>.pkg`, +1 por build). `tools/pkg_counter.txt` (versionado en git) es el cursor del siguiente número; el siguiente número efectivo es `max(cursor, mayor USM<NNNNNN>.pkg local + 1)`, así un clon limpio continúa desde el cursor y borrar paquetes locales nunca reutiliza un número publicado. `make pkg` sin `PKG_OUT` reserva el siguiente número de forma atómica bajo un lock (builds concurrentes reciben números distintos) y lo construye; un build fallido deja un hueco en vez de reutilizar su número reservado. `PKG_OUT` se valida: debe ser una ruta `USM<NNNNNN>.pkg` cuyo número no sea menor que el siguiente libre (el cursor rastreado es `000108` y el último paquete local es `USM000107.pkg`, así que el siguiente número libre es `USM000108.pkg`); para reempaquetar deliberadamente un número existente define `USM_ALLOW_PKG_REUSE=1`. Cada build exitoso avanza `tools/pkg_counter.txt`, así que haz commit de ese fichero junto con el build al que pertenece. No subas `.pkg`, `.elf`, `.self` ni `build/` al repositorio. Cada build recompila `main.o` para que el timestamp UTC del boot log sea actual, y `check-size` falla de forma cerrada si no puede medir `.text`.
 
 ### Compilación rápida (PPU y shaders)
 

@@ -10,10 +10,9 @@ Experimental project that translates the original executable into big-endian PPC
 
 ## Current status
 
-- Latest code: **M38 (`520691b`) plus the 2026-12-25/26 review and backlog fixes** (see `git log`), packaged as `USM000073.pkg` (not versioned in git). Full report: [Code review 2026-12-25](docs/reviews/CODE_REVIEW_2026-12-25.md).
-- **Real PS3 (2026-12-26):** `USM000073.pkg` boots with audio and logs 60 fps at 1280x720 (`XDR av=15.6 MB`, `oom=0`, `ev=0`, no traps), **but shows no image on real hardware**. The previous known-good M38 package (`USM000071.pkg`) displays correctly and reached populated gameplay (~17 fps, `XDR av=6.9 MB`). A bisect build T1 (M38 RSX + phase-2 rest, `build/bisect/USM000074.pkg`) is pending hardware test; see report §8.
-- **RPCS3:** the intermediate phase-2 build `P2A` passed menu → profile → gameplay with 7 captures; the final `P2B` run was stopped when validation moved to real hardware only (report §6).
-- **Active goal:** fix the hardware image regression, then reach stable 60 FPS in populated gameplay at **720p on real PS3**, respecting the hard gates.
+- Latest committed code: **Fases A1–A3.2 plus the S2/water FP variants, `cgcomp` oCol fix, DualShock 3 settings/overlay menu and PPU particle packing** (see `git log`). Design: [Cell/RSX 60 FPS plan](docs/designs/cell-rsx-60fps-optimization.md); review: [EGM review 2026-12-28](docs/reviews/EGM_REVIEW_cell-rsx-60fps_2026-12-28.md). The latest local package is `USM000107.pkg` (not versioned in git).
+- **Real PS3:** the A1–A3.2 optimization rounds are validated on hardware in [docs/perf_matrix.md](docs/perf_matrix.md): city reached **24.3 FPS** (from 5.0 baseline) and the stadium scene **24.2 FPS** with `tile_zcull=0`. The `USM000073.pkg` no-image regression is historical; later packages render correctly. The 720p60 target is not yet reached.
+- **Active goal:** reach stable 60 FPS in populated gameplay at **720p on real PS3**, respecting the hard gates.
 
 ## PS3 hard gates
 
@@ -29,11 +28,11 @@ Requirements: Docker with the `usm-ps3dev:cg` image (built from `tools/docker/Do
 
 ```powershell
 # nproc inside the container = all host threads (12 here)
-docker run --rm -v "D:\DSH\USM:/src" -w /src usm-ps3dev:cg `
+docker run --rm -v "E:\DSH\USM:/src" -w /src usm-ps3dev:cg `
   bash -c 'make -j$(nproc) pkg'
 ```
 
-The package number is a sequential 6-digit counter (`USM<NNNNNN>.pkg`, +1 per build). `tools/pkg_counter.txt` (tracked in git) is the next-number cursor; the effective next number is `max(cursor, highest local USM<NNNNNN>.pkg + 1)`, so a fresh clone continues from the cursor and deleting local packages never reuses a published number. `make pkg` without `PKG_OUT` reserves the next number atomically under a lock (concurrent builds get different numbers) and builds it; a failed build leaves a gap instead of reusing its reserved number. `PKG_OUT` is validated: it must be a `USM<NNNNNN>.pkg` path whose number is not below the next free one (`USM000073.pkg` is the latest full phase-2 package; `USM000074.pkg` was a bisect build kept under `build/bisect/`; the tracked cursor is `000075`, so the next free number is `USM000075.pkg`); for a deliberate re-package set `USM_ALLOW_PKG_REUSE=1`. Every successful build advances `tools/pkg_counter.txt`, so commit that file together with the build it belongs to. Do not push `.pkg`, `.elf`, `.self` or `build/` files to the repository. Every build recompiles `main.o` so the UTC build timestamp in the boot log is current, and `check-size` fails closed if `.text` cannot be measured.
+The package number is a sequential 6-digit counter (`USM<NNNNNN>.pkg`, +1 per build). `tools/pkg_counter.txt` (tracked in git) is the next-number cursor; the effective next number is `max(cursor, highest local USM<NNNNNN>.pkg + 1)`, so a fresh clone continues from the cursor and deleting local packages never reuses a published number. `make pkg` without `PKG_OUT` reserves the next number atomically under a lock (concurrent builds get different numbers) and builds it; a failed build leaves a gap instead of reusing its reserved number. `PKG_OUT` is validated: it must be a `USM<NNNNNN>.pkg` path whose number is not below the next free one (the tracked cursor is `000108` and the latest local package is `USM000107.pkg`, so the next free number is `USM000108.pkg`); for a deliberate re-package set `USM_ALLOW_PKG_REUSE=1`. Every successful build advances `tools/pkg_counter.txt`, so commit that file together with the build it belongs to. Do not push `.pkg`, `.elf`, `.self` or `build/` files to the repository. Every build recompiles `main.o` so the UTC build timestamp in the boot log is current, and `check-size` fails closed if `.text` cannot be measured.
 
 ### Fast builds (PPU and shaders)
 
