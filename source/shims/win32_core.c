@@ -21,12 +21,14 @@
 
 #include <ppu-lv2.h>
 #include <sys/cond.h>
+#include <sys/file.h>
 #include <sys/mutex.h>
 #include <sys/process.h>
 #include <sys/thread.h>
 
 #include "recomp/rt.h"
 #include "telemetry.h"
+#include "shims/dinput_ds3.h"
 #include "shims/handle_table.h"
 
 /* ============================================================================
@@ -2874,13 +2876,19 @@ static void sh_PostQuitMessage(Ctx* c) {
     sysCondBroadcast(g_msg_cond);
     sysMutexUnlock(g_msg_mutex);
 }
-static void sh_GetAsyncKeyState(Ctx* c)    { c->eax = 0u; }
-static void sh_GetKeyState(Ctx* c)         { c->eax = 0u; }
+static void sh_GetAsyncKeyState(Ctx* c) {
+    c->eax = dinput_ds3_is_vk_down(ARG(0)) ? 0xFFFF8000u : 0u;
+}
+static void sh_GetKeyState(Ctx* c) {
+    c->eax = dinput_ds3_is_vk_down(ARG(0)) ? 0xFFFF8000u : 0u;
+}
 
 static void sh_GetKeyboardState(Ctx* c) {
     uint32_t dst = ARG(0);
     if (dst && usm_guest_ptr_valid(dst, 256u)) {
-        memset(RC_H(dst), 0, 256u);
+        uint8_t state[256];
+        dinput_ds3_get_vk_state(state);
+        memcpy(RC_H(dst), state, 256u);
         c->eax = 1u;
     } else {
         c->eax = 0u;
@@ -3228,6 +3236,160 @@ static void reg_set_default_sz(const char* key_sub, const char* name, const char
     memcpy(e->data, str, len);
 }
 
+#define USM_REG_FILE_PATH "/dev_hdd0/game/USM000001/USRDIR/usm_reg.ini"
+
+static int hex_nibble(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static void reg_load_locked(void) {
+    sysFSStat st;
+    memset(&st, 0, sizeof(st));
+    if (sysLv2FsStat(USM_REG_FILE_PATH, &st) != 0 || st.st_size <= 0 || st.st_size > 65536) {
+        return;
+    }
+    s32 fd = -1;
+    if (sysLv2FsOpen(USM_REG_FILE_PATH, SYS_O_RDONLY, &fd, 0, NULL, 0) != 0 || fd < 0) {
+        return;
+    }
+    char* buf = (char*)malloc((size_t)st.st_size + 1u);
+    if (!buf) {
+        sysLv2FsClose(fd);
+        return;
+    }
+    u64 got = 0;
+    s32 rrc = sysLv2FsRead(fd, buf, (u64)st.st_size, &got);
+    sysLv2FsClose(fd);
+    if (rrc != 0 || got == 0u) {
+        free(buf);
+        return;
+    }
+    buf[got] = '\0';
+
+    int loaded = 0;
+    char* p = buf;
+    while (*p && g_reg_count < 256) {
+        char* nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        size_t len = strlen(p);
+        while (len > 0 && p[len - 1] == '\r') p[--len] = '\0';
+        char* t1 = strchr(p, '\t');
+        char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (t1 && t2) {
+            *t1 = '\0';
+            *t2 = '\0';
+            const char* path = p;
+            uint32_t type = (uint32_t)strtoul(t1 + 1, NULL, 10);
+            const char* hex = t2 + 1;
+            if (path[0] != '\0' && strlen(path) < sizeof(g_reg_vals[0].path)) {
+                RegEntry* e = reg_find_val(path);
+                if (!e) {
+                    e = &g_reg_vals[g_reg_count++];
+                    snprintf(e->path, sizeof(e->path), "%s", path);
+                }
+                e->type = type;
+                uint32_t sz = 0u;
+                while (hex[0] && hex[1] && sz < sizeof(e->data)) {
+                    int hi = hex_nibble(hex[0]);
+                    int lo = hex_nibble(hex[1]);
+                    if (hi < 0 || lo < 0) break;
+                    e->data[sz++] = (uint8_t)((hi << 4) | lo);
+                    hex += 2;
+                }
+                e->size = sz;
+                loaded++;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    free(buf);
+    if (loaded > 0) {
+        rc_log("win32_reg: loaded %d values from %s\n", loaded, USM_REG_FILE_PATH);
+    }
+}
+
+static void reg_save_locked(void) {
+    s32 fd = -1;
+    if (sysLv2FsOpen(USM_REG_FILE_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC,
+                     &fd, 0666, NULL, 0) != 0 || fd < 0) {
+        return;
+    }
+    static const char k_hex[] = "0123456789abcdef";
+    char line[768];
+    for (int i = 0; i < g_reg_count; i++) {
+        const RegEntry* e = &g_reg_vals[i];
+        int pos = snprintf(line, sizeof(line), "%s\t%u\t", e->path, e->type);
+        if (pos < 0 || pos >= (int)sizeof(line) - 2) continue;
+        for (uint32_t k = 0u; k < e->size && pos + 2 < (int)sizeof(line) - 1; k++) {
+            line[pos++] = k_hex[(e->data[k] >> 4) & 0xFu];
+            line[pos++] = k_hex[e->data[k] & 0xFu];
+        }
+        line[pos++] = '\n';
+        u64 w = 0;
+        sysLv2FsWrite(fd, line, (u64)pos, &w);
+    }
+    sysLv2FsClose(fd);
+}
+
+static void reg_set_default_dword_if_missing(const char* key_sub, const char* name, uint32_t v) {
+    char full[200];
+    snprintf(full, sizeof(full), "HKCU\\Software\\Activision\\Ultimate Spider-Man\\%s\\%s", key_sub, name);
+    if (reg_find_val(full)) return;
+    reg_set_default_dword(key_sub, name, v);
+}
+
+static void reg_set_default_sz_if_missing(const char* key_sub, const char* name, const char* str) {
+    char full[200];
+    snprintf(full, sizeof(full), "HKCU\\Software\\Activision\\Ultimate Spider-Man\\%s\\%s", key_sub, name);
+    if (reg_find_val(full)) return;
+    reg_set_default_sz(key_sub, name, str);
+}
+
+static int reg_apply_control_defaults_locked(int force_overwrite) {
+    /* Slot 3 (device 3 = gamepad, code | (3 << 16)) for every action USM.exe
+     * leaves unbound on PC: Web Swing, Web Zip, Right-Stick Camera, R3 center,
+     * SELECT map, START pause. */
+    static const struct { const char* name; uint32_t code; } k_pad_defs[] = {
+        { "ThrowWeb3",     0x1Au }, /* Button 6: R1/R2 Web Swing */
+        { "BlackButton3",  0x19u }, /* Button 5: L1/L2 Web Zip */
+        { "CameraUp3",     0x0Cu }, /* Rz- : Right Stick Up */
+        { "CameraDown3",   0x0Bu }, /* Rz+ : Right Stick Down */
+        { "CameraLeft3",   0x06u }, /* Z-  : Right Stick Left */
+        { "CameraRight3",  0x05u }, /* Z+  : Right Stick Right */
+        { "CameraCenter3", 0x20u }, /* Button 12: R3 Center Camera */
+        { "BackButton3",   0x1Du }, /* Button 9 : SELECT Map */
+        { "Pause3",        0x1Eu }, /* Button 10: START Pause */
+    };
+    int changed = 0;
+    for (size_t i = 0u; i < sizeof(k_pad_defs) / sizeof(k_pad_defs[0]); i++) {
+        char full[200];
+        snprintf(full, sizeof(full),
+                 "HKCU\\Software\\Activision\\Ultimate Spider-Man\\Controls\\Player1\\%s",
+                 k_pad_defs[i].name);
+        RegEntry* e = reg_find_val(full);
+        int unbound = (e && e->size == 4u && e->data[0] == 0xFFu && e->data[1] == 0xFFu);
+        if (e && !force_overwrite && !unbound) continue;
+        if (!e) {
+            if (g_reg_count >= 256) break;
+            e = &g_reg_vals[g_reg_count++];
+            snprintf(e->path, sizeof(e->path), "%s", full);
+        }
+        uint32_t v = (3u << 16) | k_pad_defs[i].code;
+        e->type = 4u; /* REG_DWORD */
+        e->size = 4u;
+        e->data[0] = (uint8_t)(v & 0xFFu);
+        e->data[1] = (uint8_t)((v >> 8) & 0xFFu);
+        e->data[2] = (uint8_t)((v >> 16) & 0xFFu);
+        e->data[3] = (uint8_t)((v >> 24) & 0xFFu);
+        changed = 1;
+    }
+    return changed;
+}
+
 static void reg_ensure_init(void) {
     if (!g_reg_mtx_ok) {
         sys_mutex_attr_t attr;
@@ -3238,13 +3400,38 @@ static void reg_ensure_init(void) {
     if (g_reg_count >= 0) return;
     g_reg_count = 0;
     memset(g_reg_open_keys, 0, sizeof(g_reg_open_keys));
-    reg_set_default_sz("Settings", "Resolution", "1280x720");
-    reg_set_default_dword("Settings", "GameResolution", 2u);
-    reg_set_default_dword("Settings", "DetailedShadows", 0u);
-    reg_set_default_dword("Settings", "DistanceClipping", 1u);
-    reg_set_default_dword("Settings", "Distance", 1u);
-    reg_set_default_dword("Settings", "ChromeEffect", 0u);
-    reg_set_default_dword("Settings", "Language", 0u);
+    reg_load_locked();
+    reg_set_default_sz_if_missing("Settings", "Resolution", "1280x720");
+    reg_set_default_dword_if_missing("Settings", "GameResolution", 2u);
+    reg_set_default_dword_if_missing("Settings", "DetailedShadows", 0u);
+    reg_set_default_dword_if_missing("Settings", "DistanceClipping", 1u);
+    reg_set_default_dword_if_missing("Settings", "Distance", 1u);
+    reg_set_default_dword_if_missing("Settings", "ChromeEffect", 0u);
+    reg_set_default_dword_if_missing("Settings", "Language", 0u);
+    if (reg_apply_control_defaults_locked(0)) {
+        reg_save_locked();
+    }
+}
+
+void win32_reg_reset_controls(void) {
+    reg_ensure_init();
+    sysMutexLock(g_reg_mutex, 0);
+    /* Remove any custom Player1 bindings so factory DS3 defaults take over. */
+    int w = 0;
+    static const char k_prefix[] = "HKCU\\Software\\Activision\\Ultimate Spider-Man\\Controls\\Player1\\";
+    const size_t plen = sizeof(k_prefix) - 1u;
+    for (int i = 0; i < g_reg_count; i++) {
+        if (strncasecmp(g_reg_vals[i].path, k_prefix, plen) == 0) {
+            continue;
+        }
+        if (w != i) g_reg_vals[w] = g_reg_vals[i];
+        w++;
+    }
+    g_reg_count = w;
+    (void)reg_apply_control_defaults_locked(1);
+    reg_save_locked();
+    sysMutexUnlock(g_reg_mutex);
+    rc_log("win32_reg: Controls\\Player1 reset to DualShock 3 defaults\n");
 }
 
 static int reg_build_path(uint32_t hkey, uint32_t sub_g, char* out, size_t out_cap) {
@@ -3329,20 +3516,32 @@ static void sh_RegSetValueExA(Ctx* c) {
     char path[200];
     sysMutexLock(g_reg_mutex, 0);
     uint32_t rc = 2u;
+    int dirty = 0;
     if (reg_build_path(ARG(0), ARG(1), path, sizeof(path))) {
         RegEntry* e = reg_find_val(path);
         if (!e && g_reg_count < 256) {
             e = &g_reg_vals[g_reg_count++];
             snprintf(e->path, sizeof(e->path), "%s", path);
+            dirty = 1;
         }
         if (e) {
             uint32_t sz = ARG(5);
             if (sz > sizeof(e->data)) sz = (uint32_t)sizeof(e->data);
-            e->type = ARG(3);
+            uint32_t type = ARG(3);
+            uint32_t data_g = ARG(4);
+            if (e->type != type || e->size != sz) dirty = 1;
+            if (data_g && sz > 0u && usm_guest_ptr_valid(data_g, sz)) {
+                const uint8_t* src = (const uint8_t*)RC_H(data_g);
+                if (e->size != sz || memcmp(e->data, src, sz) != 0) dirty = 1;
+                memcpy(e->data, src, sz);
+            }
+            e->type = type;
             e->size = sz;
-            if (ARG(4) && sz > 0u) memcpy(e->data, RC_H(ARG(4)), sz);
             rc = 0u;
         }
+    }
+    if (dirty) {
+        reg_save_locked();
     }
     sysMutexUnlock(g_reg_mutex);
     c->eax = rc;

@@ -16,16 +16,21 @@
  */
 
 #include <io/pad.h>
+#include <ppu-lv2.h>
+#include <sys/file.h>
 #include <sys/mutex.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "recomp/rt.h"
+#include "shims/dinput_ds3.h"
 #include "telemetry.h"
 
 extern volatile int g_usm_xmb_open;
@@ -187,9 +192,16 @@ extern uint32_t win32_shim_new(const char* name, usm_shim_fn fn, int pops);
 #define DI_MAX_PADS               7u
 #define DI_MAX_AXES               8u
 #define DI_MAX_BUTTONS            16u
+#define DI_MAX_KEYS               256u
+#define DI_MAX_MOUSE_BTNS         4u
 #define DI_MAX_EFFECTS            32u
 #define DI_EVENT_RING_CAP         64u
 #define DS3_READ_ERR_THRESHOLD    8u    /* consecutive ioPadGetData errors -> neutral + rumble off */
+#define DS3_POLL_CACHE_US         2000ull /* reuse hardware poll snapshot within 2 ms */
+#define DS3_TRIG_PRESS_THRESH     80u   /* ~31% travel to press digital L2/R2 */
+#define DS3_TRIG_RELEASE_THRESH   56u   /* hysteresis release threshold (~22%) */
+#define DS3_SETTINGS_PATH         "/dev_hdd0/game/USM000001/USRDIR/settings.ini"
+#define VPAD_OVERRIDE_AXES_BIT    0x00010000u
 
 /* ---- GUID representation ---- */
 typedef struct DiGuid {
@@ -278,7 +290,10 @@ struct DiEffectObj {
     uint32_t     trigger_button;
     uint32_t     trigger_repeat;
     uint32_t     start_delay;
-    int32_t      magnitude;       /* 0..10000 */
+    uint32_t     iterations;
+    int32_t      magnitude;       /* -10000..10000 */
+    int32_t      ramp_start;
+    int32_t      ramp_end;
     uint32_t     period_us;
     uint64_t     start_time_us;
     int          playing;
@@ -306,6 +321,8 @@ struct DiDeviceObj {
     uint32_t        axis_saturation[DI_MAX_AXES];  /* 0..10000 */
     uint32_t        effect_handles[DI_MAX_EFFECTS];
     uint8_t         prev_buttons[DI_MAX_BUTTONS];
+    uint8_t         prev_keys[DI_MAX_KEYS];
+    uint8_t         prev_mbtns[DI_MAX_MOUSE_BTNS];
     uint32_t        prev_pov;
     DiBufferedEvent ring[DI_EVENT_RING_CAP];
     uint32_t        ring_head;
@@ -322,6 +339,10 @@ typedef struct Ds3Config {
     float deadzone;            /* [0.00f .. 0.45f], default 0.12f */
     int   rumble_enabled;      /* 0 or 1, default 1 */
     float rumble_scale;        /* [0.00f .. 1.00f], default 1.0f */
+    int   trigger_mode;        /* Ds3TriggerMode, default DS3_TRIG_BOTH */
+    int   swap_confirm;        /* 0: X=Jump/O=Wall, 1: O=Jump/X=Wall */
+    int   dpad_moves_stick;    /* 1: D-Pad falls back onto Left Stick when centered */
+    int   overlay_available;   /* 1 only when overlay_menu UI is registered */
     int   overlay_capture;     /* 1 while overlay menu owns controller */
     int   overlay_toggle_latched;
 } Ds3Config;
@@ -331,10 +352,15 @@ typedef struct Ds3HwState {
     int         mtx_ready;
     int         pad_inited;
     int         shims_registered;
+    int         settings_loaded;
     int         active_port;
     int         connected;
     int         press_mode_set[DI_MAX_PADS];
     padData     last_data;
+    uint64_t    last_poll_us;
+    int         last_vpad_on;
+    int         l2_latched;
+    int         r2_latched;
     int         prev_combo_held;
     int         prev_hud_combo_held;
     uint32_t    connected_mask;
@@ -345,25 +371,31 @@ typedef struct Ds3HwState {
     int         pad_read_fault;     /* set after persistent read errors: neutral + no rumble */
     int         pad_init_fail_logged;
     uint32_t    combo_toggles;
+    uint32_t    last_gamepad_handle;
     uint8_t     cur_small_motor;
     uint8_t     cur_large_motor;
     int         rumble_override_active;
     uint8_t     rumble_override_small;
     uint8_t     rumble_override_large;
+    uint64_t    rumble_test_end_us;
     uint32_t    vtbl_di8;
     uint32_t    vtbl_dev8;
     uint32_t    vtbl_eff;
 } Ds3HwState;
 
 static Ds3Config g_cfg = {
-    0,      /* invert_right_x */
-    0,      /* invert_right_y */
-    1.0f,   /* right_sensitivity */
-    0.12f,  /* deadzone */
-    1,      /* rumble_enabled */
-    1.0f,   /* rumble_scale */
-    0,      /* overlay_capture */
-    0       /* overlay_toggle_latched */
+    0,              /* invert_right_x */
+    0,              /* invert_right_y */
+    1.0f,           /* right_sensitivity */
+    0.12f,          /* deadzone */
+    1,              /* rumble_enabled */
+    1.0f,           /* rumble_scale */
+    DS3_TRIG_BOTH,  /* trigger_mode */
+    0,              /* swap_confirm */
+    1,              /* dpad_moves_stick */
+    0,              /* overlay_available (enabled by overlay_menu_init) */
+    0,              /* overlay_capture */
+    0               /* overlay_toggle_latched */
 };
 
 static Ds3HwState g_ds3;
@@ -372,9 +404,10 @@ static Ds3HwState g_ds3;
 static void ds3_hw_ensure_init(void);
 static void ds3_lock(void);
 static void ds3_unlock(void);
-static void ds3_poll_locked(void);
+static void ds3_poll_locked(int force);
 static void ds3_apply_rumble_locked(uint8_t small_m, uint8_t large_m);
 static void di_dev_update_rumble_locked(DiDeviceObj* dev);
+static void ds3_refresh_active_rumble_locked(void);
 
 /* ---- Utility: stdcall argument / return helpers ---- */
 static inline uint32_t di_arg(const Ctx* c, uint32_t idx) {
@@ -598,7 +631,8 @@ static int ds3_mtx_ensure(void) {
             return __atomic_load_n(&g_ds3.mtx_ready, __ATOMIC_ACQUIRE);
         }
         if (__atomic_load_n(&g_ds3.mtx_ready, __ATOMIC_ACQUIRE)) return 1;
-        /* Another thread is creating the mutex right now; spin until it is done. */
+        /* Another thread is creating the mutex right now; yield briefly. */
+        usleep(100);
     }
 }
 
@@ -700,10 +734,31 @@ static void ds3_apply_rumble_locked(uint8_t small_m, uint8_t large_m) {
     g_ds3.cur_large_motor = want_large;
 }
 
-static void ds3_poll_locked(void) {
+static void ds3_poll_locked(int force) {
     if (!g_ds3.pad_inited) {
         return;
     }
+
+    uint64_t now_us = di_now_us();
+    int vpad_on = (__atomic_load_n(&g_usm_pine_vpad.magic, __ATOMIC_ACQUIRE) == 0x56504144u) ? 1 : 0;
+
+    /* End timed rumble test automatically even during cached polls. */
+    if (g_ds3.rumble_test_end_us != 0ull && now_us >= g_ds3.rumble_test_end_us) {
+        g_ds3.rumble_test_end_us = 0ull;
+        g_ds3.rumble_override_active = 0;
+        g_ds3.rumble_override_small  = 0u;
+        g_ds3.rumble_override_large  = 0u;
+        ds3_refresh_active_rumble_locked();
+    }
+
+    /* Rate-limit LV2/Bluetooth polling: multiple DirectInput reads per frame
+     * share one coherent snapshot and evaluate edge combos at most once. */
+    if (!force && vpad_on == g_ds3.last_vpad_on && g_ds3.last_poll_us != 0ull &&
+        now_us >= g_ds3.last_poll_us && (now_us - g_ds3.last_poll_us) < DS3_POLL_CACHE_US) {
+        return;
+    }
+    g_ds3.last_poll_us = now_us;
+    g_ds3.last_vpad_on = vpad_on;
 
     padInfo2 info2;
     memset(&info2, 0, sizeof(info2));
@@ -711,6 +766,8 @@ static void ds3_poll_locked(void) {
         g_ds3.connected = 0;
         g_ds3.pad_read_fault = 0;
         g_ds3.consec_err_polls = 0;
+        g_ds3.l2_latched = 0;
+        g_ds3.r2_latched = 0;
         ds3_zero_motors_locked();
         ds3_reset_pad_neutral(&g_ds3.last_data);
         return;
@@ -740,13 +797,14 @@ static void ds3_poll_locked(void) {
     g_ds3.connected_mask = mask;
     g_ds3.poll_count++;
 
-    int vpad_on = (__atomic_load_n(&g_usm_pine_vpad.magic, __ATOMIC_ACQUIRE) == 0x56504144u) ? 1 : 0;
     if (chosen < 0 && !vpad_on) {
         g_ds3.connected   = 0;
         ds3_zero_motors_locked();
         g_ds3.active_port = -1;
         g_ds3.pad_read_fault = 0;
         g_ds3.consec_err_polls = 0;
+        g_ds3.l2_latched = 0;
+        g_ds3.r2_latched = 0;
         g_ds3.prev_combo_held = 0;
         g_ds3.prev_hud_combo_held = 0;
         ds3_reset_pad_neutral(&g_ds3.last_data);
@@ -759,6 +817,8 @@ static void ds3_poll_locked(void) {
     if (__atomic_load_n(&g_usm_xmb_open, __ATOMIC_ACQUIRE)) {
         ds3_apply_rumble_locked(0u, 0u);
         ds3_reset_pad_neutral(&g_ds3.last_data);
+        g_ds3.l2_latched = 0;
+        g_ds3.r2_latched = 0;
         return;
     }
 
@@ -784,6 +844,8 @@ static void ds3_poll_locked(void) {
                 /* Persistent read errors: stop showing stale buttons/sticks and
                  * release the motors instead of freezing the last input forever. */
                 g_ds3.pad_read_fault = 1;
+                g_ds3.l2_latched = 0;
+                g_ds3.r2_latched = 0;
                 ds3_reset_pad_neutral(&g_ds3.last_data);
                 ds3_apply_rumble_locked(0u, 0u);
             }
@@ -813,30 +875,55 @@ static void ds3_poll_locked(void) {
         if (bm & 0x0100u) vp->BTN_RIGHT    = 1;
         if (bm & 0x0200u) vp->BTN_L1       = 1;
         if (bm & 0x0400u) vp->BTN_R1       = 1;
-        if (bm & 0x0800u) vp->BTN_L2       = 1;
-        if (bm & 0x1000u) vp->BTN_R2       = 1;
+        if (bm & 0x0800u) { vp->BTN_L2     = 1; vp->PRE_L2       = 255; }
+        if (bm & 0x1000u) { vp->BTN_R2     = 1; vp->PRE_R2       = 255; }
         if (bm & 0x2000u) vp->BTN_SELECT   = 1;
-        if (lx != 128u) vp->ANA_L_H = lx;
-        if (ly != 128u) vp->ANA_L_V = ly;
-        if (rx != 128u) vp->ANA_R_H = rx;
-        if (ry != 128u) vp->ANA_R_V = ry;
+        if (bm & 0x4000u) vp->BTN_L3       = 1;
+        if (bm & 0x8000u) vp->BTN_R3       = 1;
+        if (chosen < 0 || (bm & VPAD_OVERRIDE_AXES_BIT)) {
+            vp->ANA_L_H = lx;
+            vp->ANA_L_V = ly;
+            vp->ANA_R_H = rx;
+            vp->ANA_R_V = ry;
+        } else {
+            if (lx != 128u) vp->ANA_L_H = lx;
+            if (ly != 128u) vp->ANA_L_V = ly;
+            if (rx != 128u) vp->ANA_R_H = rx;
+            if (ry != 128u) vp->ANA_R_V = ry;
+        }
     }
 
-    /* Overlay menu toggle combo: (L3 + R3) OR (SELECT + START), edge-triggered. */
+    /* Update analog trigger hysteresis latches for crisp digital presses. */
     const padData* pd = &g_ds3.last_data;
-    int combo_now = ((pd->BTN_L3 && pd->BTN_R3) || (pd->BTN_SELECT && pd->BTN_START)) ? 1 : 0;
+    uint32_t pl2 = (pd->PRE_L2 > 255u) ? 255u : pd->PRE_L2;
+    uint32_t pr2 = (pd->PRE_R2 > 255u) ? 255u : pd->PRE_R2;
+    if (pd->BTN_L2) g_ds3.l2_latched = 1;
+    else if (pl2 >= DS3_TRIG_PRESS_THRESH) g_ds3.l2_latched = 1;
+    else if (pl2 <= DS3_TRIG_RELEASE_THRESH) g_ds3.l2_latched = 0;
+
+    if (pd->BTN_R2) g_ds3.r2_latched = 1;
+    else if (pr2 >= DS3_TRIG_PRESS_THRESH) g_ds3.r2_latched = 1;
+    else if (pr2 <= DS3_TRIG_RELEASE_THRESH) g_ds3.r2_latched = 0;
+
+    /* Non-overlapping overlay menu toggle: (L3+R3 without SELECT) or (SELECT+START without L3).
+     * Never captures input if no overlay UI has registered itself. */
+    int combo_now = (g_cfg.overlay_available &&
+                     ((pd->BTN_L3 && pd->BTN_R3 && !pd->BTN_SELECT) ||
+                      (pd->BTN_SELECT && pd->BTN_START && !pd->BTN_L3))) ? 1 : 0;
     if (combo_now && !g_ds3.prev_combo_held) {
         g_cfg.overlay_capture        = !g_cfg.overlay_capture;
         g_cfg.overlay_toggle_latched = 1;
         g_ds3.combo_toggles++;
         if (g_cfg.overlay_capture) {
             ds3_apply_rumble_locked(0u, 0u);
+        } else {
+            ds3_refresh_active_rumble_locked();
         }
     }
     g_ds3.prev_combo_held = combo_now;
 
-    /* Non-capturing Debug Telemetry HUD toggle: SELECT + L3, edge-triggered. */
-    int hud_combo_now = (pd->BTN_SELECT && pd->BTN_L3) ? 1 : 0;
+    /* Non-capturing Debug Telemetry HUD toggle: SELECT + L3 (without R3 or START). */
+    int hud_combo_now = (pd->BTN_SELECT && pd->BTN_L3 && !pd->BTN_R3 && !pd->BTN_START) ? 1 : 0;
     if (hud_combo_now && !g_ds3.prev_hud_combo_held) {
         telemetry_toggle_hud();
         rc_log("[dinput] Debug Telemetry HUD -> %s\n",
@@ -852,19 +939,21 @@ static float di_clampf(float v, float lo, float hi) {
     return v;
 }
 
-static float di_apply_deadzone(float v, float dz, float sat) {
-    float av = fabsf(v);
+static void di_apply_radial_deadzone(float x, float y, float dz, float sat,
+                                     float* out_x, float* out_y) {
     if (dz < 0.0f) dz = 0.0f;
     if (dz > 0.90f) dz = 0.90f;
     if (sat <= dz + 0.01f) sat = 1.0f;
-    if (av <= dz) {
-        return 0.0f;
+    float mag = sqrtf(x * x + y * y);
+    if (mag <= dz || mag < 1e-6f) {
+        *out_x = 0.0f;
+        *out_y = 0.0f;
+        return;
     }
-    if (av >= sat) {
-        return (v < 0.0f) ? -1.0f : 1.0f;
-    }
-    float scaled = (av - dz) / (sat - dz);
-    return (v < 0.0f) ? -scaled : scaled;
+    float scaled = (mag >= sat) ? 1.0f : ((mag - dz) / (sat - dz));
+    float inv = scaled / mag;
+    *out_x = di_clampf(x * inv, -1.0f, 1.0f);
+    *out_y = di_clampf(y * inv, -1.0f, 1.0f);
 }
 
 static int32_t di_map_signed_to_range(float norm, int32_t lmin, int32_t lmax) {
@@ -914,25 +1003,70 @@ static uint32_t di_dpad_to_pov(const padData* pd) {
 }
 
 static void di_extract_buttons(const padData* pd, uint8_t out[DI_MAX_BUTTONS]) {
-    uint8_t pre_l2 = (pd->PRE_L2 > 255u) ? 255u : (uint8_t)pd->PRE_L2;
-    uint8_t pre_r2 = (pd->PRE_R2 > 255u) ? 255u : (uint8_t)pd->PRE_R2;
+    int l1 = pd->BTN_L1 ? 1 : 0;
+    int r1 = pd->BTN_R1 ? 1 : 0;
+    int l2 = g_ds3.l2_latched ? 1 : 0;
+    int r2 = g_ds3.r2_latched ? 1 : 0;
 
-    out[0]  = pd->BTN_CROSS    ? 0x80u : 0x00u;
-    out[1]  = pd->BTN_CIRCLE   ? 0x80u : 0x00u;
-    out[2]  = pd->BTN_SQUARE   ? 0x80u : 0x00u;
-    out[3]  = pd->BTN_TRIANGLE ? 0x80u : 0x00u;
-    out[4]  = pd->BTN_L1       ? 0x80u : 0x00u;
-    out[5]  = pd->BTN_R1       ? 0x80u : 0x00u;
-    out[6]  = (pd->BTN_L2 || pre_l2 >= 32u) ? 0x80u : 0x00u;
-    out[7]  = (pd->BTN_R2 || pre_r2 >= 32u) ? 0x80u : 0x00u;
-    out[8]  = pd->BTN_SELECT   ? 0x80u : 0x00u;
-    out[9]  = pd->BTN_START    ? 0x80u : 0x00u;
-    out[10] = pd->BTN_L3       ? 0x80u : 0x00u;
-    out[11] = pd->BTN_R3       ? 0x80u : 0x00u;
-    out[12] = pd->BTN_UP       ? 0x80u : 0x00u;
-    out[13] = pd->BTN_RIGHT    ? 0x80u : 0x00u;
-    out[14] = pd->BTN_DOWN     ? 0x80u : 0x00u;
-    out[15] = pd->BTN_LEFT     ? 0x80u : 0x00u;
+    int cross  = pd->BTN_CROSS ? 1 : 0;
+    int circle = pd->BTN_CIRCLE ? 1 : 0;
+    int btn_jump = g_cfg.swap_confirm ? circle : cross;
+    int btn_wall = g_cfg.swap_confirm ? cross  : circle;
+
+    int b5 = l1, b6 = r1, b7 = l2, b8 = r2;
+    if (g_cfg.trigger_mode == DS3_TRIG_BOTH) {
+        b5 = (l1 || l2) ? 1 : 0;
+        b6 = (r1 || r2) ? 1 : 0;
+        b7 = l2;
+        b8 = r2;
+    } else if (g_cfg.trigger_mode == DS3_TRIG_TRIGGERS_SWAP) {
+        b5 = l2;
+        b6 = r2;
+        b7 = l1;
+        b8 = r1;
+    }
+
+    out[0]  = btn_jump         ? 0x80u : 0x00u; /* Button 1 (0x15): Jump */
+    out[1]  = btn_wall         ? 0x80u : 0x00u; /* Button 2 (0x16): StickToWalls */
+    out[2]  = pd->BTN_SQUARE   ? 0x80u : 0x00u; /* Button 3 (0x17): Punch */
+    out[3]  = pd->BTN_TRIANGLE ? 0x80u : 0x00u; /* Button 4 (0x18): Kick */
+    out[4]  = b5               ? 0x80u : 0x00u; /* Button 5 (0x19): Web Zip (BlackButton3) */
+    out[5]  = b6               ? 0x80u : 0x00u; /* Button 6 (0x1a): Web Swing (ThrowWeb3) */
+    out[6]  = b7               ? 0x80u : 0x00u; /* Button 7 (0x1b): L2 / secondary */
+    out[7]  = b8               ? 0x80u : 0x00u; /* Button 8 (0x1c): R2 / secondary */
+    out[8]  = pd->BTN_SELECT   ? 0x80u : 0x00u; /* Button 9 (0x1d): Map (BackButton3) */
+    out[9]  = pd->BTN_START    ? 0x80u : 0x00u; /* Button 10 (0x1e): Pause (Pause3) */
+    out[10] = pd->BTN_L3       ? 0x80u : 0x00u; /* Button 11 (0x1f): L3 */
+    out[11] = pd->BTN_R3       ? 0x80u : 0x00u; /* Button 12 (0x20): Center Camera (CameraCenter3) */
+    out[12] = pd->BTN_UP       ? 0x80u : 0x00u; /* Button 13 (0x21): D-Pad Up */
+    out[13] = pd->BTN_RIGHT    ? 0x80u : 0x00u; /* Button 14 (0x22): D-Pad Right */
+    out[14] = pd->BTN_DOWN     ? 0x80u : 0x00u; /* Button 15 (0x23): D-Pad Down */
+    out[15] = pd->BTN_LEFT     ? 0x80u : 0x00u; /* Button 16 (0x24): D-Pad Left */
+}
+
+static void di_extract_keyboard(const padData* pd, uint8_t out[DI_MAX_KEYS]) {
+    memset(out, 0, DI_MAX_KEYS);
+    int confirm_btn = g_cfg.swap_confirm ? pd->BTN_CIRCLE : pd->BTN_CROSS;
+    int back_btn    = g_cfg.swap_confirm ? pd->BTN_CROSS  : pd->BTN_CIRCLE;
+
+    if (pd->BTN_UP    || pd->ANA_L_V < 64u)  out[0xC8u] = 0x80u; /* DIK_UP */
+    if (pd->BTN_DOWN  || pd->ANA_L_V > 192u) out[0xD0u] = 0x80u; /* DIK_DOWN */
+    if (pd->BTN_LEFT  || pd->ANA_L_H < 64u)  out[0xCBu] = 0x80u; /* DIK_LEFT */
+    if (pd->BTN_RIGHT || pd->ANA_L_H > 192u) out[0xCDu] = 0x80u; /* DIK_RIGHT */
+    if (confirm_btn)                         out[0x1Cu] = 0x80u; /* DIK_RETURN */
+    if (pd->BTN_START)                       out[0x01u] = 0x80u; /* DIK_ESCAPE (Pause) */
+    if (back_btn || pd->BTN_TRIANGLE)        out[0x0Eu] = 0x80u; /* DIK_BACK (Menu Cancel) */
+    if (pd->BTN_SELECT)                      out[0x32u] = 0x80u; /* DIK_M (Map) */
+}
+
+static void di_extract_mouse(const padData* pd, uint8_t out[DI_MAX_MOUSE_BTNS]) {
+    memset(out, 0, DI_MAX_MOUSE_BTNS);
+    /* QTEs alternate left/right click; map to the primary shoulder pair so
+     * they never clash with Square/Triangle punch/kick. */
+    int qte_l = (g_cfg.trigger_mode == DS3_TRIG_TRIGGERS_SWAP) ? g_ds3.l2_latched : (pd->BTN_L1 ? 1 : 0);
+    int qte_r = (g_cfg.trigger_mode == DS3_TRIG_TRIGGERS_SWAP) ? g_ds3.r2_latched : (pd->BTN_R1 ? 1 : 0);
+    out[0] = qte_l ? 0x80u : 0x00u; /* DIMOFS_BUTTON0 (Left Click) */
+    out[1] = qte_r ? 0x80u : 0x00u; /* DIMOFS_BUTTON1 (Right Click) */
 }
 
 static void di_push_event(DiDeviceObj* dev, uint32_t ofs, uint32_t data) {
@@ -954,35 +1088,67 @@ static void di_push_event(DiDeviceObj* dev, uint32_t ofs, uint32_t data) {
 }
 
 static void di_dev_sample_events_locked(DiDeviceObj* dev) {
-    if (dev->dev_kind != DI_DEV_GAMEPAD || dev->buffer_size == 0u) {
+    if (dev->buffer_size == 0u) {
         return;
     }
-    uint8_t cur_btns[DI_MAX_BUTTONS];
-    uint32_t cur_pov;
+    int neutral = (!g_ds3.connected || g_cfg.overlay_capture) ? 1 : 0;
 
-    if (!g_ds3.connected || g_cfg.overlay_capture) {
-        memset(cur_btns, 0, sizeof(cur_btns));
-        cur_pov = 0xFFFFFFFFu;
-    } else {
-        di_extract_buttons(&g_ds3.last_data, cur_btns);
-        cur_pov = di_dpad_to_pov(&g_ds3.last_data);
-    }
-
-    for (uint32_t i = 0u; i < DI_MAX_BUTTONS; i++) {
-        if (cur_btns[i] != dev->prev_buttons[i]) {
-            dev->prev_buttons[i] = cur_btns[i];
-            di_push_event(dev, DIJOFS_BUTTON0 + i, (uint32_t)cur_btns[i]);
+    if (dev->dev_kind == DI_DEV_GAMEPAD) {
+        uint8_t cur_btns[DI_MAX_BUTTONS];
+        uint32_t cur_pov;
+        if (neutral) {
+            memset(cur_btns, 0, sizeof(cur_btns));
+            cur_pov = 0xFFFFFFFFu;
+        } else {
+            di_extract_buttons(&g_ds3.last_data, cur_btns);
+            cur_pov = di_dpad_to_pov(&g_ds3.last_data);
         }
-    }
-    if (cur_pov != dev->prev_pov) {
-        dev->prev_pov = cur_pov;
-        di_push_event(dev, DIJOFS_POV0, cur_pov);
+        for (uint32_t i = 0u; i < DI_MAX_BUTTONS; i++) {
+            if (cur_btns[i] != dev->prev_buttons[i]) {
+                dev->prev_buttons[i] = cur_btns[i];
+                di_push_event(dev, DIJOFS_BUTTON0 + i, (uint32_t)cur_btns[i]);
+            }
+        }
+        if (cur_pov != dev->prev_pov) {
+            dev->prev_pov = cur_pov;
+            di_push_event(dev, DIJOFS_POV0, cur_pov);
+        }
+    } else if (dev->dev_kind == DI_DEV_KEYBOARD) {
+        uint8_t cur_keys[DI_MAX_KEYS];
+        if (neutral) {
+            memset(cur_keys, 0, sizeof(cur_keys));
+        } else {
+            di_extract_keyboard(&g_ds3.last_data, cur_keys);
+        }
+        for (uint32_t k = 0u; k < DI_MAX_KEYS; k++) {
+            if (cur_keys[k] != dev->prev_keys[k]) {
+                dev->prev_keys[k] = cur_keys[k];
+                di_push_event(dev, k, (uint32_t)cur_keys[k]);
+            }
+        }
+    } else if (dev->dev_kind == DI_DEV_MOUSE) {
+        uint8_t cur_mb[DI_MAX_MOUSE_BTNS];
+        if (neutral) {
+            memset(cur_mb, 0, sizeof(cur_mb));
+        } else {
+            di_extract_mouse(&g_ds3.last_data, cur_mb);
+        }
+        for (uint32_t b = 0u; b < DI_MAX_MOUSE_BTNS; b++) {
+            if (cur_mb[b] != dev->prev_mbtns[b]) {
+                dev->prev_mbtns[b] = cur_mb[b];
+                di_push_event(dev, DIMOFS_BUTTON0 + b, (uint32_t)cur_mb[b]);
+            }
+        }
     }
 }
 
 /* ---- Force Feedback -> DualShock 3 Rumble mixing ---- */
 static void di_dev_update_rumble_locked(DiDeviceObj* dev) {
     if (!dev || dev->dev_kind != DI_DEV_GAMEPAD) {
+        return;
+    }
+    if (g_ds3.rumble_override_active) {
+        ds3_apply_rumble_locked(g_ds3.rumble_override_small, g_ds3.rumble_override_large);
         return;
     }
     if (!dev->acquired || !dev->ff_actuators_on || dev->ff_paused ||
@@ -1005,15 +1171,44 @@ static void di_dev_update_rumble_locked(DiDeviceObj* dev) {
         }
         if (!eff->playing) continue;
 
+        uint64_t raw_elapsed = (now >= eff->start_time_us) ? (now - eff->start_time_us) : 0ull;
+        if (raw_elapsed < (uint64_t)eff->start_delay) {
+            continue;
+        }
+        uint64_t elapsed = raw_elapsed - (uint64_t)eff->start_delay;
+
+        uint64_t eff_dur = (uint64_t)eff->duration_us;
+        uint64_t total_dur = 0ull;
         if (eff->duration_us != DI_INFINITE) {
-            uint64_t elapsed = (now >= eff->start_time_us) ? (now - eff->start_time_us) : 0ull;
-            if (elapsed >= (uint64_t)eff->duration_us) {
+            uint64_t iters = (eff->iterations == 0u) ? 1ull : (uint64_t)eff->iterations;
+            if (eff->iterations == DI_INFINITE) {
+                total_dur = UINT64_MAX;
+            } else {
+                total_dur = (eff_dur > UINT64_MAX / iters) ? UINT64_MAX : (eff_dur * iters);
+            }
+            if (elapsed >= total_dur) {
                 eff->playing = 0;
                 continue;
             }
         }
 
-        float mag   = (float)abs(eff->magnitude) / 10000.0f;
+        int64_t abs_mag = (int64_t)eff->magnitude;
+        if (abs_mag < 0) abs_mag = -abs_mag;
+        if (eff->eff_type == DIEFT_RAMPFORCE && eff_dur > 0ull && eff->duration_us != DI_INFINITE) {
+            uint64_t pos_us = elapsed % eff_dur;
+            float t = (float)pos_us / (float)eff_dur;
+            float cur = (float)eff->ramp_start + ((float)eff->ramp_end - (float)eff->ramp_start) * t;
+            abs_mag = (int64_t)fabsf(cur);
+        }
+        if (abs_mag > 10000) abs_mag = 10000;
+
+        float mag = (float)abs_mag / 10000.0f;
+        if (eff->is_periodic && eff->period_us > 0u) {
+            float phase = (float)(elapsed % (uint64_t)eff->period_us) / (float)eff->period_us;
+            float wave = fabsf(sinf(phase * 6.2831853f));
+            mag *= (0.35f + 0.65f * wave);
+        }
+
         float egain = (float)eff->gain / 10000.0f;
         float dgain = (float)dev->ff_gain / 10000.0f;
         float total = di_clampf(mag * egain * dgain * g_cfg.rumble_scale, 0.0f, 1.0f);
@@ -1031,6 +1226,18 @@ static void di_dev_update_rumble_locked(DiDeviceObj* dev) {
     uint8_t large_u8 = (uint8_t)lrint((double)max_large * 255.0);
     uint8_t small_u8 = (max_small >= 0.15f) ? 1u : 0u;
     ds3_apply_rumble_locked(small_u8, large_u8);
+}
+
+static void ds3_refresh_active_rumble_locked(void) {
+    if (g_ds3.last_gamepad_handle) {
+        DiDeviceObj* dev = (DiDeviceObj*)handle_get(g_ds3.last_gamepad_handle, USM_HANDLE_DINPUT);
+        if (dev && dev->base.kind == DI_OBJ_DEVICE && dev->dev_kind == DI_DEV_GAMEPAD) {
+            di_dev_update_rumble_locked(dev);
+            return;
+        }
+        g_ds3.last_gamepad_handle = 0u;
+    }
+    ds3_apply_rumble_locked(0u, 0u);
 }
 
 /* ---- DirectInput structure serializers (Little-Endian guest RAM) ---- */
@@ -1148,9 +1355,9 @@ static int di_axis_index_from_prop(uint32_t dwObj, uint32_t dwHow) {
  * ============================================================================ */
 
 static void di_eff_parse_params(DiEffectObj* eff, uint32_t lpeff, uint32_t flags) {
-    if (!lpeff) return;
+    if (!lpeff || !usm_guest_ptr_valid(lpeff, 52u)) return;
     uint32_t sz = LD32(lpeff + 0x00u);
-    if (sz < 52u) return;
+    if (sz < 52u || !usm_guest_ptr_valid(lpeff, sz)) return;
 
     eff->flags = LD32(lpeff + 0x04u);
     if (flags & DIEP_DURATION) {
@@ -1172,13 +1379,17 @@ static void di_eff_parse_params(DiEffectObj* eff, uint32_t lpeff, uint32_t flags
     if ((flags & DIEP_TYPESPECIFICPARAMS) != 0u) {
         uint32_t cb_spec  = LD32(lpeff + 0x2Cu);
         uint32_t ptr_spec = LD32(lpeff + 0x30u);
-        if (ptr_spec && cb_spec >= 4u) {
+        if (ptr_spec && cb_spec >= 4u && usm_guest_ptr_valid(ptr_spec, cb_spec)) {
             if (eff->eff_type == DIEFT_CONSTANTFORCE) {
                 eff->magnitude = (int32_t)LD32(ptr_spec + 0x00u);
             } else if (eff->eff_type == DIEFT_RAMPFORCE && cb_spec >= 8u) {
                 int32_t s = (int32_t)LD32(ptr_spec + 0x00u);
                 int32_t e = (int32_t)LD32(ptr_spec + 0x04u);
-                eff->magnitude = (abs(s) > abs(e)) ? s : e;
+                eff->ramp_start = s;
+                eff->ramp_end   = e;
+                int64_t as = (s < 0) ? -(int64_t)s : (int64_t)s;
+                int64_t ae = (e < 0) ? -(int64_t)e : (int64_t)e;
+                eff->magnitude = (as > ae) ? s : e;
             } else if (eff->eff_type == DIEFT_PERIODIC && cb_spec >= 16u) {
                 eff->magnitude = (int32_t)LD32(ptr_spec + 0x00u);
                 eff->period_us = LD32(ptr_spec + 0x0Cu);
@@ -1199,7 +1410,7 @@ static void shim_eff_QueryInterface(Ctx* restrict c) {
     uint32_t ppvOut = di_arg(c, 2u);
     DiEffectObj* eff = (DiEffectObj*)di_get_obj(self, DI_OBJ_EFFECT);
     if (!eff) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
-    if (!ppvOut) { di_ret(c, DI_E_POINTER, 3u); return; }
+    if (!ppvOut || !usm_guest_ptr_valid(ppvOut, 4u)) { di_ret(c, DI_E_POINTER, 3u); return; }
     ST32(ppvOut, 0u);
     if (!riid || !usm_guest_ptr_valid(riid, 16u)) { di_ret(c, DI_E_POINTER, 3u); return; }
     DiGuid g;
@@ -1266,7 +1477,7 @@ static void shim_eff_Initialize(Ctx* restrict c) {
     DiEffectObj* eff = (DiEffectObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_EFFECT);
     uint32_t rguid = di_arg(c, 3u);
     if (!eff) { di_ret(c, DI_E_INVALIDARG, 4u); return; }
-    if (rguid) {
+    if (rguid && usm_guest_ptr_valid(rguid, 16u)) {
         di_read_guid(rguid, &eff->guid);
     }
     di_ret(c, DI_OK, 4u);
@@ -1277,7 +1488,7 @@ static void shim_eff_GetEffectGuid(Ctx* restrict c) {
     DiEffectObj* eff = (DiEffectObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_EFFECT);
     uint32_t pguid = di_arg(c, 1u);
     if (!eff) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
-    if (!pguid) { di_ret(c, DI_E_POINTER, 2u); return; }
+    if (!pguid || !usm_guest_ptr_valid(pguid, 16u)) { di_ret(c, DI_E_POINTER, 2u); return; }
     di_write_guid(pguid, &eff->guid);
     di_ret(c, DI_OK, 2u);
 }
@@ -1288,10 +1499,10 @@ static void shim_eff_GetParameters(Ctx* restrict c) {
     uint32_t peff  = di_arg(c, 1u);
     uint32_t flags = di_arg(c, 2u);
     if (!eff) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
-    if (!peff) { di_ret(c, DI_E_POINTER, 3u); return; }
+    if (!peff || !usm_guest_ptr_valid(peff, 52u)) { di_ret(c, DI_E_POINTER, 3u); return; }
 
     uint32_t sz = LD32(peff + 0x00u);
-    if (sz < 52u) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
+    if (sz < 52u || !usm_guest_ptr_valid(peff, sz)) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
 
     ST32(peff + 0x04u, eff->flags);
     if (flags & DIEP_DURATION)              ST32(peff + 0x08u, eff->duration_us);
@@ -1364,6 +1575,7 @@ static void shim_eff_Start(Ctx* restrict c) {
         }
         eff->downloaded    = 1;
         eff->playing       = 1;
+        eff->iterations    = (dwIterations == 0u) ? 1u : dwIterations;
         eff->start_time_us = di_now_us();
         di_dev_update_rumble_locked(dev);
     }
@@ -1391,7 +1603,7 @@ static void shim_eff_GetEffectStatus(Ctx* restrict c) {
     DiEffectObj* eff = (DiEffectObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_EFFECT);
     uint32_t pdwFlags = di_arg(c, 1u);
     if (!eff) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
-    if (!pdwFlags) { di_ret(c, DI_E_POINTER, 2u); return; }
+    if (!pdwFlags || !usm_guest_ptr_valid(pdwFlags, 4u)) { di_ret(c, DI_E_POINTER, 2u); return; }
 
     ds3_lock();
     DiDeviceObj* dev = (DiDeviceObj*)handle_get(eff->dev_handle, USM_HANDLE_DINPUT);
@@ -1446,7 +1658,7 @@ static void shim_dev_QueryInterface(Ctx* restrict c) {
     uint32_t ppvOut = di_arg(c, 2u);
     DiDeviceObj* dev = (DiDeviceObj*)di_get_obj(self, DI_OBJ_DEVICE);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
-    if (!ppvOut) { di_ret(c, DI_E_POINTER, 3u); return; }
+    if (!ppvOut || !usm_guest_ptr_valid(ppvOut, 4u)) { di_ret(c, DI_E_POINTER, 3u); return; }
     ST32(ppvOut, 0u);
     if (!riid || !usm_guest_ptr_valid(riid, 16u)) { di_ret(c, DI_E_POINTER, 3u); return; }
     DiGuid g;
@@ -1495,6 +1707,9 @@ static void shim_dev_Release(Ctx* restrict c) {
     }
     if (dev->dev_kind == DI_DEV_GAMEPAD) {
         dev->acquired = 0;
+        if (g_ds3.last_gamepad_handle == dev->base.handle) {
+            g_ds3.last_gamepad_handle = 0u;
+        }
         ds3_apply_rumble_locked(0u, 0u);
     }
     /* Effects created from this device are destroyed with it (otherwise their
@@ -1543,11 +1758,12 @@ static void shim_dev_GetCapabilities(Ctx* restrict c) {
     DiDeviceObj* dev = (DiDeviceObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_DEVICE);
     uint32_t lpCaps = di_arg(c, 1u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
-    if (!lpCaps) { di_ret(c, DI_E_POINTER, 2u); return; }
+    if (!lpCaps || !usm_guest_ptr_valid(lpCaps, 24u)) { di_ret(c, DI_E_POINTER, 2u); return; }
 
     uint32_t sz = LD32(lpCaps + 0x00u);
     if (sz < 24u) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
     uint32_t write_sz = (sz > 44u) ? 44u : sz;
+    if (!usm_guest_ptr_valid(lpCaps, write_sz)) { di_ret(c, DI_E_POINTER, 2u); return; }
     di_zero_guest(lpCaps, write_sz);
     ST32(lpCaps + 0x00u, sz);
 
@@ -1566,7 +1782,7 @@ static void shim_dev_GetCapabilities(Ctx* restrict c) {
     } else {
         ST32(lpCaps + 0x04u, DIDC_ATTACHED | DIDC_FORCEFEEDBACK);
         ST32(lpCaps + 0x08u, DI8DEVTYPE_GAMEPAD | DI8DEVTYPEGAMEPAD_STANDARD | DIDEVTYPE_HID);
-        ST32(lpCaps + 0x0Cu, 6u);
+        ST32(lpCaps + 0x0Cu, 8u);
         ST32(lpCaps + 0x10u, DI_MAX_BUTTONS);
         ST32(lpCaps + 0x14u, 1u);
         if (write_sz >= 44u) {
@@ -1603,17 +1819,19 @@ static void shim_dev_EnumObjects(Ctx* restrict c) {
             const char*   name;
             uint16_t      usage;
             int           ff;
-        } kAxes[6] = {
-            { &kGuidXAxis,  DIJOFS_X,  0u, "X Axis",  0x30u, 1 },
-            { &kGuidYAxis,  DIJOFS_Y,  1u, "Y Axis",  0x31u, 1 },
-            { &kGuidZAxis,  DIJOFS_Z,  2u, "Z Axis",  0x32u, 0 },
-            { &kGuidRxAxis, DIJOFS_RX, 3u, "Rx Axis", 0x33u, 0 },
-            { &kGuidRyAxis, DIJOFS_RY, 4u, "Ry Axis", 0x34u, 0 },
-            { &kGuidRzAxis, DIJOFS_RZ, 5u, "Rz Axis", 0x35u, 0 }
+        } kAxes[8] = {
+            { &kGuidXAxis,  DIJOFS_X,       0u, "X Axis",   0x30u, 1 },
+            { &kGuidYAxis,  DIJOFS_Y,       1u, "Y Axis",   0x31u, 1 },
+            { &kGuidZAxis,  DIJOFS_Z,       2u, "Z Axis",   0x32u, 0 },
+            { &kGuidRxAxis, DIJOFS_RX,      3u, "Rx Axis",  0x33u, 0 },
+            { &kGuidRyAxis, DIJOFS_RY,      4u, "Ry Axis",  0x34u, 0 },
+            { &kGuidRzAxis, DIJOFS_RZ,      5u, "Rz Axis",  0x35u, 0 },
+            { &kGuidZAxis,  DIJOFS_SLIDER0, 6u, "Slider 0", 0x36u, 0 },
+            { &kGuidZAxis,  DIJOFS_SLIDER1, 7u, "Slider 1", 0x36u, 0 }
         };
 
         if (dwFlags == DIDFT_ALL || (dwFlags & DIDFT_ABSAXIS) != 0u) {
-            for (uint32_t i = 0u; i < 6u && cont; i++) {
+            for (uint32_t i = 0u; i < 8u && cont; i++) {
                 uint32_t otype = DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE(kAxes[i].inst) |
                                  (kAxes[i].ff ? DIDFT_FFACTUATOR : 0u);
                 uint32_t oflags = DIDOI_ASPECTPOSITION | (kAxes[i].ff ? DIDOI_FFACTUATOR : 0u);
@@ -1709,9 +1927,10 @@ static void shim_dev_GetProperty(Ctx* restrict c) {
     uint32_t rguidProp = di_arg(c, 1u);
     uint32_t pdiph     = di_arg(c, 2u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
-    if (!pdiph) { di_ret(c, DI_E_POINTER, 3u); return; }
+    if (!pdiph || !usm_guest_ptr_valid(pdiph, 16u)) { di_ret(c, DI_E_POINTER, 3u); return; }
 
     uint32_t dwSize = LD32(pdiph + 0x00u);
+    if (dwSize < 16u || !usm_guest_ptr_valid(pdiph, dwSize)) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
     uint32_t dwObj  = LD32(pdiph + 0x08u);
     uint32_t dwHow  = LD32(pdiph + 0x0Cu);
     int axis_idx    = di_axis_index_from_prop(dwObj, dwHow);
@@ -1732,17 +1951,31 @@ static void shim_dev_GetProperty(Ctx* restrict c) {
             return;
         case DIPROP_RANGE:
             if (dwSize >= 24u) {
-                ST32(pdiph + 0x10u, (uint32_t)dev->axis_min[aidx]);
-                ST32(pdiph + 0x14u, (uint32_t)dev->axis_max[aidx]);
+                ds3_lock();
+                int32_t lmin = dev->axis_min[aidx];
+                int32_t lmax = dev->axis_max[aidx];
+                ds3_unlock();
+                ST32(pdiph + 0x10u, (uint32_t)lmin);
+                ST32(pdiph + 0x14u, (uint32_t)lmax);
             }
             di_ret(c, DI_OK, 3u);
             return;
         case DIPROP_DEADZONE:
-            if (dwSize >= 20u) ST32(pdiph + 0x10u, dev->axis_deadzone[aidx]);
+            if (dwSize >= 20u) {
+                ds3_lock();
+                uint32_t dz = dev->axis_deadzone[aidx];
+                ds3_unlock();
+                ST32(pdiph + 0x10u, dz);
+            }
             di_ret(c, DI_OK, 3u);
             return;
         case DIPROP_SATURATION:
-            if (dwSize >= 20u) ST32(pdiph + 0x10u, dev->axis_saturation[aidx]);
+            if (dwSize >= 20u) {
+                ds3_lock();
+                uint32_t sat = dev->axis_saturation[aidx];
+                ds3_unlock();
+                ST32(pdiph + 0x10u, sat);
+            }
             di_ret(c, DI_OK, 3u);
             return;
         case DIPROP_FFGAIN:
@@ -1794,9 +2027,10 @@ static void shim_dev_SetProperty(Ctx* restrict c) {
     uint32_t rguidProp = di_arg(c, 1u);
     uint32_t pdiph     = di_arg(c, 2u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
-    if (!pdiph) { di_ret(c, DI_E_POINTER, 3u); return; }
+    if (!pdiph || !usm_guest_ptr_valid(pdiph, 16u)) { di_ret(c, DI_E_POINTER, 3u); return; }
 
     uint32_t dwSize = LD32(pdiph + 0x00u);
+    if (dwSize < 16u || !usm_guest_ptr_valid(pdiph, dwSize)) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
     uint32_t dwObj  = LD32(pdiph + 0x08u);
     uint32_t dwHow  = LD32(pdiph + 0x0Cu);
     int axis_idx    = di_axis_index_from_prop(dwObj, dwHow);
@@ -1805,10 +2039,12 @@ static void shim_dev_SetProperty(Ctx* restrict c) {
         case DIPROP_BUFFERSIZE:
             if (dwSize >= 20u) {
                 uint32_t bs = LD32(pdiph + 0x10u);
+                ds3_lock();
                 dev->buffer_size   = (bs > DI_EVENT_RING_CAP) ? DI_EVENT_RING_CAP : bs;
                 dev->ring_head     = 0u;
                 dev->ring_count    = 0u;
                 dev->ring_overflow = 0;
+                ds3_unlock();
             }
             di_ret(c, DI_OK, 3u);
             return;
@@ -1823,6 +2059,7 @@ static void shim_dev_SetProperty(Ctx* restrict c) {
                 int32_t lmin = (int32_t)LD32(pdiph + 0x10u);
                 int32_t lmax = (int32_t)LD32(pdiph + 0x14u);
                 if (lmin < lmax) {
+                    ds3_lock();
                     if (axis_idx == -1) {
                         for (uint32_t i = 0u; i < DI_MAX_AXES; i++) {
                             dev->axis_min[i] = lmin;
@@ -1832,6 +2069,7 @@ static void shim_dev_SetProperty(Ctx* restrict c) {
                         dev->axis_min[axis_idx] = lmin;
                         dev->axis_max[axis_idx] = lmax;
                     }
+                    ds3_unlock();
                 }
             }
             di_ret(c, DI_OK, 3u);
@@ -1840,6 +2078,7 @@ static void shim_dev_SetProperty(Ctx* restrict c) {
             if (dwSize >= 20u) {
                 uint32_t dz = LD32(pdiph + 0x10u);
                 if (dz > 10000u) dz = 10000u;
+                ds3_lock();
                 if (axis_idx == -1) {
                     for (uint32_t i = 0u; i < DI_MAX_AXES; i++) {
                         dev->axis_deadzone[i] = dz;
@@ -1847,6 +2086,7 @@ static void shim_dev_SetProperty(Ctx* restrict c) {
                 } else if (axis_idx >= 0 && axis_idx < (int)DI_MAX_AXES) {
                     dev->axis_deadzone[axis_idx] = dz;
                 }
+                ds3_unlock();
             }
             di_ret(c, DI_OK, 3u);
             return;
@@ -1854,6 +2094,7 @@ static void shim_dev_SetProperty(Ctx* restrict c) {
             if (dwSize >= 20u) {
                 uint32_t sat = LD32(pdiph + 0x10u);
                 if (sat > 10000u) sat = 10000u;
+                ds3_lock();
                 if (axis_idx == -1) {
                     for (uint32_t i = 0u; i < DI_MAX_AXES; i++) {
                         dev->axis_saturation[i] = sat;
@@ -1861,6 +2102,7 @@ static void shim_dev_SetProperty(Ctx* restrict c) {
                 } else if (axis_idx >= 0 && axis_idx < (int)DI_MAX_AXES) {
                     dev->axis_saturation[axis_idx] = sat;
                 }
+                ds3_unlock();
             }
             di_ret(c, DI_OK, 3u);
             return;
@@ -1895,7 +2137,8 @@ static void shim_dev_Acquire(Ctx* restrict c) {
     ds3_lock();
     dev->acquired = 1;
     if (dev->dev_kind == DI_DEV_GAMEPAD) {
-        ds3_poll_locked();
+        g_ds3.last_gamepad_handle = dev->base.handle;
+        ds3_poll_locked(1);
         di_dev_update_rumble_locked(dev);
     }
     ds3_unlock();
@@ -1922,86 +2165,105 @@ static void shim_dev_GetDeviceState(Ctx* restrict c) {
     uint32_t lpvData = di_arg(c, 2u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
     if (!dev->acquired) { di_ret(c, DIERR_NOTACQUIRED, 3u); return; }
-    if (!lpvData || cbData == 0u) { di_ret(c, DI_E_POINTER, 3u); return; }
+    if (!lpvData || cbData == 0u || !usm_guest_ptr_valid(lpvData, cbData)) {
+        di_ret(c, DI_E_POINTER, 3u);
+        return;
+    }
 
     /* Auto-zero entire guest output buffer in Little-Endian */
     di_zero_guest(lpvData, cbData);
 
+    ds3_hw_ensure_init();
+    ds3_lock();
+    ds3_poll_locked(0);
+    di_dev_sample_events_locked(dev);
+
     if (dev->dev_kind == DI_DEV_MOUSE) {
-        /* Mouse (16/20 bytes) remains neutral on PS3. */
+        int m_active = (g_ds3.connected && !g_cfg.overlay_capture) ? 1 : 0;
+        padData m_pd = g_ds3.last_data;
+        uint8_t mbtns[DI_MAX_MOUSE_BTNS];
+        if (m_active) di_extract_mouse(&m_pd, mbtns);
+        ds3_unlock();
+
+        if (m_active && cbData > DIMOFS_BUTTON0) {
+            uint32_t max_b = cbData - DIMOFS_BUTTON0;
+            if (max_b > DI_MAX_MOUSE_BTNS) max_b = DI_MAX_MOUSE_BTNS;
+            for (uint32_t i = 0u; i < max_b; i++) {
+                ST8(lpvData + DIMOFS_BUTTON0 + i, mbtns[i]);
+            }
+        }
         di_ret(c, DI_OK, 3u);
         return;
     }
 
     if (dev->dev_kind == DI_DEV_KEYBOARD) {
-        ds3_hw_ensure_init();
-        ds3_lock();
-        ds3_poll_locked();
         int kb_active = (g_ds3.connected && !g_cfg.overlay_capture) ? 1 : 0;
         padData kb_pd = g_ds3.last_data;
+        uint8_t keys[DI_MAX_KEYS];
+        if (kb_active) di_extract_keyboard(&kb_pd, keys);
         ds3_unlock();
 
-        if (kb_active && cbData >= 256u) {
-            if (kb_pd.BTN_UP    || kb_pd.ANA_L_V < 64u)  ST8(lpvData + 0xC8u, 0x80u); /* DIK_UP */
-            if (kb_pd.BTN_DOWN  || kb_pd.ANA_L_V > 192u) ST8(lpvData + 0xD0u, 0x80u); /* DIK_DOWN */
-            if (kb_pd.BTN_LEFT  || kb_pd.ANA_L_H < 64u)  ST8(lpvData + 0xCBu, 0x80u); /* DIK_LEFT */
-            if (kb_pd.BTN_RIGHT || kb_pd.ANA_L_H > 192u) ST8(lpvData + 0xCDu, 0x80u); /* DIK_RIGHT */
-            if (kb_pd.BTN_CROSS)                         ST8(lpvData + 0x1Cu, 0x80u); /* DIK_RETURN */
-            if (kb_pd.BTN_CIRCLE || kb_pd.BTN_START)     ST8(lpvData + 0x01u, 0x80u); /* DIK_ESCAPE */
-            if (kb_pd.BTN_TRIANGLE)                      ST8(lpvData + 0x0Eu, 0x80u); /* DIK_BACK */
+        if (kb_active) {
+            uint32_t n = (cbData < DI_MAX_KEYS) ? cbData : DI_MAX_KEYS;
+            for (uint32_t k = 0u; k < n; k++) {
+                if (keys[k]) ST8(lpvData + k, keys[k]);
+            }
         }
         di_ret(c, DI_OK, 3u);
         return;
     }
 
     /* Gamepad (DIJOYSTATE = 80 bytes, DIJOYSTATE2 = 272 bytes) */
-    ds3_hw_ensure_init();
-    ds3_lock();
-    ds3_poll_locked();
-    di_dev_sample_events_locked(dev);
+    g_ds3.last_gamepad_handle = dev->base.handle;
     di_dev_update_rumble_locked(dev);
 
     int neutral = (!g_ds3.connected || g_cfg.overlay_capture) ? 1 : 0;
     padData pd = g_ds3.last_data;
     Ds3Config cfg = g_cfg;
+    int32_t  amin[DI_MAX_AXES];
+    int32_t  amax[DI_MAX_AXES];
+    uint32_t adz[DI_MAX_AXES];
+    uint32_t asat[DI_MAX_AXES];
+    memcpy(amin, dev->axis_min, sizeof(amin));
+    memcpy(amax, dev->axis_max, sizeof(amax));
+    memcpy(adz,  dev->axis_deadzone, sizeof(adz));
+    memcpy(asat, dev->axis_saturation, sizeof(asat));
+    uint8_t btns[DI_MAX_BUTTONS];
+    if (!neutral) {
+        di_extract_buttons(&pd, btns);
+    } else {
+        memset(btns, 0, sizeof(btns));
+    }
     ds3_unlock();
 
     int32_t lx, ly, lz, lrx, lry, lrz, sl0, sl1;
     uint32_t pov0;
-    uint8_t btns[DI_MAX_BUTTONS];
 
     if (neutral) {
-        lx  = di_range_center(dev->axis_min[0], dev->axis_max[0]);
-        ly  = di_range_center(dev->axis_min[1], dev->axis_max[1]);
-        lz  = di_range_center(dev->axis_min[2], dev->axis_max[2]);
-        lrx = dev->axis_min[3];
-        lry = dev->axis_min[4];
-        lrz = di_range_center(dev->axis_min[5], dev->axis_max[5]);
-        sl0 = dev->axis_min[6];
-        sl1 = dev->axis_min[7];
+        lx  = di_range_center(amin[0], amax[0]);
+        ly  = di_range_center(amin[1], amax[1]);
+        lz  = di_range_center(amin[2], amax[2]);
+        lrx = amin[3];
+        lry = amin[4];
+        lrz = di_range_center(amin[5], amax[5]);
+        sl0 = amin[6];
+        sl1 = amin[7];
         pov0 = 0xFFFFFFFFu;
-        memset(btns, 0, sizeof(btns));
     } else {
-        float dz_lx = fmaxf(cfg.deadzone, (float)dev->axis_deadzone[0] / 10000.0f);
-        float dz_ly = fmaxf(cfg.deadzone, (float)dev->axis_deadzone[1] / 10000.0f);
-        float dz_rx = fmaxf(cfg.deadzone, (float)dev->axis_deadzone[2] / 10000.0f);
-        float dz_ry = fmaxf(cfg.deadzone, (float)dev->axis_deadzone[5] / 10000.0f);
+        /* Radial deadzone per stick (use max of configured global & per-axis). */
+        float dz_l  = fmaxf(cfg.deadzone, fmaxf((float)adz[0], (float)adz[1]) / 10000.0f);
+        float sat_l = fminf((float)asat[0], (float)asat[1]) / 10000.0f;
+        float dz_r  = fmaxf(cfg.deadzone, fmaxf((float)adz[2], (float)adz[5]) / 10000.0f);
+        float sat_r = fminf((float)asat[2], (float)asat[5]) / 10000.0f;
 
-        float sat_lx = (float)dev->axis_saturation[0] / 10000.0f;
-        float sat_ly = (float)dev->axis_saturation[1] / 10000.0f;
-        float sat_rx = (float)dev->axis_saturation[2] / 10000.0f;
-        float sat_ry = (float)dev->axis_saturation[5] / 10000.0f;
-
-        /* Left stick: ANA_L_H -> lX, ANA_L_V -> lY (D-Pad fallback when centered) */
+        /* Left stick: ANA_L_H -> lX, ANA_L_V -> lY (optional D-Pad fallback when centered) */
         float raw_lx = ((float)pd.ANA_L_H - 128.0f) / 127.5f;
         float raw_ly = ((float)pd.ANA_L_V - 128.0f) / 127.5f;
-        float norm_lx = di_apply_deadzone(raw_lx, dz_lx, sat_lx);
-        float norm_ly = di_apply_deadzone(raw_ly, dz_ly, sat_ly);
-        if (norm_lx == 0.0f) {
+        float norm_lx = 0.0f, norm_ly = 0.0f;
+        di_apply_radial_deadzone(raw_lx, raw_ly, dz_l, sat_l, &norm_lx, &norm_ly);
+        if (cfg.dpad_moves_stick && norm_lx == 0.0f && norm_ly == 0.0f) {
             if (pd.BTN_LEFT && !pd.BTN_RIGHT) norm_lx = -1.0f;
             else if (pd.BTN_RIGHT && !pd.BTN_LEFT) norm_lx = 1.0f;
-        }
-        if (norm_ly == 0.0f) {
             if (pd.BTN_UP && !pd.BTN_DOWN) norm_ly = -1.0f;
             else if (pd.BTN_DOWN && !pd.BTN_UP) norm_ly = 1.0f;
         }
@@ -2009,8 +2271,8 @@ static void shim_dev_GetDeviceState(Ctx* restrict c) {
         /* Right stick: ANA_R_H -> lZ, ANA_R_V -> lRz with invert X/Y and sensitivity */
         float raw_rx = ((float)pd.ANA_R_H - 128.0f) / 127.5f;
         float raw_ry = ((float)pd.ANA_R_V - 128.0f) / 127.5f;
-        float norm_rx = di_apply_deadzone(raw_rx, dz_rx, sat_rx);
-        float norm_ry = di_apply_deadzone(raw_ry, dz_ry, sat_ry);
+        float norm_rx = 0.0f, norm_ry = 0.0f;
+        di_apply_radial_deadzone(raw_rx, raw_ry, dz_r, sat_r, &norm_rx, &norm_ry);
         if (cfg.invert_right_x) norm_rx = -norm_rx;
         if (cfg.invert_right_y) norm_ry = -norm_ry;
         norm_rx = di_clampf(norm_rx * cfg.right_sensitivity, -1.0f, 1.0f);
@@ -2022,17 +2284,16 @@ static void shim_dev_GetDeviceState(Ctx* restrict c) {
         uint8_t pre_r2 = (pd.PRE_R2 > 0u) ? (uint8_t)((pd.PRE_R2 > 255u) ? 255u : pd.PRE_R2)
                                           : (pd.BTN_R2 ? 255u : 0u);
 
-        lx  = di_map_signed_to_range(norm_lx, dev->axis_min[0], dev->axis_max[0]);
-        ly  = di_map_signed_to_range(norm_ly, dev->axis_min[1], dev->axis_max[1]);
-        lz  = di_map_signed_to_range(norm_rx, dev->axis_min[2], dev->axis_max[2]);
-        lrx = di_map_u8_to_range(pre_l2, dev->axis_min[3], dev->axis_max[3]);
-        lry = di_map_u8_to_range(pre_r2, dev->axis_min[4], dev->axis_max[4]);
-        lrz = di_map_signed_to_range(norm_ry, dev->axis_min[5], dev->axis_max[5]);
-        sl0 = di_map_u8_to_range(pre_l2, dev->axis_min[6], dev->axis_max[6]);
-        sl1 = di_map_u8_to_range(pre_r2, dev->axis_min[7], dev->axis_max[7]);
+        lx  = di_map_signed_to_range(norm_lx, amin[0], amax[0]);
+        ly  = di_map_signed_to_range(norm_ly, amin[1], amax[1]);
+        lz  = di_map_signed_to_range(norm_rx, amin[2], amax[2]);
+        lrx = di_map_u8_to_range(pre_l2, amin[3], amax[3]);
+        lry = di_map_u8_to_range(pre_r2, amin[4], amax[4]);
+        lrz = di_map_signed_to_range(norm_ry, amin[5], amax[5]);
+        sl0 = di_map_u8_to_range(pre_l2, amin[6], amax[6]);
+        sl1 = di_map_u8_to_range(pre_r2, amin[7], amax[7]);
 
         pov0 = di_dpad_to_pov(&pd);
-        di_extract_buttons(&pd, btns);
     }
 
     if (cbData >= 0x04u) ST32(lpvData + DIJOFS_X,       (uint32_t)lx);
@@ -2067,22 +2328,29 @@ static void shim_dev_GetDeviceData(Ctx* restrict c) {
     uint32_t pdwInOut    = di_arg(c, 3u);
     uint32_t dwFlags     = di_arg(c, 4u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 5u); return; }
-    if (!pdwInOut || cbObjData < 16u) { di_ret(c, DI_E_INVALIDARG, 5u); return; }
+    if (!pdwInOut || cbObjData < 16u || !usm_guest_ptr_valid(pdwInOut, 4u)) {
+        di_ret(c, DI_E_INVALIDARG, 5u);
+        return;
+    }
     if (!dev->acquired) { ST32(pdwInOut, 0u); di_ret(c, DIERR_NOTACQUIRED, 5u); return; }
 
     ds3_hw_ensure_init();
     ds3_lock();
-    if (dev->dev_kind == DI_DEV_GAMEPAD) {
-        ds3_poll_locked();
-        di_dev_sample_events_locked(dev);
-    }
+    ds3_poll_locked(0);
+    di_dev_sample_events_locked(dev);
 
     uint32_t req = LD32(pdwInOut);
     uint32_t avail = dev->ring_count;
     uint32_t count = (req < avail) ? req : avail;
     int overflow   = dev->ring_overflow;
 
-    if (rgdod != 0u) {
+    if (rgdod != 0u && count > 0u) {
+        if (!usm_guest_ptr_valid(rgdod, (uint64_t)count * (uint64_t)cbObjData)) {
+            ds3_unlock();
+            ST32(pdwInOut, 0u);
+            di_ret(c, DI_E_POINTER, 5u);
+            return;
+        }
         for (uint32_t i = 0u; i < count; i++) {
             uint32_t idx = (dev->ring_head + i) % DI_EVENT_RING_CAP;
             uint32_t dst = rgdod + i * cbObjData;
@@ -2117,7 +2385,7 @@ static void shim_dev_SetDataFormat(Ctx* restrict c) {
     DiDeviceObj* dev = (DiDeviceObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_DEVICE);
     uint32_t lpdf    = di_arg(c, 1u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
-    if (!lpdf) { di_ret(c, DI_E_POINTER, 2u); return; }
+    if (!lpdf || !usm_guest_ptr_valid(lpdf, 24u)) { di_ret(c, DI_E_POINTER, 2u); return; }
 
     uint32_t sz = LD32(lpdf + 0x00u);
     if (sz >= 24u) {
@@ -2154,22 +2422,32 @@ static void shim_dev_GetObjectInfo(Ctx* restrict c) {
     uint32_t dwObj   = di_arg(c, 2u);
     uint32_t dwHow   = di_arg(c, 3u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 4u); return; }
-    if (!pdidoi) { di_ret(c, DI_E_POINTER, 4u); return; }
+    if (!pdidoi || !usm_guest_ptr_valid(pdidoi, 24u)) { di_ret(c, DI_E_POINTER, 4u); return; }
 
     uint32_t sz = LD32(pdidoi + 0x00u);
-    if (sz < 24u) { di_ret(c, DI_E_INVALIDARG, 4u); return; }
+    if (sz < 24u || !usm_guest_ptr_valid(pdidoi, sz)) { di_ret(c, DI_E_INVALIDARG, 4u); return; }
 
     if (dev->dev_kind == DI_DEV_GAMEPAD) {
         int aidx = di_axis_index_from_prop(dwObj, dwHow);
-        if (aidx >= 0 && aidx < 6) {
-            static const DiGuid* const kG[6] = { &kGuidXAxis, &kGuidYAxis, &kGuidZAxis, &kGuidRxAxis, &kGuidRyAxis, &kGuidRzAxis };
-            static const uint32_t kO[6]      = { DIJOFS_X, DIJOFS_Y, DIJOFS_Z, DIJOFS_RX, DIJOFS_RY, DIJOFS_RZ };
-            static const char* const kN[6]   = { "X Axis", "Y Axis", "Z Axis", "Rx Axis", "Ry Axis", "Rz Axis" };
+        if (aidx >= 0 && aidx < 8) {
+            static const DiGuid* const kG[8] = {
+                &kGuidXAxis, &kGuidYAxis, &kGuidZAxis, &kGuidRxAxis,
+                &kGuidRyAxis, &kGuidRzAxis, &kGuidZAxis, &kGuidZAxis
+            };
+            static const uint32_t kO[8] = {
+                DIJOFS_X, DIJOFS_Y, DIJOFS_Z, DIJOFS_RX,
+                DIJOFS_RY, DIJOFS_RZ, DIJOFS_SLIDER0, DIJOFS_SLIDER1
+            };
+            static const char* const kN[8] = {
+                "X Axis", "Y Axis", "Z Axis", "Rx Axis",
+                "Ry Axis", "Rz Axis", "Slider 0", "Slider 1"
+            };
             int ff = (aidx < 2) ? 1 : 0;
+            uint16_t usage = (aidx < 6) ? (uint16_t)(0x30u + (uint16_t)aidx) : 0x36u;
             di_write_object_instance(pdidoi, sz, kG[aidx], kO[aidx],
                                      DIDFT_ABSAXIS | DIDFT_MAKEINSTANCE((uint32_t)aidx) | (ff ? DIDFT_FFACTUATOR : 0u),
                                      DIDOI_ASPECTPOSITION | (ff ? DIDOI_FFACTUATOR : 0u),
-                                     kN[aidx], 0x0001u, (uint16_t)(0x30u + (uint16_t)aidx),
+                                     kN[aidx], 0x0001u, usage,
                                      ff ? 10000u : 0u);
             di_ret(c, DI_OK, 4u);
             return;
@@ -2183,18 +2461,50 @@ static void shim_dev_GetObjectInfo(Ctx* restrict c) {
         }
         if (dwHow == DIPH_BYOFFSET && dwObj >= DIJOFS_BUTTON0 && dwObj < DIJOFS_BUTTON0 + DI_MAX_BUTTONS) {
             uint32_t b = dwObj - DIJOFS_BUTTON0;
+            char bname[16];
+            snprintf(bname, sizeof(bname), "Button %u", (unsigned)b);
             di_write_object_instance(pdidoi, sz, &kGuidButton, dwObj,
                                      DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(b), 0u,
-                                     "Button", 0x0009u, (uint16_t)(b + 1u), 0u);
+                                     bname, 0x0009u, (uint16_t)(b + 1u), 0u);
+            di_ret(c, DI_OK, 4u);
+            return;
+        }
+    } else if (dev->dev_kind == DI_DEV_KEYBOARD) {
+        uint32_t sc = (dwHow == DIPH_BYID) ? ((dwObj >> 8) & 0xFFu) : (dwObj & 0xFFu);
+        if (dwObj < 256u || dwHow == DIPH_BYID) {
+            char kname[16];
+            snprintf(kname, sizeof(kname), "Key %u", (unsigned)sc);
+            di_write_object_instance(pdidoi, sz, &kGuidKey, sc,
+                                     DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(sc), 0u,
+                                     kname, 0x0007u, (uint16_t)sc, 0u);
+            di_ret(c, DI_OK, 4u);
+            return;
+        }
+    } else if (dev->dev_kind == DI_DEV_MOUSE) {
+        if (dwHow == DIPH_BYOFFSET && dwObj <= DIMOFS_Z && (dwObj & 3u) == 0u) {
+            uint32_t idx = dwObj / 4u;
+            static const DiGuid* const kMG[3] = { &kGuidXAxis, &kGuidYAxis, &kGuidZAxis };
+            static const char* const kMN[3]   = { "X-axis", "Y-axis", "Wheel" };
+            di_write_object_instance(pdidoi, sz, kMG[idx], dwObj,
+                                     DIDFT_RELAXIS | DIDFT_MAKEINSTANCE(idx),
+                                     DIDOI_ASPECTPOSITION, kMN[idx], 0x0001u,
+                                     (uint16_t)(0x30u + idx), 0u);
+            di_ret(c, DI_OK, 4u);
+            return;
+        }
+        if (dwHow == DIPH_BYOFFSET && dwObj >= DIMOFS_BUTTON0 && dwObj < DIMOFS_BUTTON0 + DI_MAX_MOUSE_BTNS) {
+            uint32_t b = dwObj - DIMOFS_BUTTON0;
+            char mname[16];
+            snprintf(mname, sizeof(mname), "Button %u", (unsigned)b);
+            di_write_object_instance(pdidoi, sz, &kGuidButton, dwObj,
+                                     DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(b), 0u,
+                                     mname, 0x0009u, (uint16_t)(b + 1u), 0u);
             di_ret(c, DI_OK, 4u);
             return;
         }
     }
 
-    di_write_object_instance(pdidoi, sz, &kGuidButton, dwObj,
-                             DIDFT_PSHBUTTON | DIDFT_MAKEINSTANCE(0u), 0u,
-                             "Control", 0x0009u, 0x0001u, 0u);
-    di_ret(c, DI_OK, 4u);
+    di_ret(c, DIERR_OBJECTNOTFOUND, 4u);
 }
 
 /* [15] IDirectInputDevice8A::GetDeviceInfo(this, pdidi) */
@@ -2202,10 +2512,10 @@ static void shim_dev_GetDeviceInfo(Ctx* restrict c) {
     DiDeviceObj* dev = (DiDeviceObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_DEVICE);
     uint32_t pdidi   = di_arg(c, 1u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
-    if (!pdidi) { di_ret(c, DI_E_POINTER, 2u); return; }
+    if (!pdidi || !usm_guest_ptr_valid(pdidi, 24u)) { di_ret(c, DI_E_POINTER, 2u); return; }
 
     uint32_t sz = LD32(pdidi + 0x00u);
-    if (sz < 24u) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
+    if (sz < 24u || !usm_guest_ptr_valid(pdidi, sz)) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
     di_write_device_instance(pdidi, sz, dev->dev_kind);
     di_ret(c, DI_OK, 2u);
 }
@@ -2227,7 +2537,7 @@ static void shim_dev_CreateEffect(Ctx* restrict c) {
     uint32_t lpeff   = di_arg(c, 2u);
     uint32_t ppdeff  = di_arg(c, 3u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 5u); return; }
-    if (!ppdeff) { di_ret(c, DI_E_POINTER, 5u); return; }
+    if (!ppdeff || !usm_guest_ptr_valid(ppdeff, 4u)) { di_ret(c, DI_E_POINTER, 5u); return; }
 
     ST32(ppdeff, 0u);
     if (dev->dev_kind != DI_DEV_GAMEPAD) {
@@ -2244,12 +2554,13 @@ static void shim_dev_CreateEffect(Ctx* restrict c) {
     eff->base.kind     = DI_OBJ_EFFECT;
     eff->dev_handle    = dev->base.handle;
     eff->duration_us   = DI_INFINITE;
+    eff->iterations    = 1u;
     eff->gain          = 10000u;
     eff->magnitude     = 10000;
     eff->eff_type      = DIEFT_CONSTANTFORCE;
     eff->is_periodic   = 0;
 
-    if (rguid) {
+    if (rguid && usm_guest_ptr_valid(rguid, 16u)) {
         di_read_guid(rguid, &eff->guid);
         if (di_guid_eq(&eff->guid, &kGuidRampForce)) {
             eff->eff_type    = DIEFT_RAMPFORCE;
@@ -2352,9 +2663,13 @@ static void shim_dev_GetEffectInfo(Ctx* restrict c) {
     uint32_t pdei    = di_arg(c, 1u);
     uint32_t rguid   = di_arg(c, 2u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
-    if (!pdei || !rguid) { di_ret(c, DI_E_POINTER, 3u); return; }
+    if (!pdei || !rguid || !usm_guest_ptr_valid(pdei, 4u) || !usm_guest_ptr_valid(rguid, 16u)) {
+        di_ret(c, DI_E_POINTER, 3u);
+        return;
+    }
 
     uint32_t sz = LD32(pdei + 0x00u);
+    if (sz < 24u || !usm_guest_ptr_valid(pdei, sz)) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
     DiGuid g;
     di_read_guid(rguid, &g);
 
@@ -2378,7 +2693,7 @@ static void shim_dev_GetForceFeedbackState(Ctx* restrict c) {
     DiDeviceObj* dev = (DiDeviceObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_DEVICE);
     uint32_t pdwOut  = di_arg(c, 1u);
     if (!dev) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
-    if (!pdwOut) { di_ret(c, DI_E_POINTER, 2u); return; }
+    if (!pdwOut || !usm_guest_ptr_valid(pdwOut, 4u)) { di_ret(c, DI_E_POINTER, 2u); return; }
 
     ds3_lock();
     uint32_t st = DIGFFS_POWERON | (dev->ff_actuators_on ? DIGFFS_ACTUATORSON : DIGFFS_ACTUATORSOFF);
@@ -2476,7 +2791,8 @@ static void shim_dev_Poll(Ctx* restrict c) {
     if (dev->dev_kind == DI_DEV_GAMEPAD) {
         ds3_hw_ensure_init();
         ds3_lock();
-        ds3_poll_locked();
+        g_ds3.last_gamepad_handle = dev->base.handle;
+        ds3_poll_locked(0);
         di_dev_sample_events_locked(dev);
         di_dev_update_rumble_locked(dev);
         ds3_unlock();
@@ -2487,7 +2803,7 @@ static void shim_dev_Poll(Ctx* restrict c) {
 /* [26] IDirectInputDevice8A::SendDeviceData(this, cbObjectData, rgdod, pdwInOut, dwFlags) */
 static void shim_dev_SendDeviceData(Ctx* restrict c) {
     uint32_t pdwInOut = di_arg(c, 3u);
-    if (pdwInOut) ST32(pdwInOut, 0u);
+    if (pdwInOut && usm_guest_ptr_valid(pdwInOut, 4u)) ST32(pdwInOut, 0u);
     di_ret(c, DI_OK, 5u);
 }
 
@@ -2527,7 +2843,7 @@ static void shim_di8_QueryInterface(Ctx* restrict c) {
     uint32_t ppvOut = di_arg(c, 2u);
     DiRootObj* root = (DiRootObj*)di_get_obj(self, DI_OBJ_ROOT);
     if (!root) { di_ret(c, DI_E_INVALIDARG, 3u); return; }
-    if (!ppvOut) { di_ret(c, DI_E_POINTER, 3u); return; }
+    if (!ppvOut || !usm_guest_ptr_valid(ppvOut, 4u)) { di_ret(c, DI_E_POINTER, 3u); return; }
     ST32(ppvOut, 0u);
     if (!riid || !usm_guest_ptr_valid(riid, 16u)) {
         di_ret(c, DI_E_POINTER, 3u);
@@ -2588,7 +2904,10 @@ static void shim_di8_CreateDevice(Ctx* restrict c) {
     uint32_t rguid  = di_arg(c, 1u);
     uint32_t ppdev  = di_arg(c, 2u);
     if (!root) { di_ret(c, DI_E_INVALIDARG, 4u); return; }
-    if (!rguid || !ppdev) { di_ret(c, DI_E_POINTER, 4u); return; }
+    if (!rguid || !ppdev || !usm_guest_ptr_valid(rguid, 16u) || !usm_guest_ptr_valid(ppdev, 4u)) {
+        di_ret(c, DI_E_POINTER, 4u);
+        return;
+    }
 
     ST32(ppdev, 0u);
     ds3_hw_ensure_init();
@@ -2640,6 +2959,11 @@ static void shim_di8_CreateDevice(Ctx* restrict c) {
     }
 
     ST32(ppdev, guest_dev);
+    if (kind == DI_DEV_GAMEPAD) {
+        ds3_lock();
+        g_ds3.last_gamepad_handle = dev->base.handle;
+        ds3_unlock();
+    }
     di_ret(c, DI_OK, 4u);
 }
 
@@ -2654,7 +2978,7 @@ static void shim_di8_EnumDevices(Ctx* restrict c) {
 
     ds3_hw_ensure_init();
     ds3_lock();
-    ds3_poll_locked();
+    ds3_poll_locked(0);
     ds3_unlock();
 
     uint32_t saved_esp = c->esp;
@@ -2694,7 +3018,7 @@ static void shim_di8_GetDeviceStatus(Ctx* restrict c) {
     DiRootObj* root = (DiRootObj*)di_get_obj(di_arg(c, 0u), DI_OBJ_ROOT);
     uint32_t rguid  = di_arg(c, 1u);
     if (!root) { di_ret(c, DI_E_INVALIDARG, 2u); return; }
-    if (!rguid) { di_ret(c, DI_E_POINTER, 2u); return; }
+    if (!rguid || !usm_guest_ptr_valid(rguid, 16u)) { di_ret(c, DI_E_POINTER, 2u); return; }
 
     DiGuid g;
     di_read_guid(rguid, &g);
@@ -2709,7 +3033,7 @@ static void shim_di8_GetDeviceStatus(Ctx* restrict c) {
     }
     ds3_hw_ensure_init();
     ds3_lock();
-    ds3_poll_locked();
+    ds3_poll_locked(0);
     int conn = g_ds3.connected;
     ds3_unlock();
     di_ret(c, conn ? DI_OK : DI_NOTATTACHED, 2u);
@@ -2734,7 +3058,10 @@ static void shim_di8_FindDevice(Ctx* restrict c) {
     uint32_t rguid  = di_arg(c, 1u);
     uint32_t pguid = di_arg(c, 3u);
     if (!root) { di_ret(c, DI_E_INVALIDARG, 4u); return; }
-    if (!rguid || !pguid) { di_ret(c, DI_E_POINTER, 4u); return; }
+    if (!rguid || !pguid || !usm_guest_ptr_valid(rguid, 16u) || !usm_guest_ptr_valid(pguid, 16u)) {
+        di_ret(c, DI_E_POINTER, 4u);
+        return;
+    }
     DiGuid g;
     di_read_guid(rguid, &g);
     if (di_guid_eq(&g, &kGuidSysKeyboard)) {
@@ -2767,7 +3094,7 @@ static void shim_di8_ConfigureDevices(Ctx* restrict c) {
 static void shim_DirectInput8Create(Ctx* restrict c) {
     uint32_t dwVersion = di_arg(c, 1u);
     uint32_t ppvOut    = di_arg(c, 3u);
-    if (!ppvOut) {
+    if (!ppvOut || !usm_guest_ptr_valid(ppvOut, 4u)) {
         di_ret(c, DI_E_POINTER, 5u);
         return;
     }
@@ -2962,6 +3289,9 @@ void dinput_ds3_register_shims(void) {
     g_ds3.vtbl_eff  = di_build_vtable(kEffNames,  kEffFns,  kEffPops,  13u);
 
     (void)DI_SHIM_IMPORT("dinput8.dll", "DirectInput8Create", shim_DirectInput8Create, 20);
+    if (!g_ds3.settings_loaded) {
+        dinput_ds3_load_settings();
+    }
     g_ds3.shims_registered = 1;
 }
 
@@ -2984,8 +3314,148 @@ void dinput_ds3_shutdown(void) {
 }
 
 /* ============================================================================
- * Configuration getters / setters & live pad access for overlay_menu.c
+ * Persistent settings.ini, Win32 VK bridge & API for overlay_menu.c
  * ============================================================================ */
+
+static void ds3_apply_default_cfg_locked(void) {
+    g_cfg.invert_right_x    = 0;
+    g_cfg.invert_right_y    = 0;
+    g_cfg.right_sensitivity = 1.0f;
+    g_cfg.deadzone          = 0.12f;
+    g_cfg.rumble_enabled    = 1;
+    g_cfg.rumble_scale      = 1.0f;
+    g_cfg.trigger_mode      = DS3_TRIG_BOTH;
+    g_cfg.swap_confirm      = 0;
+    g_cfg.dpad_moves_stick  = 1;
+}
+
+void dinput_ds3_reset_defaults(void) {
+    ds3_hw_ensure_init();
+    ds3_lock();
+    ds3_apply_default_cfg_locked();
+    ds3_refresh_active_rumble_locked();
+    ds3_unlock();
+}
+
+int dinput_ds3_load_settings(void) {
+    ds3_hw_ensure_init();
+    sysFSStat st;
+    memset(&st, 0, sizeof(st));
+    if (sysLv2FsStat(DS3_SETTINGS_PATH, &st) != 0 || st.st_size <= 0 || st.st_size > 4096) {
+        ds3_lock();
+        g_ds3.settings_loaded = 1;
+        ds3_unlock();
+        return -1;
+    }
+    s32 fd = -1;
+    if (sysLv2FsOpen(DS3_SETTINGS_PATH, SYS_O_RDONLY, &fd, 0, NULL, 0) != 0 || fd < 0) {
+        return -1;
+    }
+    char buf[4097];
+    size_t want = (size_t)st.st_size;
+    if (want >= sizeof(buf)) want = sizeof(buf) - 1u;
+    u64 got = 0;
+    s32 rrc = sysLv2FsRead(fd, buf, (u64)want, &got);
+    sysLv2FsClose(fd);
+    if (rrc != 0 || got == 0u) {
+        return -1;
+    }
+    buf[got] = '\0';
+
+    ds3_lock();
+    char* p = buf;
+    while (*p) {
+        char* nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char* eq = strchr(p, '=');
+        if (eq) {
+            *eq = '\0';
+            char* k = p;
+            char* v = eq + 1;
+            while (*k == ' ' || *k == '\t' || *k == '\r') k++;
+            while (*v == ' ' || *v == '\t' || *v == '\r') v++;
+            size_t kl = strlen(k);
+            while (kl > 0 && (k[kl - 1] == ' ' || k[kl - 1] == '\t' || k[kl - 1] == '\r')) k[--kl] = '\0';
+            size_t vl = strlen(v);
+            while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r')) v[--vl] = '\0';
+
+            if (strcasecmp(k, "invert_x") == 0) {
+                g_cfg.invert_right_x = (atoi(v) != 0) ? 1 : 0;
+            } else if (strcasecmp(k, "invert_y") == 0) {
+                g_cfg.invert_right_y = (atoi(v) != 0) ? 1 : 0;
+            } else if (strcasecmp(k, "sensitivity") == 0) {
+                g_cfg.right_sensitivity = di_clampf((float)atof(v), 0.25f, 3.00f);
+            } else if (strcasecmp(k, "deadzone") == 0) {
+                g_cfg.deadzone = di_clampf((float)atof(v), 0.00f, 0.45f);
+            } else if (strcasecmp(k, "rumble_enabled") == 0) {
+                g_cfg.rumble_enabled = (atoi(v) != 0) ? 1 : 0;
+            } else if (strcasecmp(k, "rumble_scale") == 0) {
+                g_cfg.rumble_scale = di_clampf((float)atof(v), 0.00f, 1.00f);
+            } else if (strcasecmp(k, "trigger_mode") == 0) {
+                int tm = atoi(v);
+                if (tm < 0 || tm > 2) tm = DS3_TRIG_BOTH;
+                g_cfg.trigger_mode = tm;
+            } else if (strcasecmp(k, "swap_confirm") == 0) {
+                g_cfg.swap_confirm = (atoi(v) != 0) ? 1 : 0;
+            } else if (strcasecmp(k, "dpad_moves_stick") == 0) {
+                g_cfg.dpad_moves_stick = (atoi(v) != 0) ? 1 : 0;
+            }
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    g_ds3.settings_loaded = 1;
+    ds3_unlock();
+    rc_log("[dinput] loaded %s (inv=%d/%d sens=%.2f dz=%.2f rumble=%d@%.2f trig=%d swap=%d dpad=%d)\n",
+           DS3_SETTINGS_PATH,
+           g_cfg.invert_right_x, g_cfg.invert_right_y,
+           (double)g_cfg.right_sensitivity, (double)g_cfg.deadzone,
+           g_cfg.rumble_enabled, (double)g_cfg.rumble_scale,
+           g_cfg.trigger_mode, g_cfg.swap_confirm, g_cfg.dpad_moves_stick);
+    return 0;
+}
+
+int dinput_ds3_save_settings(void) {
+    ds3_hw_ensure_init();
+    ds3_lock();
+    Ds3Config cfg = g_cfg;
+    ds3_unlock();
+
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf),
+                     "[controls]\n"
+                     "invert_x=%d\n"
+                     "invert_y=%d\n"
+                     "sensitivity=%.2f\n"
+                     "deadzone=%.2f\n"
+                     "rumble_enabled=%d\n"
+                     "rumble_scale=%.2f\n"
+                     "trigger_mode=%d\n"
+                     "swap_confirm=%d\n"
+                     "dpad_moves_stick=%d\n",
+                     cfg.invert_right_x, cfg.invert_right_y,
+                     (double)cfg.right_sensitivity, (double)cfg.deadzone,
+                     cfg.rumble_enabled, (double)cfg.rumble_scale,
+                     cfg.trigger_mode, cfg.swap_confirm, cfg.dpad_moves_stick);
+    if (n <= 0 || n >= (int)sizeof(buf)) return -1;
+
+    s32 fd = -1;
+    if (sysLv2FsOpen(DS3_SETTINGS_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC,
+                     &fd, 0666, NULL, 0) != 0 || fd < 0) {
+        rc_log("[dinput] failed to save %s\n", DS3_SETTINGS_PATH);
+        return -1;
+    }
+    u64 written = 0;
+    s32 wrc = sysLv2FsWrite(fd, buf, (u64)n, &written);
+    sysLv2FsClose(fd);
+    if (wrc != 0 || written != (u64)n) {
+        rc_log("[dinput] short write saving %s (%llu/%d)\n",
+               DS3_SETTINGS_PATH, (unsigned long long)written, n);
+        return -1;
+    }
+    rc_log("[dinput] saved %s\n", DS3_SETTINGS_PATH);
+    return 0;
+}
 
 int dinput_ds3_get_invert_x(void) {
     ds3_lock();
@@ -3049,9 +3519,7 @@ int dinput_ds3_get_rumble_enabled(void) {
 void dinput_ds3_set_rumble_enabled(int enabled) {
     ds3_lock();
     g_cfg.rumble_enabled = enabled ? 1 : 0;
-    if (!g_cfg.rumble_enabled) {
-        ds3_apply_rumble_locked(0u, 0u);
-    }
+    ds3_refresh_active_rumble_locked();
     ds3_unlock();
 }
 
@@ -3065,6 +3533,57 @@ float dinput_ds3_get_rumble_scale(void) {
 void dinput_ds3_set_rumble_scale(float scale) {
     ds3_lock();
     g_cfg.rumble_scale = di_clampf(scale, 0.00f, 1.00f);
+    ds3_refresh_active_rumble_locked();
+    ds3_unlock();
+}
+
+int dinput_ds3_get_trigger_mode(void) {
+    ds3_lock();
+    int v = g_cfg.trigger_mode;
+    ds3_unlock();
+    return v;
+}
+
+void dinput_ds3_set_trigger_mode(int mode) {
+    if (mode < 0 || mode > 2) mode = DS3_TRIG_BOTH;
+    ds3_lock();
+    g_cfg.trigger_mode = mode;
+    ds3_unlock();
+}
+
+int dinput_ds3_get_swap_confirm(void) {
+    ds3_lock();
+    int v = g_cfg.swap_confirm;
+    ds3_unlock();
+    return v;
+}
+
+void dinput_ds3_set_swap_confirm(int swap) {
+    ds3_lock();
+    g_cfg.swap_confirm = swap ? 1 : 0;
+    ds3_unlock();
+}
+
+int dinput_ds3_get_dpad_moves_stick(void) {
+    ds3_lock();
+    int v = g_cfg.dpad_moves_stick;
+    ds3_unlock();
+    return v;
+}
+
+void dinput_ds3_set_dpad_moves_stick(int enable) {
+    ds3_lock();
+    g_cfg.dpad_moves_stick = enable ? 1 : 0;
+    ds3_unlock();
+}
+
+void dinput_ds3_set_overlay_available(int available) {
+    ds3_lock();
+    g_cfg.overlay_available = available ? 1 : 0;
+    if (!g_cfg.overlay_available && g_cfg.overlay_capture) {
+        g_cfg.overlay_capture = 0;
+        ds3_refresh_active_rumble_locked();
+    }
     ds3_unlock();
 }
 
@@ -3077,9 +3596,11 @@ int dinput_ds3_get_overlay_capture(void) {
 
 void dinput_ds3_set_overlay_capture(int captured) {
     ds3_lock();
-    g_cfg.overlay_capture = captured ? 1 : 0;
+    g_cfg.overlay_capture = (captured && g_cfg.overlay_available) ? 1 : 0;
     if (g_cfg.overlay_capture) {
         ds3_apply_rumble_locked(0u, 0u);
+    } else {
+        ds3_refresh_active_rumble_locked();
     }
     ds3_unlock();
 }
@@ -3095,7 +3616,7 @@ int dinput_ds3_consume_overlay_toggle(void) {
 int dinput_ds3_get_raw_pad(padData* out_data) {
     ds3_hw_ensure_init();
     ds3_lock();
-    ds3_poll_locked();
+    ds3_poll_locked(0);
     int conn = g_ds3.connected;
     if (out_data) {
         *out_data = g_ds3.last_data;
@@ -3107,11 +3628,70 @@ int dinput_ds3_get_raw_pad(padData* out_data) {
 void dinput_ds3_set_rumble_override(int active, uint8_t small_motor, uint8_t large_motor) {
     ds3_hw_ensure_init();
     ds3_lock();
+    g_ds3.rumble_test_end_us     = 0ull;
     g_ds3.rumble_override_active = active ? 1 : 0;
     g_ds3.rumble_override_small  = small_motor ? 1u : 0u;
     g_ds3.rumble_override_large  = large_motor;
+    if (active) {
+        ds3_apply_rumble_locked(g_ds3.rumble_override_small, g_ds3.rumble_override_large);
+    } else {
+        ds3_refresh_active_rumble_locked();
+    }
+    ds3_unlock();
+}
+
+void dinput_ds3_pulse_rumble_test(uint32_t duration_ms) {
+    ds3_hw_ensure_init();
+    if (duration_ms == 0u) duration_ms = 350u;
+    if (duration_ms > 2000u) duration_ms = 2000u;
+    ds3_lock();
+    if (!g_cfg.rumble_enabled) {
+        g_ds3.rumble_test_end_us     = 0ull;
+        g_ds3.rumble_override_active = 0;
+        ds3_apply_rumble_locked(0u, 0u);
+        ds3_unlock();
+        return;
+    }
+    uint8_t large_u8 = (uint8_t)lrint((double)g_cfg.rumble_scale * 220.0);
+    g_ds3.rumble_override_active = 1;
+    g_ds3.rumble_override_small  = (g_cfg.rumble_scale >= 0.15f) ? 1u : 0u;
+    g_ds3.rumble_override_large  = large_u8;
+    g_ds3.rumble_test_end_us     = di_now_us() + (uint64_t)duration_ms * 1000ull;
     ds3_apply_rumble_locked(g_ds3.rumble_override_small, g_ds3.rumble_override_large);
     ds3_unlock();
+}
+
+void dinput_ds3_get_vk_state(uint8_t out_256[256]) {
+    if (!out_256) return;
+    memset(out_256, 0, 256u);
+    if (!g_ds3.pad_inited) return;
+
+    ds3_lock();
+    ds3_poll_locked(0);
+    int active = (g_ds3.connected && !g_cfg.overlay_capture) ? 1 : 0;
+    padData pd = g_ds3.last_data;
+    int swap = g_cfg.swap_confirm;
+    ds3_unlock();
+
+    if (!active) return;
+    int confirm_btn = swap ? pd.BTN_CIRCLE : pd.BTN_CROSS;
+    int back_btn    = swap ? pd.BTN_CROSS  : pd.BTN_CIRCLE;
+
+    if (pd.BTN_UP    || pd.ANA_L_V < 64u)  out_256[0x26u] = 0x80u; /* VK_UP */
+    if (pd.BTN_DOWN  || pd.ANA_L_V > 192u) out_256[0x28u] = 0x80u; /* VK_DOWN */
+    if (pd.BTN_LEFT  || pd.ANA_L_H < 64u)  out_256[0x25u] = 0x80u; /* VK_LEFT */
+    if (pd.BTN_RIGHT || pd.ANA_L_H > 192u) out_256[0x27u] = 0x80u; /* VK_RIGHT */
+    if (confirm_btn)                       out_256[0x0Du] = 0x80u; /* VK_RETURN */
+    if (pd.BTN_START)                      out_256[0x1Bu] = 0x80u; /* VK_ESCAPE */
+    if (back_btn || pd.BTN_TRIANGLE)       out_256[0x08u] = 0x80u; /* VK_BACK */
+    if (pd.BTN_SELECT)                     out_256[0x4Du] = 0x80u; /* 'M' (Map) */
+}
+
+int dinput_ds3_is_vk_down(uint32_t vk) {
+    if (vk >= 256u) return 0;
+    uint8_t state[256];
+    dinput_ds3_get_vk_state(state);
+    return (state[vk] & 0x80u) ? 1 : 0;
 }
 
 void dinput_ds3_get_stats(UsmInputStats* out) {
