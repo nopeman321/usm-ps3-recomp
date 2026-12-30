@@ -23,6 +23,8 @@ float usm_gt(float x, float edge)
     return saturate((x - edge) * 4096.0);
 }
 
+#define USM_DIAG_FP_ID 0
+
 float4 main(
     FsIn i,
     uniform sampler2D s0 : TEXUNIT0,
@@ -30,6 +32,11 @@ float4 main(
 ) : COLOR
 {
     float4 t0 = tex2D(s0, i.tc01.xy);
+#if USM_DIAG_FP_ID
+    /* YELLOW = FP_VARIANT_S1 */
+    float4 out_col = float4(float3(1.0, 0.90, 0.0) * 0.8 + t0.rgb * 0.2, 1.0);
+    return out_col;
+#else
     float4 t1 = tex2D(s1, i.tc01.zw);
     float4 cur = saturate(i.col0);
 
@@ -78,4 +85,5 @@ float4 main(
 
     float4 out_col = saturate(cur);
     return out_col;
+#endif
 }

@@ -1,0 +1,87 @@
+/* Ultimate Spider-Man PS3 - Specialized RSX Fragment Shader: Mode 0 Stage-0+2 Path
+ *
+ * Used when pass == 0, stage 1 & stage 3 are inactive, stage 2 (modes 1..4) is active,
+ * and cel_shading / white_webs are off (covers PS #2 multi-tex world draws using s0+s2).
+ * Strictly straight-line, zero branches, zero half-precision H registers.
+ */
+
+struct FsIn {
+    float4 col0    : COLOR0;
+    float4 col1    : COLOR1;
+    float4 tc01    : TEXCOORD0;
+    float4 tc23    : TEXCOORD1;
+    float4 f_ctrl  : TEXCOORD2;
+    float4 f_tmask : TEXCOORD3;
+    float4 f_stg0  : TEXCOORD4;
+    float4 f_stg1  : TEXCOORD5;
+    float4 f_pc0   : TEXCOORD6;
+    float4 f_fog   : TEXCOORD7;
+};
+
+float usm_gt(float x, float edge)
+{
+    return saturate((x - edge) * 4096.0);
+}
+
+/* Temporary real-PS3 channel probe for PS#2 dark walls/bleachers (0 = normal).
+ * Output RGB = (peak(t2), peak(i.col0), peak(t0)), A = 1.0:
+ *   Cyan    (0,1,1) => T2 sampled 0 in RSX (256x1 SWZ / s2 / tc23.xy)
+ *   Magenta (1,0,1) => i.col0 is 0 in RSX
+ *   Yellow  (1,1,0) => T0 sampled 0 in RSX
+ *   White   (1,1,1) => all 3 inputs alive (check fog / math / ROP)
+ */
+#define USM_DIAG_S2_INPUTS 0
+#define USM_DIAG_FP_ID 0
+
+float4 main(
+    FsIn i,
+    uniform sampler2D s0 : TEXUNIT0,
+    uniform sampler2D s2 : TEXUNIT2
+) : COLOR
+{
+    float4 t0 = tex2D(s0, i.tc01.xy);
+    float4 t2 = tex2D(s2, i.tc23.xy);
+#if USM_DIAG_FP_ID
+    /* MAGENTA = FP_VARIANT_S2 */
+    float4 out_col = float4(float3(1.0, 0.10, 0.90) * 0.8 + t0.rgb * 0.2, 1.0);
+    return out_col;
+#elif USM_DIAG_S2_INPUTS
+    float p_t2   = max(t2.r, max(t2.g, t2.b));
+    float p_col0 = max(i.col0.r, max(i.col0.g, i.col0.b));
+    float p_t0   = max(t0.r, max(t0.g, t0.b));
+    float4 out_col = float4(p_t2, p_col0, p_t0, 1.0);
+    return out_col;
+#else
+    float4 cur = saturate(i.col0);
+
+    /* Stage 0: modulate / add / alpha mode */
+    float3 s0_mul = cur.rgb * t0.rgb * i.f_stg0.y;
+    float3 s0_mix = lerp(s0_mul, t0.rgb, i.f_stg0.x);
+    cur.rgb = saturate(s0_mix + t0.rgb * i.f_stg0.z);
+    float a_tex  = usm_gt(i.f_stg0.w, 0.5) * (1.0 - usm_gt(i.f_stg0.w, 1.5));
+    float a_prod = usm_gt(i.f_stg0.w, 1.5);
+    cur.a = lerp(lerp(cur.a, t0.a, a_tex), cur.a * t0.a, a_prod);
+
+    /* Stage 2: additive / multiplicative / alpha-mask / alpha-select */
+    float s2_sel = i.f_stg1.z * usm_gt(i.f_tmask.z, 0.5);
+    float n1 = usm_gt(s2_sel, 0.5) * (1.0 - usm_gt(s2_sel, 1.5));
+    float n2 = usm_gt(s2_sel, 1.5) * (1.0 - usm_gt(s2_sel, 2.5));
+    float n3 = usm_gt(s2_sel, 2.5) * (1.0 - usm_gt(s2_sel, 3.5));
+    float n4 = usm_gt(s2_sel, 3.5) * (1.0 - usm_gt(s2_sel, 4.5));
+    float3 d1 = saturate(cur.rgb + t2.rgb * i.f_pc0.rgb);
+    float3 d2 = cur.rgb * t2.rgb;
+    float3 d3 = cur.rgb * (1.0 - t2.a);
+    float  a4 = saturate((saturate(i.col0.a) + t0.a) * t2.a);
+    cur.rgb = cur.rgb * (1.0 - (n1 + n2 + n3)) + d1 * n1 + d2 * n2 + d3 * n3;
+    cur.a = lerp(cur.a * (1.0 - n2) + (cur.a * t2.a) * n2, a4, n4);
+
+    /* Specular highlight (already gated in VP40) */
+    cur.rgb = saturate(cur.rgb + i.col1.rgb);
+
+    /* Manhattan Distance Fog (precomputed in VP40) */
+    cur.rgb = lerp(cur.rgb, i.f_fog.gba, i.f_fog.r);
+
+    float4 out_col = saturate(cur);
+    return out_col;
+#endif
+}

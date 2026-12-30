@@ -23,6 +23,8 @@ float usm_gt(float x, float edge)
     return saturate((x - edge) * 4096.0);
 }
 
+#define USM_DIAG_FP_ID 0
+
 float4 main(
     FsIn i,
     uniform sampler2D s0 : TEXUNIT0
@@ -39,6 +41,11 @@ float4 main(
     float a_prod = usm_gt(i.f_stg0.w, 1.5);
     cur.a = lerp(lerp(cur.a, t0.a, a_tex), cur.a * t0.a, a_prod);
 
+#if USM_DIAG_FP_ID
+    /* CYAN = FP_VARIANT_S0 (keep cur.a so HUD/tutorial text remains readable) */
+    float4 out_col = float4(float3(0.0, 0.85, 1.0) * 0.8 + t0.rgb * 0.2, cur.a);
+    return out_col;
+#else
     /* Specular highlight (already gated in VP40) */
     cur.rgb = saturate(cur.rgb + i.col1.rgb);
 
@@ -47,4 +54,5 @@ float4 main(
 
     float4 out_col = saturate(cur);
     return out_col;
+#endif
 }

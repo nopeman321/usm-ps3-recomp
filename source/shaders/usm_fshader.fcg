@@ -64,6 +64,7 @@ float usm_gt(float x, float edge)
 #define USM_DIAG_SRC_RGB 0
 #define USM_DIAG_ALPHA_CHANNELS 0
 #define USM_DIAG_RGB_CHAIN 0
+#define USM_DIAG_FP_ID 0
 
 float4 main(
     FsIn i,
@@ -138,6 +139,9 @@ float4 main(
         out_col = float4(usm_gt(i.f_stg0.y, 0.5),
                          usm_gt(i.f_tmask.x, 0.5),
                          usm_gt(i.f_stg0.w, 0.5), 1.0);
+#elif USM_DIAG_FP_ID
+        /* RED = FP_VARIANT_FULL Mode 0 fallback */
+        out_col = float4(float3(1.0, 0.15, 0.10) * 0.8 + t0.rgb * 0.2, 1.0);
 #elif USM_MODE0_SIMPLE
         out_col = saturate(float4(cur.rgb * t0.rgb, cur.a * t0.a));
 #else
