@@ -333,6 +333,22 @@ static inline int64_t tl_f32(float v) {
                : (int64_t)v;
 }
 
+#if defined(__powerpc__) || defined(__powerpc64__) || defined(__PPC__)
+/* Branchless float->int32 truncation to memory via hardware fctiwz+stfiwx.
+ * Hardware fctiwz maps NaN / <= -2^31 to 0x80000000 (INT32_MIN), matching
+ * (int32_t)tl_f32(v) for all particle coordinates, colors, and LUT indices
+ * without emitting 3 fcmpu+branch instructions or serialized FPR->GPR stalls. */
+static inline void ppu_st_f2i32(int32_t* dst, float v) {
+    double tmp;
+    __asm__("fctiwz %0, %1" : "=d"(tmp) : "f"(v));
+    __asm__("stfiwx %1, 0, %2" : "=m"(*dst) : "d"(tmp), "b"(dst));
+}
+#else
+static inline void ppu_st_f2i32(int32_t* dst, float v) {
+    *dst = (int32_t)tl_f32(v);
+}
+#endif
+
 static inline void madd_late(float* C, const float* v, const float* s) {
     C[0] += v[0] * s[0];
     C[1] += v[1] * s[1];
@@ -2304,27 +2320,31 @@ static inline uint64_t pt_pack64(uint32_t lo_word, uint32_t hi_word) {
     return ((uint64_t)__builtin_bswap32(lo_word) << 32) | __builtin_bswap32(hi_word);
 }
 
-static inline uint32_t pt_comp_word0(const float v[3]) {
-    return ((uint32_t)tl_f32(v[0]) & 0xffffu) |
-           (((uint32_t)tl_f32(v[1]) & 0xffffu) << 16);
-}
-
-static inline uint32_t pt_comp_word1(const float v[3], uint32_t u, uint32_t fr) {
-    return ((uint32_t)tl_f32(v[2]) & 0xffffu) |
-           ((((fr << 4) | (u & 15u)) & 0xffffu) << 16);
-}
-
 static inline void pt_pack_quad_comp(uint32_t qptr,
                                      const float v0[3], const float v1[3],
                                      const float v2[3], const float v3[3],
                                      uint32_t fr, uint32_t packed_c) {
     uintptr_t p = RC_P(qptr);
     if (__builtin_expect((p & 7u) == 0u, 1)) {
+        int32_t vi[12] __attribute__((aligned(16)));
+        ppu_st_f2i32(&vi[0],  v0[0]); ppu_st_f2i32(&vi[1],  v0[1]); ppu_st_f2i32(&vi[2],  v0[2]);
+        ppu_st_f2i32(&vi[3],  v1[0]); ppu_st_f2i32(&vi[4],  v1[1]); ppu_st_f2i32(&vi[5],  v1[2]);
+        ppu_st_f2i32(&vi[6],  v2[0]); ppu_st_f2i32(&vi[7],  v2[1]); ppu_st_f2i32(&vi[8],  v2[2]);
+        ppu_st_f2i32(&vi[9],  v3[0]); ppu_st_f2i32(&vi[10], v3[1]); ppu_st_f2i32(&vi[11], v3[2]);
+        __asm__ volatile("" : "+m"(vi));
         uint64_t* q = (uint64_t*)p;
-        uint32_t w00 = pt_comp_word0(v0), w01 = pt_comp_word1(v0, 0u, fr);
-        uint32_t w10 = pt_comp_word0(v1), w11 = pt_comp_word1(v1, 0u, fr + 1u);
-        uint32_t w20 = pt_comp_word0(v2), w21 = pt_comp_word1(v2, 1u, fr + 1u);
-        uint32_t w30 = pt_comp_word0(v3), w31 = pt_comp_word1(v3, 1u, fr);
+        uint32_t f0 = ((fr << 4) & 0xffffu) << 16;
+        uint32_t f1 = (((fr + 1u) << 4) & 0xffffu) << 16;
+        uint32_t f2 = ((((fr + 1u) << 4) | 1u) & 0xffffu) << 16;
+        uint32_t f3 = (((fr << 4) | 1u) & 0xffffu) << 16;
+        uint32_t w00 = ((uint32_t)vi[0] & 0xffffu) | (((uint32_t)vi[1] & 0xffffu) << 16);
+        uint32_t w01 = ((uint32_t)vi[2] & 0xffffu) | f0;
+        uint32_t w10 = ((uint32_t)vi[3] & 0xffffu) | (((uint32_t)vi[4] & 0xffffu) << 16);
+        uint32_t w11 = ((uint32_t)vi[5] & 0xffffu) | f1;
+        uint32_t w20 = ((uint32_t)vi[6] & 0xffffu) | (((uint32_t)vi[7] & 0xffffu) << 16);
+        uint32_t w21 = ((uint32_t)vi[8] & 0xffffu) | f2;
+        uint32_t w30 = ((uint32_t)vi[9] & 0xffffu) | (((uint32_t)vi[10] & 0xffffu) << 16);
+        uint32_t w31 = ((uint32_t)vi[11] & 0xffffu) | f3;
         q[0] = pt_pack64(w00, w01);
         q[1] = pt_pack64(packed_c, w10);
         q[2] = pt_pack64(w11, packed_c);
@@ -2352,17 +2372,32 @@ static inline void pt_pack_quad_full(uint32_t qptr,
     uint32_t uv2 = 0x9716b8u + (((fr + 0x11u) & 0xffffu) << 4);
     uint32_t uv3 = 0x9716b8u + (((fr + 0x10u) & 0xffffu) << 4);
     uintptr_t p = RC_P(qptr);
-    if (__builtin_expect((p & 7u) == 0u, 1)) {
+    uintptr_t uvp0 = RC_P(uv0);
+    if (__builtin_expect(((p | uvp0) & 7u) == 0u, 1)) {
+        union { float f[12]; uint32_t u[12]; } vb __attribute__((aligned(16)));
+        vb.f[0] = v0[0]; vb.f[1] = v0[1]; vb.f[2]  = v0[2];
+        vb.f[3] = v1[0]; vb.f[4] = v1[1]; vb.f[5]  = v1[2];
+        vb.f[6] = v2[0]; vb.f[7] = v2[1]; vb.f[8]  = v2[2];
+        vb.f[9] = v3[0]; vb.f[10]= v3[1]; vb.f[11] = v3[2];
+        __asm__ volatile("" : "+m"(vb));
         uint64_t* q = (uint64_t*)p;
-        const float* vs[4] = { v0, v1, v2, v3 };
-        const uint32_t uvs[4] = { uv0, uv1, uv2, uv3 };
-        for (int i = 0; i < 4; i++) {
-            const float* v = vs[i];
-            uint32_t ua = uvs[i];
-            q[i * 3 + 0] = pt_pack64(B(v[0]), B(v[1]));
-            q[i * 3 + 1] = pt_pack64(B(v[2]), packed_c);
-            q[i * 3 + 2] = pt_pack64(B(LDF32(ua)), B(LDF32(ua + 4u)));
-        }
+        uint64_t uv64_0 = *(const uint64_t*)uvp0;
+        uint64_t uv64_1 = *(const uint64_t*)RC_P(uv1);
+        uint64_t uv64_2 = *(const uint64_t*)RC_P(uv2);
+        uint64_t uv64_3 = *(const uint64_t*)RC_P(uv3);
+        uint32_t pc_le  = __builtin_bswap32(packed_c);
+        q[0]  = pt_pack64(vb.u[0], vb.u[1]);
+        q[1]  = ((uint64_t)__builtin_bswap32(vb.u[2]) << 32) | pc_le;
+        q[2]  = uv64_0;
+        q[3]  = pt_pack64(vb.u[3], vb.u[4]);
+        q[4]  = ((uint64_t)__builtin_bswap32(vb.u[5]) << 32) | pc_le;
+        q[5]  = uv64_1;
+        q[6]  = pt_pack64(vb.u[6], vb.u[7]);
+        q[7]  = ((uint64_t)__builtin_bswap32(vb.u[8]) << 32) | pc_le;
+        q[8]  = uv64_2;
+        q[9]  = pt_pack64(vb.u[9], vb.u[10]);
+        q[10] = ((uint64_t)__builtin_bswap32(vb.u[11]) << 32) | pc_le;
+        q[11] = uv64_3;
         return;
     }
     pt_pack_full_vert(qptr + 0x00u, v0, LDF32(uv0), LDF32(uv0 + 4u));
@@ -2520,11 +2555,11 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
                     col[k] = v_col[k] * LDF32(em + 0x60u + rc0 + (uint32_t)k * 4u) * c_lerp[k];
                 }
             }
-            uint32_t cb0 = (uint32_t)(uint8_t)tl_f32(col[2] * k255);
-            uint32_t cb1 = (uint32_t)(uint8_t)tl_f32(col[1] * k255);
-            uint32_t cb2 = (uint32_t)(uint8_t)tl_f32(col[0] * k255);
-            uint32_t cb3 = (uint32_t)(uint8_t)tl_f32(col[3] * k255);
-            uint32_t packed_c = cb0 | (cb1 << 8) | (cb2 << 16) | (cb3 << 24);
+            int32_t c_i32[4] __attribute__((aligned(16)));
+            ppu_st_f2i32(&c_i32[0], col[2] * k255);
+            ppu_st_f2i32(&c_i32[1], col[1] * k255);
+            ppu_st_f2i32(&c_i32[2], col[0] * k255);
+            ppu_st_f2i32(&c_i32[3], col[3] * k255);
 
             uint32_t qptr;
             if (__builtin_expect(q_tail < 0x2580u && q_tail != q_head, 1)) {
@@ -2623,6 +2658,12 @@ void __attribute__((hot)) native_emit_particles(Ctx* restrict c, uint32_t em,
             float v1[3] = { v0[0] + rt[0], v0[1] + rt[1], v0[2] + rt[2] };
             float v2[3] = { v1[0] + up[0], v1[1] + up[1], v1[2] + up[2] };
             float v3[3] = { v0[0] + up[0], v0[1] + up[1], v0[2] + up[2] };
+
+            __asm__ volatile("" : "+m"(c_i32));
+            uint32_t packed_c = ((uint32_t)(uint8_t)c_i32[0]) |
+                                (((uint32_t)(uint8_t)c_i32[1]) << 8) |
+                                (((uint32_t)(uint8_t)c_i32[2]) << 16) |
+                                (((uint32_t)(uint8_t)c_i32[3]) << 24);
 
             if (use_comp) {
                 pt_pack_quad_comp(qptr, v0, v1, v2, v3, fr, packed_c);
