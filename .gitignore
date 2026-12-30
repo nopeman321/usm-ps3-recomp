@@ -12,6 +12,7 @@
 *.log
 
 # Local tools/caches
+/.antigravity/
 __pycache__/
 *.pyc
 /tools/__pycache__/
