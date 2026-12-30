@@ -282,8 +282,10 @@ static void load_cfg_file(const char* path) {
                     /* Diagnostico E4 (solo shim con overrides RSX): default 0. */
                     g_cfg.rsx_diag_alpha_test_off = (atoi(val) != 0) ? 1 : 0;
                 } else if (strcasecmp(key, "rsx_diag_blend_off") == 0) {
-                    /* Diagnostico E4 (solo shim con overrides RSX): default 0. */
-                    g_cfg.rsx_diag_blend_off = (atoi(val) != 0) ? 1 : 0;
+                    /* Diagnostico E4/S0 (solo shim con overrides RSX): default 0.
+                     * 1=blend_off, 2=skip S0 bl=1 DXT3, 3=skip all S0 bl=1, 4=skip additive 5/2 */
+                    int v = atoi(val);
+                    g_cfg.rsx_diag_blend_off = (v >= 0 && v <= 4) ? v : 0;
                 } else if (strcasecmp(key, "vsync") == 0) {
                     int v = atoi(val);
                     g_cfg.vsync_override = (v < 0) ? -1 : (v ? 1 : 0);

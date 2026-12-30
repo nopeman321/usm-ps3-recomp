@@ -15,6 +15,7 @@
  */
 #define _GNU_SOURCE
 #include "shims/d3d9_rsx.h"
+#include "overlay/ds3_glyphs.h"
 #include "recomp/rt.h"
 #include "telemetry.h"
 #include "shims/handle_table.h"
@@ -23,6 +24,8 @@
 #include "usm_fshader_fpo.h"
 #include "usm_fp_s0_fpo.h"
 #include "usm_fp_s1_fpo.h"
+#include "usm_fp_s2_fpo.h"
+#include "usm_fp_water_fpo.h"
 #include "usm_fp_post_fpo.h"
 
 #include <ppu-lv2.h>
@@ -488,10 +491,20 @@ typedef struct ComSurface {
     uint32_t    lock_pitch;
 } ComSurface;
 
+/* USM_TEX_DIAG_BEGIN: temporary read-only diagnostic probe for dark buildings/bleachers,
+ * field lighting cutoff, and wvp_base==-1 clip-space draws. Flip to 0 to disable. */
+#ifndef USM_TEX_DIAG
+#define USM_TEX_DIAG 1
+#endif
+/* USM_TEX_DIAG_END */
+
 typedef struct ComVS {
     ComHeader hdr;
     uint32_t  len_bytes;
     uint8_t*  bytecode;
+#if USM_TEX_DIAG
+    uint32_t  dbg_fnv;
+#endif
     int       is_skinned;
     int       wvp_base;
     int       bone_base;
@@ -519,6 +532,9 @@ typedef struct ComPS {
     ComHeader hdr;
     uint32_t  len_bytes;
     uint8_t*  bytecode;
+#if USM_TEX_DIAG
+    uint32_t  dbg_fnv;
+#endif
     int       stage1_mode; /* 0..12 */
     int       stage2_mode; /* 0=off, 1=add, 2=mul_rgb, 3=mul_alpha, 4=ps8_water_alpha */
     int       color_src;   /* 0=v0, 1=c0, 2=c2, 3=tex_only */
@@ -789,6 +805,97 @@ static uint32_t usm_dbg_fbits(float f) {
 }
 #endif
 /* USM_SHADER_DBG_END */
+
+#if USM_TEX_DIAG
+static uint32_t td_fnv1a(const uint8_t* p, uint32_t n) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0u; i < n; i++) {
+        h ^= (uint32_t)p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+typedef struct TdTexStat {
+    uint8_t  valid;
+    uint8_t  min_rgb[3];
+    uint8_t  avg_rgb[3];
+    uint8_t  max_rgb[3];
+    uint8_t  min_a;
+    uint8_t  avg_a;
+    uint8_t  max_a;
+    uint16_t w;
+    uint16_t h;
+    uint32_t fmt;
+} TdTexStat;
+
+static TdTexStat g_td_tex_stat[MAX_TEX_SLOT];
+
+static void td_record_tex_stat(uint32_t id, uint32_t d3d_fmt, uint32_t w, uint32_t h,
+                               const uint8_t* src, uint32_t bytes) {
+    if (id >= MAX_TEX_SLOT || !src || bytes == 0u || w == 0u || h == 0u) return;
+    uint32_t minr = 255u, ming = 255u, minb = 255u, mina = 255u;
+    uint32_t maxr = 0u,   maxg = 0u,   maxb = 0u,   maxa = 0u;
+    uint64_t sumr = 0u,   sumg = 0u,   sumb = 0u,   suma = 0u;
+    uint32_t cnt = 0u;
+
+    if (d3d_fmt == D3DFMT_A8R8G8B8 || d3d_fmt == D3DFMT_X8R8G8B8 ||
+        d3d_fmt == D3DFMT_A8B8G8R8 || d3d_fmt == D3DFMT_X8B8G8R8) {
+        uint32_t npx = bytes >> 2;
+        uint32_t step = (npx > 256u) ? (npx / 256u) : 1u;
+        int is_abgr = (d3d_fmt == D3DFMT_A8B8G8R8 || d3d_fmt == D3DFMT_X8B8G8R8);
+        for (uint32_t i = 0u; i < npx; i += step) {
+            const uint8_t* p = src + i * 4u;
+            uint32_t r = is_abgr ? p[0] : p[2];
+            uint32_t g = p[1];
+            uint32_t b = is_abgr ? p[2] : p[0];
+            uint32_t a = p[3];
+            if (r < minr) minr = r;
+            if (r > maxr) maxr = r;
+            if (g < ming) ming = g;
+            if (g > maxg) maxg = g;
+            if (b < minb) minb = b;
+            if (b > maxb) maxb = b;
+            if (a < mina) mina = a;
+            if (a > maxa) maxa = a;
+            sumr += r; sumg += g; sumb += b; suma += a; cnt++;
+        }
+    } else if (d3d_fmt == D3DFMT_DXT1 || d3d_fmt == D3DFMT_DXT2 ||
+               d3d_fmt == D3DFMT_DXT3 || d3d_fmt == D3DFMT_DXT4 ||
+               d3d_fmt == D3DFMT_DXT5) {
+        uint32_t bsz = (d3d_fmt == D3DFMT_DXT1) ? 8u : 16u;
+        uint32_t co  = (d3d_fmt == D3DFMT_DXT1) ? 0u : 8u;
+        uint32_t nblk = bytes / bsz;
+        uint32_t step = (nblk > 128u) ? (nblk / 128u) : 1u;
+        for (uint32_t i = 0u; i < nblk; i += step) {
+            const uint8_t* bp = src + i * bsz;
+            uint16_t c0 = (uint16_t)bp[co] | ((uint16_t)bp[co + 1u] << 8);
+            uint16_t c1 = (uint16_t)bp[co + 2u] | ((uint16_t)bp[co + 3u] << 8);
+            uint32_t r = ((((c0 >> 11) & 31u) + ((c1 >> 11) & 31u)) * 255u) / 62u;
+            uint32_t g = ((((c0 >> 5)  & 63u) + ((c1 >> 5)  & 63u)) * 255u) / 126u;
+            uint32_t b = (((c0 & 31u)         + (c1 & 31u))         * 255u) / 62u;
+            uint32_t a = (d3d_fmt == D3DFMT_DXT1) ? 255u : bp[0];
+            if (r < minr) minr = r;
+            if (r > maxr) maxr = r;
+            if (g < ming) ming = g;
+            if (g > maxg) maxg = g;
+            if (b < minb) minb = b;
+            if (b > maxb) maxb = b;
+            if (a < mina) mina = a;
+            if (a > maxa) maxa = a;
+            sumr += r; sumg += g; sumb += b; suma += a; cnt++;
+        }
+    }
+    if (cnt == 0u) return;
+    TdTexStat* st = &g_td_tex_stat[id];
+    st->valid = 1u;
+    st->min_rgb[0] = (uint8_t)minr; st->min_rgb[1] = (uint8_t)ming; st->min_rgb[2] = (uint8_t)minb;
+    st->avg_rgb[0] = (uint8_t)(sumr / cnt); st->avg_rgb[1] = (uint8_t)(sumg / cnt); st->avg_rgb[2] = (uint8_t)(sumb / cnt);
+    st->max_rgb[0] = (uint8_t)maxr; st->max_rgb[1] = (uint8_t)maxg; st->max_rgb[2] = (uint8_t)maxb;
+    st->min_a = (uint8_t)mina; st->avg_a = (uint8_t)(suma / cnt); st->max_a = (uint8_t)maxa;
+    st->w = (uint16_t)w; st->h = (uint16_t)h; st->fmt = d3d_fmt;
+}
+#endif
 
 /* -------------------------------------------------------------------------
  * Coalescing Staging Arena Allocator (backed by win32_get_staging_arena)
@@ -1383,11 +1490,13 @@ static uint32_t        g_vram_tex_total  = 0u;
 
 /* Shaders & Resolved Uniform / Attribute Handles */
 enum {
-    FP_VARIANT_S0   = 0,
-    FP_VARIANT_S1   = 1,
-    FP_VARIANT_FULL = 2,
-    FP_VARIANT_POST = 3,
-    FP_VARIANT_COUNT = 4
+    FP_VARIANT_S0    = 0,
+    FP_VARIANT_S1    = 1,
+    FP_VARIANT_S2    = 2,
+    FP_VARIANT_WATER = 3,
+    FP_VARIANT_FULL  = 4,
+    FP_VARIANT_POST  = 5,
+    FP_VARIANT_COUNT = 6
 };
 static const rsxVertexProgram*   g_vp        = NULL;
 static const rsxVertexProgram*   g_vp_skin   = NULL;
@@ -2171,6 +2280,8 @@ static void rsx_bind_shaders_and_init_constants(void) {
     const rsxFragmentProgram* const k_fp_bins[FP_VARIANT_COUNT] = {
         (const rsxFragmentProgram*)usm_fp_s0_fpo,
         (const rsxFragmentProgram*)usm_fp_s1_fpo,
+        (const rsxFragmentProgram*)usm_fp_s2_fpo,
+        (const rsxFragmentProgram*)usm_fp_water_fpo,
         (const rsxFragmentProgram*)usm_fshader_fpo,
         (const rsxFragmentProgram*)usm_fp_post_fpo
     };
@@ -2208,10 +2319,11 @@ static void rsx_bind_shaders_and_init_constants(void) {
     for (int i = 0; i < 8; i++) {
         if (k_vp_fp_consts[i]) vp_fp_ok++;
     }
-    rc_log("[D3D9-RSX] Shaders loaded: VP=%u B (%u regs, vc=%d mvp=%d, vp_fp_ok=%d/8), vp_skin=%uB(%ur), FP s0=%u B s1=%u B full=%u B post=%u B\n",
+    rc_log("[D3D9-RSX] Shaders loaded: VP=%u B (%u regs, vc=%d mvp=%d, vp_fp_ok=%d/8), vp_skin=%uB(%ur), FP s0=%u B s1=%u B s2=%u B water=%u B full=%u B post=%u B\n",
            g_vp_size, g_vp->num_regs, g_vc_base_reg, g_mvp_base_reg, vp_fp_ok,
            g_vp_skin_size, g_vp_skin ? g_vp_skin->num_regs : 0u,
            g_fp_sizes[FP_VARIANT_S0], g_fp_sizes[FP_VARIANT_S1],
+           g_fp_sizes[FP_VARIANT_S2], g_fp_sizes[FP_VARIANT_WATER],
            g_fp_sizes[FP_VARIANT_FULL], g_fp_sizes[FP_VARIANT_POST]);
 }
 
@@ -2747,6 +2859,131 @@ static void rsx_bind_sampler_tex(uint8_t unit, RsxTex* tex,
                      force_linear_post ? GCM_TEXTURE_LINEAR : eff_minf,
                      force_linear_post ? GCM_TEXTURE_LINEAR : magf,
                      GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+#if USM_TEX_DIAG
+    if (tex && tex->vram_ptr && (tex->height == 1u || tex->id == 28u || tex->id == 54u)) {
+        static uint64_t s_td_samp_keys[24];
+        static uint32_t s_td_samp_cnt = 0u;
+        uint64_t sk = ((uint64_t)tex->id << 40) | ((uint64_t)unit << 36) |
+                      ((uint64_t)addr_u << 28) | ((uint64_t)addr_v << 20) |
+                      ((uint64_t)eff_minf << 12) | ((uint64_t)magf << 4) | (uint64_t)gt.mipmap;
+        int seen = 0;
+        for (uint32_t k = 0u; k < s_td_samp_cnt; k++) {
+            if (s_td_samp_keys[k] == sk) { seen = 1; break; }
+        }
+        if (!seen && s_td_samp_cnt < 24u) {
+            s_td_samp_keys[s_td_samp_cnt++] = sk;
+            rc_log("[TDIAG-SAMP] u=%u id=%u %ux%u gfmt=0x%x swz=%u mips=%u maxlod=%u pitch=%u off=0x%x remap=0x%x au=%u av=%u fc=%d min=%u mag=%u aniso=%u\n",
+                   unit, tex->id, tex->width, tex->height, gt.format, (unsigned)tex->swizzled,
+                   gt.mipmap, maxlod, gt.pitch, gt.offset, gt.remap,
+                   addr_u, addr_v, force_clamp, eff_minf, magf, aniso_code);
+        }
+    }
+#endif
+}
+
+static uint32_t g_ds3_glyph_vram_off   = 0u;
+static int      g_ds3_glyph_init_tried = 0;
+
+static uint32_t ensure_ds3_glyph_atlas(void) {
+    if (!g_ds3_glyph_init_tried) {
+        g_ds3_glyph_init_tried = 1;
+        uint8_t* ptr = NULL;
+        uint32_t off = d3d9_rsx_overlay_alloc_vram(DS3_GLYPH_ATLAS_BYTES, &ptr);
+        if (ptr && off) {
+            ds3_glyphs_render_atlas((uint32_t*)ptr);
+            rsx_dcache_flush_range(ptr, DS3_GLYPH_ATLAS_BYTES);
+            g_ds3_glyph_vram_off = off;
+        }
+    }
+    return g_ds3_glyph_vram_off;
+}
+
+uint32_t d3d9_rsx_get_glyph_atlas_vram(uint32_t* out_w, uint32_t* out_h, uint32_t* out_pitch) {
+    uint32_t off = ensure_ds3_glyph_atlas();
+    if (out_w)     *out_w     = DS3_GLYPH_ATLAS_W;
+    if (out_h)     *out_h     = DS3_GLYPH_ATLAS_H;
+    if (out_pitch) *out_pitch = DS3_GLYPH_ATLAS_W * 4u;
+    return off;
+}
+
+static void rsx_bind_ds3_glyph_atlas(uint8_t unit) {
+    uint32_t off = ensure_ds3_glyph_atlas();
+    if (!off || !g_ctx) return;
+    gcmTexture gt;
+    memset(&gt, 0, sizeof(gt));
+    gt.format    = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN | GCM_TEXTURE_FORMAT_NRM;
+    gt.mipmap    = 1u;
+    gt.dimension = GCM_TEXTURE_DIMS_2D;
+    gt.cubemap   = GCM_FALSE;
+    gt.remap     = rsx_remap_rgba_default();
+    gt.width     = (u16)DS3_GLYPH_ATLAS_W;
+    gt.height    = (u16)DS3_GLYPH_ATLAS_H;
+    gt.depth     = 1u;
+    gt.location  = GCM_LOCATION_RSX;
+    gt.pitch     = DS3_GLYPH_ATLAS_W * 4u;
+    gt.offset    = off;
+    rsxLoadTexture(g_ctx, unit, &gt);
+    rsxTextureControl(g_ctx, unit, GCM_TRUE, 0u, 0u, GCM_TEXTURE_MAX_ANISO_1);
+    rsxTextureWrapMode(g_ctx, unit, GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE,
+                       GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_UNSIGNED_REMAP_NORMAL,
+                       GCM_TEXTURE_ZFUNC_LESS, 0u);
+    rsxTextureFilter(g_ctx, unit, 0u, GCM_TEXTURE_LINEAR, GCM_TEXTURE_LINEAR,
+                     GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+    rsxInvalidateTextureCache(g_ctx, GCM_INVALIDATE_TEXTURE);
+}
+
+/* Intercept font icon quads emitted by native.c f_7791a0 (sentinel UVs 1000+k, -1000)
+ * and swap in the procedural DualShock 3 RGBA atlas while resetting RGB to white. */
+static int rsx_try_patch_icon_quad(const CmdDrawData* dd, uint8_t* vptr) {
+    if (!dd || !vptr || dd->u_ps_ctrl[0] > 0.5f ||
+        dd->num_verts < 3u || dd->num_verts > 6u || dd->rsx_stride == 0u ||
+        (uint64_t)dd->num_verts * (uint64_t)dd->rsx_stride > (uint64_t)dd->inline_vb_bytes) {
+        return 0;
+    }
+    const RsxAttrDesc* tc_ad  = NULL;
+    const RsxAttrDesc* col_ad = NULL;
+    for (uint32_t a = 0u; a < dd->attr_count; a++) {
+        const RsxAttrDesc* ad = &dd->attrs[a];
+        if (ad->slot == 6u && ad->dst_type == GCM_VERTEX_DATA_TYPE_F32 &&
+            ad->dst_elems >= 2u && ad->dst_offset + 8u <= dd->rsx_stride) {
+            tc_ad = ad;
+        } else if (ad->slot == 3u) {
+            col_ad = ad;
+        }
+    }
+    if (!tc_ad) return 0;
+
+    float umin = 1e9f;
+    for (uint32_t v = 0u; v < dd->num_verts; v++) {
+        const float* tc = (const float*)(vptr + v * dd->rsx_stride + tc_ad->dst_offset);
+        float u = tc[0], w = tc[1];
+        if (!(u > 999.5f && u < 1009.5f && w > -1000.5f && w < -998.5f)) {
+            return 0;
+        }
+        if (u < umin) umin = u;
+    }
+    int slot = (int)(umin + 0.5f) - 1000;
+    if (slot < 0 || slot >= (int)DS3_GLYPH_SLOT_COUNT) return 0;
+    if (!ensure_ds3_glyph_atlas()) return 0;
+
+    for (uint32_t v = 0u; v < dd->num_verts; v++) {
+        float* tc = (float*)(vptr + v * dd->rsx_stride + tc_ad->dst_offset);
+        tc[0] = ((float)slot + ((tc[0] - umin > 0.5f) ? 1.0f : 0.0f)) * (1.0f / (float)DS3_GLYPH_SLOT_COUNT);
+        tc[1] = (tc[1] + 1000.0f > 0.5f) ? 1.0f : 0.0f;
+        if (col_ad) {
+            uint8_t* cp = vptr + v * dd->rsx_stride + col_ad->dst_offset;
+            if (col_ad->dst_type == GCM_VERTEX_DATA_TYPE_U8 && col_ad->dst_offset + 4u <= dd->rsx_stride) {
+                cp[0] = 0xFFu; cp[1] = 0xFFu; cp[2] = 0xFFu;
+            } else if (col_ad->dst_type == GCM_VERTEX_DATA_TYPE_F32 &&
+                       col_ad->dst_elems >= 3u && col_ad->dst_offset + 12u <= dd->rsx_stride) {
+                float* cf = (float*)cp;
+                cf[0] = 1.0f; cf[1] = 1.0f; cf[2] = 1.0f;
+            }
+        }
+    }
+    rsx_bind_ds3_glyph_atlas(g_fp_sampler_idx[0]);
+    g_rsx_cache.samp_valid[0] = 0;
+    return 1;
 }
 
 static void rsx_bind_raw_rt_sampler(uint8_t unit, uint32_t off, uint32_t w, uint32_t h, uint32_t pitch) {
@@ -3231,6 +3468,62 @@ static void exec_cmd_upload_tex(const CmdUploadTexData* ut) {
             ? (t->mip_offsets[ut->level + 1u] - lvl_off)
             : (t->vram_bytes - lvl_off);
         rsx_dcache_flush_range(t->vram_ptr + lvl_off, lvl_bytes);
+#if USM_TEX_DIAG
+        if (ut->level == 0u) {
+            uint32_t lw0 = w, lh0 = h;
+            td_record_tex_stat(ut->id, ut->d3d_fmt, lw0, lh0, ut->xdr_copy, ut->data_bytes);
+            if ((ut->d3d_fmt == D3DFMT_DXT2 || ut->d3d_fmt == D3DFMT_DXT3) &&
+                (ut->id == 796u || ut->id == 798u || ut->id == 799u || ut->id == 800u ||
+                 ut->id == 804u || ut->id == 805u || ut->id == 819u || ut->id == 837u)) {
+                uint32_t bw0 = (lw0 + 3u) >> 2, bh0 = (lh0 + 3u) >> 2;
+                uint32_t nblk = bw0 * bh0;
+                uint32_t n0 = 0u, nlow = 0u, nhi = 0u, n255 = 0u;
+                for (uint32_t bi = 0u; bi < nblk && (bi + 1u) * 16u <= ut->data_bytes; bi++) {
+                    const uint8_t* bp = ut->xdr_copy + bi * 16u;
+                    for (uint32_t p = 0u; p < 16u; p++) {
+                        uint8_t nib = (p & 1u) ? (bp[p >> 1] >> 4) : (bp[p >> 1] & 0x0Fu);
+                        if (nib == 0u) n0++;
+                        else if (nib <= 7u) nlow++;
+                        else if (nib < 15u) nhi++;
+                        else n255++;
+                    }
+                }
+                const uint8_t* b0 = ut->xdr_copy;
+                rc_log("[DXT3-HIST] id=%u %ux%u swz=%u lv=%u up_lv=%u pitch=%u bytes=%u gfmt=0x%x remap=0x%x a=[0:%u 1-7:%u 8-14:%u 15:%u] b0=%02x%02x%02x%02x%02x%02x%02x%02x_%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                       ut->id, lw0, lh0, (unsigned)t->swizzled, (unsigned)t->levels, (unsigned)t->uploaded_levels,
+                       t->pitch, ut->data_bytes, gfmt, t->remap, n0, nlow, nhi, n255,
+                       b0[0],b0[1],b0[2],b0[3],b0[4],b0[5],b0[6],b0[7],
+                       b0[8],b0[9],b0[10],b0[11],b0[12],b0[13],b0[14],b0[15]);
+            }
+            if (lh0 == 1u || ut->id == 28u || ut->id == 54u) {
+                static uint32_t s_td_h1_logged = 0u;
+                if (s_td_h1_logged < 32u) {
+                    s_td_h1_logged++;
+                    rc_log("[TDIAG-TEX] id=%u %ux%u d3dfmt=0x%x gfmt=0x%x swz=%u lv=%u pitch=%u bytes=%u voff=0x%x remap=0x%x elem=%u\n",
+                           ut->id, lw0, lh0, ut->d3d_fmt, gfmt, (unsigned)t->swizzled,
+                           levels, t->pitch, ut->data_bytes, t->vram_off, t->remap, elem_bytes);
+                    if (elem_bytes == 4u && ut->data_bytes >= 4u) {
+                        static const uint32_t k_idx[9] = { 0u, 16u, 32u, 64u, 96u, 128u, 192u, 240u, 255u };
+                        char sx[160], sv[160];
+                        int px = 0, pv = 0;
+                        uint32_t max_i = (ut->data_bytes >> 2) - 1u;
+                        for (int k = 0; k < 9; k++) {
+                            uint32_t ix = (k_idx[k] <= max_i) ? k_idx[k] : max_i;
+                            uint32_t le = 0u, be = 0u;
+                            memcpy(&le, ut->xdr_copy + ix * 4u, 4u);
+                            if (ix * 4u + 4u <= lvl_bytes) {
+                                memcpy(&be, t->vram_ptr + lvl_off + ix * 4u, 4u);
+                            }
+                            px += snprintf(sx + px, (size_t)(sizeof(sx) - px), " %u:%08x", ix, le);
+                            pv += snprintf(sv + pv, (size_t)(sizeof(sv) - pv), " %u:%08x", ix, be);
+                        }
+                        rc_log("  XDR_LE:%s\n", sx);
+                        rc_log("  VRM_BE:%s\n", sv);
+                    }
+                }
+            }
+        }
+#endif
     }
 
     g_tex_cache_dirty = 1;
@@ -3828,7 +4121,18 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
      * is byte-for-byte the pre-existing one. */
     const uint32_t diag_mode0 = (dd->u_ps_ctrl[0] == 0.0f) ? 1u : 0u;
     const uint32_t diag_atest_off = (diag_mode0 && telemetry_rsx_diag_alpha_test_off()) ? 1u : 0u;
-    const uint32_t diag_blend_off = (diag_mode0 && telemetry_rsx_diag_blend_off()) ? 1u : 0u;
+    const int diag_bo_mode = diag_mode0 ? telemetry_rsx_diag_blend_off() : 0;
+    const uint32_t diag_blend_off = (diag_bo_mode == 1) ? 1u : 0u;
+    if (diag_bo_mode >= 2 && dd->to_offscreen_rt && dd->blend_en && dd->u_fog[2] > 0.5f) {
+        int s0_only = (dd->u_tex_mask[1] < 0.5f && dd->u_tex_mask[2] < 0.5f && dd->u_tex_mask[3] < 0.5f);
+        if (diag_bo_mode == 3 && s0_only) return;
+        if (diag_bo_mode == 4 && dd->src_blend == 5u && dd->dst_blend == 2u) return;
+        if (diag_bo_mode == 2 && s0_only) {
+            uint32_t tid0 = dd->samp.tex_id[0];
+            RsxTex* tx0 = (tid0 > 0u && tid0 < MAX_TEX_SLOT) ? g_rsx_texs[tid0] : NULL;
+            if (tx0 && tx0->gcm_fmt == GCM_TEXTURE_FORMAT_DXT23) return;
+        }
+    }
     const uint32_t eff_alpha_test_en = diag_atest_off ? 0u : dd->alpha_test_en;
     const uint32_t eff_blend_en      = diag_blend_off ? 0u : dd->blend_en;
     if (diag_atest_off || diag_blend_off) {
@@ -4117,30 +4421,35 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
 #undef RSX_SET_VP4
     }
 
-    /* A1.1: Select specialized FP variant (S0 / S1 / FULL) when fp_variants=1.
-     * Force FULL whenever cel_shading or white_webs is active because S0/S1 omit
+    /* A1.1 / A3.3: Select specialized FP variant (S0 / S1 / S2 / WATER / FULL) when fp_variants=1.
+     * Force FULL whenever cel_shading or white_webs is active because S0/S1/S2/WATER omit
      * i.f_ctrl.y (cel) and i.f_ctrl.z (white webs). */
     int fp_var = FP_VARIANT_FULL;
-    uint32_t max_samp_bind = MAX_SAMPLERS;
+    uint32_t samp_bind_mask = 0xFu;
     if (telemetry_get_fp_variants() && dd->u_ps_ctrl[0] <= 0.5f &&
         !g_cfg_cel_shading && !g_cfg_white_webs) {
-        int has_s23 = (dd->u_tex_mask[2] > 0.5f || dd->u_tex_mask[3] > 0.5f ||
-                       dd->u_stage1[2] > 0.001f || dd->u_stage1[3] > 0.001f ||
-                       dd->u_stage1[0] > 10.5f);
-        int has_s1  = (dd->u_tex_mask[1] > 0.5f && dd->u_stage1[0] > 0.5f);
-        if (!has_s23 && !has_s1) {
+        float s1_eff = (dd->u_tex_mask[1] > 0.5f) ? dd->u_stage1[0] : 0.0f;
+        int has_s2   = (dd->u_tex_mask[2] > 0.5f && dd->u_stage1[2] > 0.001f);
+        int has_s3   = (dd->u_tex_mask[3] > 0.5f && dd->u_stage1[3] > 0.001f);
+        if (s1_eff < 0.5f && !has_s2 && !has_s3) {
             fp_var = FP_VARIANT_S0;
-            max_samp_bind = 1u;
-        } else if (!has_s23) {
+            samp_bind_mask = 0x1u;
+        } else if (s1_eff > 0.5f && s1_eff < 10.5f && !has_s2 && !has_s3) {
             fp_var = FP_VARIANT_S1;
-            max_samp_bind = 2u;
+            samp_bind_mask = 0x3u;
+        } else if (s1_eff < 0.5f && has_s2 && !has_s3) {
+            fp_var = FP_VARIANT_S2;
+            samp_bind_mask = 0x5u;
+        } else if (s1_eff < 0.5f || (s1_eff > 8.5f && s1_eff < 11.5f)) {
+            fp_var = FP_VARIANT_WATER;
+            samp_bind_mask = 0xFu; /* usm_fp_water samples all 4 units (s0..s3) */
         }
     }
     rsx_select_and_bind_fp(fp_var);
     if (dd->u_ps_ctrl[0] <= 0.5f) {
-        if (fp_var == FP_VARIANT_S0)      g_perf_fp_s0_cnt++;
-        else if (fp_var == FP_VARIANT_S1) g_perf_fp_s1_cnt++;
-        else                              g_perf_fp_full_cnt++;
+        if (fp_var == FP_VARIANT_S0)        g_perf_fp_s0_cnt++;
+        else if (fp_var != FP_VARIANT_FULL) g_perf_fp_s1_cnt++;
+        else                                g_perf_fp_full_cnt++;
     }
 
     /* Fragment shader constants (packed directly via VP40 TEXCOORD2..7) */
@@ -4154,7 +4463,8 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         g_tex_cache_dirty = 0;
     }
 
-    for (uint32_t s = 0u; s < max_samp_bind; s++) {
+    for (uint32_t s = 0u; s < MAX_SAMPLERS; s++) {
+        if (!(samp_bind_mask & (1u << s))) continue;
         uint32_t tid = dd->samp.tex_id[s];
         if (!g_rsx_cache.samp_valid[s] || g_rsx_cache.samp_tex_id[s] != tid ||
             g_rsx_cache.samp_au[s] != dd->samp.addr_u[s] || g_rsx_cache.samp_av[s] != dd->samp.addr_v[s] ||
@@ -4525,6 +4835,7 @@ static void exec_cmd_draw(const CmdDrawData* dd) {
         vb_vram_off = geo_ring_alloc(dd->inline_vb_bytes, &vptr);
         if (!vptr) return;
         memcpy(vptr, vb_src, dd->inline_vb_bytes);
+        (void)rsx_try_patch_icon_quad(dd, vptr);
         if (dd->inline_ib_bytes > 0u) {
             rsx_dcache_flush_range_nosync(vptr, dd->inline_vb_bytes);
         } else {
@@ -6691,6 +7002,385 @@ static void submit_draw_command(ComDevice* dev, uint32_t prim_type, uint32_t pri
         }
     }
 #endif
+
+#if USM_TEX_DIAG
+    {
+        uint32_t vs_fnv = st->vs ? st->vs->dbg_fnv : 0u;
+        uint32_t ps_fnv = st->ps ? st->ps->dbg_fnv : 0u;
+        uint32_t t0id = dd->samp.tex_id[0];
+        uint32_t t1id = dd->samp.tex_id[1];
+        uint32_t t2id = dd->samp.tex_id[2];
+        uint32_t t3id = dd->samp.tex_id[3];
+        uint32_t rt_id = dd->to_offscreen_rt ? dd->rt_tex_id : 0u;
+
+        /* Bucket 1: PS#1 / PS#2 / tc2_gen_mode==1 (black walls & bleachers; scene renders to rt=5!) */
+        int is_ps12_or_tc2 = st->vs && st->ps &&
+            (st->vs->tc2_gen_mode == 1 || ps_fnv == 0xed8c30fbu || ps_fnv == 0x80239f83u);
+        if (is_ps12_or_tc2) {
+            static uint32_t s_b1_keys[24];
+            static uint32_t s_b1_cnt = 0u;
+            uint32_t bk = vs_fnv ^ (ps_fnv * 31u) ^ (t2id * 131u) ^ (t3id * 977u) ^ (t0id * 17u);
+            int seen = 0;
+            for (uint32_t k = 0u; k < s_b1_cnt; k++) if (s_b1_keys[k] == bk) { seen = 1; break; }
+            if (!seen && s_b1_cnt < 24u) {
+                s_b1_keys[s_b1_cnt++] = bk;
+                float v0p[4] = { 0, 0, 0, 1 };
+                uint8_t v0c[4] = { 0, 0, 0, 0 };
+                uint8_t v1c[4] = { 0, 0, 0, 0 };
+                float v0tc0[2] = { 0, 0 };
+                const uint8_t* sraw0 = use_up_v ? (const uint8_t*)up_verts
+                    : ((st->stream_vb[0] && st->stream_vb[0]->shadow)
+                       ? (st->stream_vb[0]->shadow + st->stream_offset[0]) : NULL);
+                uint32_t sstr0 = use_up_v ? up_vstride : st->stream_stride[0];
+                uint32_t vb0 = use_up_v ? actual_min_v : (base_v + actual_min_v);
+                if (sraw0 && sstr0 > 0u) {
+                    for (uint32_t a = 0u; a < lay.attr_count; a++) {
+                        const RsxAttrDesc* ad = &lay.attrs[a];
+                        if (ad->src_stream != 0u) continue;
+                        const uint8_t* p = sraw0 + vb0 * sstr0 + ad->src_offset;
+                        if (ad->slot == 0u && ad->src_type <= D3DDECLTYPE_FLOAT4) {
+                            for (uint32_t c = 0u; c < 3u && c <= ad->src_type; c++) v0p[c] = read_le_f32_bytes(p + c * 4u);
+                        } else if (ad->slot == 3u && ad->dst_type == GCM_VERTEX_DATA_TYPE_U8) {
+                            v0c[0] = ad->swap_bgra ? p[2] : p[0];
+                            v0c[1] = p[1];
+                            v0c[2] = ad->swap_bgra ? p[0] : p[2];
+                            v0c[3] = p[3];
+                            if (vert_count > 1u) {
+                                const uint8_t* p1 = sraw0 + (vb0 + 1u) * sstr0 + ad->src_offset;
+                                v1c[0] = ad->swap_bgra ? p1[2] : p1[0];
+                                v1c[1] = p1[1];
+                                v1c[2] = ad->swap_bgra ? p1[0] : p1[2];
+                                v1c[3] = p1[3];
+                            }
+                        } else if (ad->slot == 6u && ad->src_type >= D3DDECLTYPE_FLOAT2 && ad->src_type <= D3DDECLTYPE_FLOAT4) {
+                            v0tc0[0] = read_le_f32_bytes(p);
+                            v0tc0[1] = read_le_f32_bytes(p + 4u);
+                        }
+                    }
+                }
+                float wy = v0p[0] * dd->u_tc2_u[0] + v0p[1] * dd->u_tc2_u[1] + v0p[2] * dd->u_tc2_u[2] + dd->u_tc2_u[3];
+                float h2 = (wy + dd->u_tc2_v[1]) * dd->u_tc2_v[0];
+                float h3 = (wy + dd->u_tc2_v[3]) * dd->u_tc2_v[2];
+                float pw = v0p[0] * dd->u_mvp[12] + v0p[1] * dd->u_mvp[13] + v0p[2] * dd->u_mvp[14] + dd->u_mvp[15];
+                float fog_f = (pw - dd->u_fog[0]) * dd->u_fog[1];
+                if (fog_f < 0.0f) fog_f = 0.0f;
+                if (fog_f > 1.0f) fog_f = 1.0f;
+                fog_f *= dd->u_fog[2];
+                rc_log("[TDIAG-B1] f=%u rt=%d/%u vs=%08x ps=%08x pc=%u tc2m=%d s1=%d s2=%d cm=%.0f t=(%u,%u,%u,%u) tm=(%.0f,%.0f,%.0f,%.0f)\n",
+                       g_rt_frame_idx, dd->to_offscreen_rt, rt_id, vs_fnv, ps_fnv, prim_count, st->vs->tc2_gen_mode,
+                       st->ps->stage1_mode, st->ps->stage2_mode, dd->u_mode[1],
+                       t0id, t1id, t2id, t3id,
+                       dd->u_tex_mask[0], dd->u_tex_mask[1], dd->u_tex_mask[2], dd->u_tex_mask[3]);
+                rc_log("  ldir=(%.3f,%.3f,%.3f,%.1f) tc2u=(%.3g,%.3g,%.3g,%.3g) tc2v=(%.3g,%.3g,%.3g,%.3g) mat=(%.3f,%.3f,%.3f,%.3f)\n",
+                       dd->u_light_dir[0], dd->u_light_dir[1], dd->u_light_dir[2], dd->u_light_dir[3],
+                       dd->u_tc2_u[0], dd->u_tc2_u[1], dd->u_tc2_u[2], dd->u_tc2_u[3],
+                       dd->u_tc2_v[0], dd->u_tc2_v[1], dd->u_tc2_v[2], dd->u_tc2_v[3],
+                       dd->u_mat[0], dd->u_mat[1], dd->u_mat[2], dd->u_mat[3]);
+                rc_log("  c1=(%.3g,%.3g,%.3g,%.3g) c8=(%.3g,%.3g,%.3g,%.3g) c9=(%.3g,%.3g,%.3g,%.3g) c10=(%.3g,%.3g,%.3g,%.3g) c15=(%.3g,%.3g,%.3g,%.3g)\n",
+                       st->vs_c[1][0], st->vs_c[1][1], st->vs_c[1][2], st->vs_c[1][3],
+                       st->vs_c[8][0], st->vs_c[8][1], st->vs_c[8][2], st->vs_c[8][3],
+                       st->vs_c[9][0], st->vs_c[9][1], st->vs_c[9][2], st->vs_c[9][3],
+                       st->vs_c[10][0], st->vs_c[10][1], st->vs_c[10][2], st->vs_c[10][3],
+                       st->vs_c[15][0], st->vs_c[15][1], st->vs_c[15][2], st->vs_c[15][3]);
+                rc_log("  v0=(%.2f,%.2f,%.2f) col0=(%u,%u,%u,%u) col1=(%u,%u,%u,%u) tc0=(%.3f,%.3f) wy=%.2f h2=%.4f h3=%.4f pw=%.2f fog=(%.1f,%.4f,%.1f,%.1f) fogf=%.3f fogc=(%.3f,%.3f,%.3f)\n",
+                       v0p[0], v0p[1], v0p[2], v0c[0], v0c[1], v0c[2], v0c[3],
+                       v1c[0], v1c[1], v1c[2], v1c[3], v0tc0[0], v0tc0[1],
+                       wy, h2, h3, pw, dd->u_fog[0], dd->u_fog[1], dd->u_fog[2], dd->u_fog[3],
+                       fog_f, dd->u_fogc[0], dd->u_fogc[1], dd->u_fogc[2]);
+                for (uint32_t s = 0u; s < MAX_SAMPLERS; s++) {
+                    uint32_t sid = dd->samp.tex_id[s];
+                    if (sid > 0u && sid < MAX_TEX_SLOT && g_td_tex_stat[sid].valid) {
+                        const TdTexStat* ts = &g_td_tex_stat[sid];
+                        rc_log("  T%ustat id=%u %ux%u fmt=0x%x min=(%u,%u,%u,%u) avg=(%u,%u,%u,%u) max=(%u,%u,%u,%u)\n",
+                               s, sid, ts->w, ts->h, ts->fmt,
+                               ts->min_rgb[0], ts->min_rgb[1], ts->min_rgb[2], ts->min_a,
+                               ts->avg_rgb[0], ts->avg_rgb[1], ts->avg_rgb[2], ts->avg_a,
+                               ts->max_rgb[0], ts->max_rgb[1], ts->max_rgb[2], ts->max_a);
+                    }
+                }
+                rc_log("  rs: z=%u zw=%u zf=%u bl=%u %u/%u at=%u af=%u ar=%u cm=0x%x st0=(%.0f,%.0f,%.0f,%.0f) st1=(%.0f,%.0f,%.0f,%.0f)\n",
+                       dd->z_en, dd->z_write, dd->z_func, dd->blend_en, dd->src_blend, dd->dst_blend,
+                       dd->alpha_test_en, dd->alpha_func, dd->alpha_ref, dd->color_mask,
+                       dd->u_stage0[0], dd->u_stage0[1], dd->u_stage0[2], dd->u_stage0[3],
+                       dd->u_stage1[0], dd->u_stage1[1], dd->u_stage1[2], dd->u_stage1[3]);
+            }
+        }
+
+        /* Bucket 2: is_building_lit != 0 (VS#42/#43/#45) */
+        if (st->vs && st->vs->is_building_lit != 0) {
+            static uint32_t s_b2_keys[12];
+            static uint32_t s_b2_cnt = 0u;
+            uint32_t bk = vs_fnv ^ (ps_fnv * 31u) ^ (t0id * 17u);
+            int seen = 0;
+            for (uint32_t k = 0u; k < s_b2_cnt; k++) if (s_b2_keys[k] == bk) { seen = 1; break; }
+            if (!seen && s_b2_cnt < 12u) {
+                s_b2_keys[s_b2_cnt++] = bk;
+                rc_log("[TDIAG-BL] f=%u rt=%d/%u vs=%08x ps=%08x bl=%d t=(%u,%u,%u,%u) mat=(%.3f,%.3f,%.3f,%.3f) amb=(%.3f,%.3f,%.3f,%.3f) c4=(%.2f,%.2f,%.2f) c5=(%.2f,%.2f,%.2f) c21=(%.2f,%.2f,%.2f)\n",
+                       g_rt_frame_idx, dd->to_offscreen_rt, rt_id, vs_fnv, ps_fnv, st->vs->is_building_lit,
+                       t0id, t1id, t2id, t3id,
+                       dd->u_mat[0], dd->u_mat[1], dd->u_mat[2], dd->u_mat[3],
+                       dd->u_amb[0], dd->u_amb[1], dd->u_amb[2], dd->u_amb[3],
+                       st->vs_c[4][0], st->vs_c[4][1], st->vs_c[4][2],
+                       st->vs_c[5][0], st->vs_c[5][1], st->vs_c[5][2],
+                       st->vs_c[21][0], st->vs_c[21][1], st->vs_c[21][2]);
+            }
+        }
+
+        /* Bucket 3a: shadow-alpha multiply shaders (PS#23/PS#24, stage1_mode == 9) */
+        if (st->ps && st->ps->stage1_mode == 9) {
+            static uint32_t s_b3a_keys[16];
+            static uint32_t s_b3a_cnt = 0u;
+            uint32_t bk = vs_fnv ^ (ps_fnv * 17u) ^ (rt_id * 131u) ^ (t1id * 29u) ^ (dd->blend_en << 2);
+            int seen = 0;
+            for (uint32_t k = 0u; k < s_b3a_cnt; k++) if (s_b3a_keys[k] == bk) { seen = 1; break; }
+            if (!seen && s_b3a_cnt < 16u) {
+                s_b3a_keys[s_b3a_cnt++] = bk;
+                rc_log("[TDIAG-SHD] f=%u vs=%08x ps=%08x pc=%u rt=%d/%u t=(%u,%u,%u,%u) s1=%d s2=%d bl=%u(%u/%u) at=%u(%u) fog=(%.1f,%.4f,%.1f) mat=(%.3f,%.3f,%.3f,%.3f)\n",
+                       g_rt_frame_idx, vs_fnv, ps_fnv, prim_count, dd->to_offscreen_rt, rt_id,
+                       t0id, t1id, t2id, t3id,
+                       st->ps->stage1_mode, st->ps->stage2_mode,
+                       dd->blend_en, dd->src_blend, dd->dst_blend, dd->alpha_test_en, dd->alpha_ref,
+                       dd->u_fog[0], dd->u_fog[1], dd->u_fog[2],
+                       dd->u_mat[0], dd->u_mat[1], dd->u_mat[2], dd->u_mat[3]);
+            }
+        }
+
+        /* Bucket 3b: Field draws (VS#23/VS#25), deduped without mat.a */
+        if (vs_fnv == 0xe6141b58u || vs_fnv == 0xb71b2f86u) {
+            static uint32_t s_b3_keys[20];
+            static uint32_t s_b3_cnt = 0u;
+            uint32_t bk = vs_fnv ^ (ps_fnv * 17u) ^ (rt_id * 131u) ^ (t0id * 13u) ^ (t1id * 29u) ^
+                          (dd->blend_en << 2) ^ ((dd->u_fog[2] > 0.5f ? 1u : 0u) << 3);
+            int seen = 0;
+            for (uint32_t k = 0u; k < s_b3_cnt; k++) if (s_b3_keys[k] == bk) { seen = 1; break; }
+            if (!seen && s_b3_cnt < 20u) {
+                s_b3_keys[s_b3_cnt++] = bk;
+                rc_log("[TDIAG-FLD] f=%u vs=%08x ps=%08x pc=%u rt=%d/%u t=(%u,%u,%u,%u) bl=%u(%u/%u) at=%u(%u) fog=(%.1f,%.4f,%.1f) mat=(%.3f,%.3f,%.3f,%.3f)\n",
+                       g_rt_frame_idx, vs_fnv, ps_fnv, prim_count, dd->to_offscreen_rt, rt_id,
+                       t0id, t1id, t2id, t3id,
+                       dd->blend_en, dd->src_blend, dd->dst_blend, dd->alpha_test_en, dd->alpha_ref,
+                       dd->u_fog[0], dd->u_fog[1], dd->u_fog[2],
+                       dd->u_mat[0], dd->u_mat[1], dd->u_mat[2], dd->u_mat[3]);
+            }
+        }
+
+        /* Bucket 4: Non-5 offscreen RTs (check if any shadow RT exists) */
+        if (dd->to_offscreen_rt && rt_id != 5u) {
+            static uint32_t s_b4_keys[16];
+            static uint32_t s_b4_cnt = 0u;
+            uint32_t bk = (rt_id * 977u) ^ (vs_fnv * 17u) ^ ps_fnv ^ (dd->rt_w << 4) ^ dd->rt_h;
+            int seen = 0;
+            for (uint32_t k = 0u; k < s_b4_cnt; k++) if (s_b4_keys[k] == bk) { seen = 1; break; }
+            if (!seen && s_b4_cnt < 16u) {
+                s_b4_keys[s_b4_cnt++] = bk;
+                rc_log("[TDIAG-RT] f=%u rt=%u/%ux%u vs=%08x ps=%08x wvp=%d umode=(%.1f,%.1f,%.1f) t=(%u,%u,%u,%u) bl=%u\n",
+                       g_rt_frame_idx, rt_id, dd->rt_w, dd->rt_h, vs_fnv, ps_fnv,
+                       st->vs ? st->vs->wvp_base : -99,
+                       dd->u_mode[0], dd->u_mode[1], dd->u_mode[2],
+                       t0id, t1id, t2id, t3id, dd->blend_en);
+            }
+        }
+
+        /* Bucket 6: Any 3D draw with very dark T0 or mat.rgb (skipping pure-black outline/shadow) */
+        if (dd->to_offscreen_rt && prim_count >= 4u && t0id > 0u && t0id < MAX_TEX_SLOT &&
+            g_td_tex_stat[t0id].valid &&
+            g_td_tex_stat[t0id].avg_rgb[0] < 32u && g_td_tex_stat[t0id].avg_rgb[1] < 32u &&
+            g_td_tex_stat[t0id].avg_rgb[2] < 32u) {
+            static uint32_t s_b6_keys[16];
+            static uint32_t s_b6_cnt = 0u;
+            uint32_t bk = vs_fnv ^ (ps_fnv * 31u) ^ (t0id * 17u);
+            int seen = 0;
+            for (uint32_t k = 0u; k < s_b6_cnt; k++) if (s_b6_keys[k] == bk) { seen = 1; break; }
+            if (!seen && s_b6_cnt < 16u) {
+                s_b6_keys[s_b6_cnt++] = bk;
+                const TdTexStat* ts = &g_td_tex_stat[t0id];
+                rc_log("[TDIAG-LOW] f=%u vs=%08x ps=%08x pc=%u t0=%u %ux%u fmt=0x%x avg=(%u,%u,%u,%u) max=(%u,%u,%u,%u) mat=(%.3f,%.3f,%.3f,%.3f)\n",
+                       g_rt_frame_idx, vs_fnv, ps_fnv, prim_count, t0id, ts->w, ts->h, ts->fmt,
+                       ts->avg_rgb[0], ts->avg_rgb[1], ts->avg_rgb[2], ts->avg_a,
+                       ts->max_rgb[0], ts->max_rgb[1], ts->max_rgb[2], ts->max_a,
+                       dd->u_mat[0], dd->u_mat[1], dd->u_mat[2], dd->u_mat[3]);
+            }
+        }
+        /* Bucket 7: [S0BIG] Full-frame audit of FP_VARIANT_S0 (no s1/s2/s3) blended
+         * draws on scene RT (rt=5) during steady stadium gameplay. Computes exact
+         * projected NDC bbox/area and vertex color/alpha range to isolate the huge
+         * flat S0 bl=1 polygons seen in USM000103 (blend_off=0 vs 1). */
+        {
+            static uint32_t s_s0_world_f0 = 0u;
+            static uint32_t s_s0_last_f   = 0u;
+            static uint32_t s_s0_fseq     = 0u;
+            static uint32_t s_s0_logged   = 0u;
+            if (s_s0_world_f0 == 0u && dd->to_offscreen_rt && rt_id == 5u && !lay.pos_is_rhw &&
+                dd->u_fog[2] > 0.5f && (vs_fnv == 0xb71b2f86u || vs_fnv == 0xe6141b58u)) {
+                s_s0_world_f0 = g_rt_frame_idx;
+                rc_log("[S0BIG-ARM] world_f0=%u dumping f=%u and f=%u\n",
+                       s_s0_world_f0, s_s0_world_f0 + 200u, s_s0_world_f0 + 400u);
+            }
+            if (g_rt_frame_idx != s_s0_last_f) {
+                s_s0_last_f = g_rt_frame_idx;
+                s_s0_fseq   = 0u;
+                s_s0_logged = 0u;
+            }
+            int is_dump_frame = (s_s0_world_f0 != 0u) &&
+                (g_rt_frame_idx == s_s0_world_f0 + 200u || g_rt_frame_idx == s_s0_world_f0 + 400u);
+            if (is_dump_frame && dd->to_offscreen_rt && rt_id == 5u && dd->blend_en &&
+                dd->u_tex_mask[1] < 0.5f && dd->u_tex_mask[2] < 0.5f && dd->u_tex_mask[3] < 0.5f) {
+                uint32_t seq = s_s0_fseq++;
+                const uint8_t* sr0 = use_up_v ? (const uint8_t*)up_verts
+                    : ((st->stream_vb[0] && st->stream_vb[0]->shadow)
+                       ? (st->stream_vb[0]->shadow + st->stream_offset[0]) : NULL);
+                uint32_t ss0 = use_up_v ? up_vstride : (st->stream_stride[0] ? st->stream_stride[0] : lay.rsx_stride);
+                uint32_t bv0 = use_up_v ? actual_min_v : (uint32_t)((int64_t)base_v + (int64_t)actual_min_v);
+                uint32_t vb_max_v = use_up_v ? (actual_min_v + vert_count)
+                    : ((st->stream_vb[0] && st->stream_vb[0]->shadow && ss0 > 0u &&
+                        st->stream_offset[0] < st->stream_vb[0]->shadow_size)
+                       ? (st->stream_vb[0]->shadow_size - st->stream_offset[0]) / ss0 : 0u);
+                int has_pos = 0, has_col = 0, behind = 0;
+                const RsxAttrDesc* ad_pos = NULL;
+                const RsxAttrDesc* ad_col = NULL;
+                for (uint32_t a = 0u; a < lay.attr_count; a++) {
+                    if (lay.attrs[a].src_stream != 0u) continue;
+                    if (lay.attrs[a].slot == 0u && lay.attrs[a].src_type <= D3DDECLTYPE_FLOAT4) ad_pos = &lay.attrs[a];
+                    else if (lay.attrs[a].slot == 3u && lay.attrs[a].dst_type == GCM_VERTEX_DATA_TYPE_U8) ad_col = &lay.attrs[a];
+                }
+                float nx0 = 9e9f, nx1 = -9e9f, ny0 = 9e9f, ny1 = -9e9f;
+                float wmin = 9e9f, wmax = -9e9f, zmin = 9e9f, zmax = -9e9f;
+                float p0[3] = {0,0,0}, p1[3] = {0,0,0};
+                uint32_t c_min_a = 255u, c_max_a = 0u;
+                uint8_t c0[4] = {255,255,255,255};
+                uint32_t nsample = 0u;
+                if (sr0 && ss0 > 0u && ad_pos && vert_count > 0u) {
+                    uint32_t nidx = is_indexed ? index_count : vert_count;
+                    uint32_t step = (nidx > 64u) ? (nidx / 64u) : 1u;
+                    for (uint32_t k = 0u; k < nidx && nsample < 64u; k += step) {
+                        uint32_t vi;
+                        if (is_indexed && have_idx_bytes && idx_bytes_ptr) {
+                            uint32_t rawi = is_ib_16 ? (uint32_t)read_le_u16_bytes(idx_bytes_ptr + k * 2u)
+                                                     : read_le_u32_bytes(idx_bytes_ptr + k * 4u);
+                            vi = use_up_v ? rawi : (uint32_t)((int64_t)base_v + (int64_t)rawi);
+                        } else {
+                            vi = bv0 + k;
+                        }
+                        if (vi >= vb_max_v) continue;
+                        const uint8_t* pv = sr0 + vi * ss0 + ad_pos->src_offset;
+                        float vx = read_le_f32_bytes(pv + 0u);
+                        float vy = (ad_pos->src_type >= D3DDECLTYPE_FLOAT2) ? read_le_f32_bytes(pv + 4u) : 0.0f;
+                        float vz = (ad_pos->src_type >= D3DDECLTYPE_FLOAT3) ? read_le_f32_bytes(pv + 8u) : 0.0f;
+                        float vw = (ad_pos->src_type >= D3DDECLTYPE_FLOAT4 && !is_particle_uv) ? read_le_f32_bytes(pv + 12u) : 1.0f;
+                        if (nsample == 0u) { p0[0] = vx; p0[1] = vy; p0[2] = vz; }
+                        else if (nsample == 1u) { p1[0] = vx; p1[1] = vy; p1[2] = vz; }
+                        float cx, cy, cz, cw;
+                        if (lay.pos_is_rhw) {
+                            cx = vx * dd->u_fix[2] - 1.0f;
+                            cy = 1.0f - vy * dd->u_fix[3];
+                            cz = vz; cw = 1.0f;
+                        } else if (dd->u_mode[0] < 0.5f) {
+                            cx = vx*dd->u_mvp[0] + vy*dd->u_mvp[4] + vz*dd->u_mvp[8]  + vw*dd->u_mvp[12];
+                            cy = vx*dd->u_mvp[1] + vy*dd->u_mvp[5] + vz*dd->u_mvp[9]  + vw*dd->u_mvp[13];
+                            cz = vx*dd->u_mvp[2] + vy*dd->u_mvp[6] + vz*dd->u_mvp[10] + vw*dd->u_mvp[14];
+                            cw = vx*dd->u_mvp[3] + vy*dd->u_mvp[7] + vz*dd->u_mvp[11] + vw*dd->u_mvp[15];
+                        } else {
+                            cx = vx*dd->u_mvp[0] + vy*dd->u_mvp[1] + vz*dd->u_mvp[2]  + vw*dd->u_mvp[3];
+                            cy = vx*dd->u_mvp[4] + vy*dd->u_mvp[5] + vz*dd->u_mvp[6]  + vw*dd->u_mvp[7];
+                            cz = vx*dd->u_mvp[8] + vy*dd->u_mvp[9] + vz*dd->u_mvp[10] + vw*dd->u_mvp[11];
+                            cw = vx*dd->u_mvp[12]+ vy*dd->u_mvp[13]+ vz*dd->u_mvp[14] + vw*dd->u_mvp[15];
+                        }
+                        if (cw < wmin) wmin = cw;
+                        if (cw > wmax) wmax = cw;
+                        if (cw <= 0.05f) { behind = 1; }
+                        else {
+                            float invw = 1.0f / cw;
+                            float sx = cx * invw, sy = cy * invw, sz = cz * invw;
+                            if (sx < nx0) nx0 = sx;
+                            if (sx > nx1) nx1 = sx;
+                            if (sy < ny0) ny0 = sy;
+                            if (sy > ny1) ny1 = sy;
+                            if (sz < zmin) zmin = sz;
+                            if (sz > zmax) zmax = sz;
+                            has_pos = 1;
+                        }
+                        if (ad_col) {
+                            const uint8_t* pc = sr0 + vi * ss0 + ad_col->src_offset;
+                            uint8_t cr = ad_col->swap_bgra ? pc[2] : pc[0];
+                            uint8_t cg = pc[1];
+                            uint8_t cb = ad_col->swap_bgra ? pc[0] : pc[2];
+                            uint8_t ca = pc[3];
+                            if (nsample == 0u) { c0[0] = cr; c0[1] = cg; c0[2] = cb; c0[3] = ca; }
+                            if (ca < c_min_a) c_min_a = ca;
+                            if (ca > c_max_a) c_max_a = ca;
+                            has_col = 1;
+                        }
+                        nsample++;
+                    }
+                }
+                float cx0 = nx0 < -1.0f ? -1.0f : (nx0 > 1.0f ? 1.0f : nx0);
+                float cx1 = nx1 < -1.0f ? -1.0f : (nx1 > 1.0f ? 1.0f : nx1);
+                float cy0 = ny0 < -1.0f ? -1.0f : (ny0 > 1.0f ? 1.0f : ny0);
+                float cy1 = ny1 < -1.0f ? -1.0f : (ny1 > 1.0f ? 1.0f : ny1);
+                float area = (has_pos && cx1 > cx0 && cy1 > cy0) ? ((cx1 - cx0) * (cy1 - cy0) * 0.25f) : 0.0f;
+                int no_shadow = (sr0 == NULL);
+                if (s_s0_logged < 90u && (area >= 0.05f || behind || no_shadow || !ad_pos || t0id == 0u || dd->u_tex_mask[0] < 0.5f)) {
+                    s_s0_logged++;
+                    uint32_t avg_r = 0u, avg_g = 0u, avg_b = 0u, avg_a = 0u, tw = 0u, th = 0u, tf = 0u;
+                    if (t0id > 0u && t0id < MAX_TEX_SLOT && g_td_tex_stat[t0id].valid) {
+                        const TdTexStat* ts = &g_td_tex_stat[t0id];
+                        avg_r = ts->avg_rgb[0]; avg_g = ts->avg_rgb[1]; avg_b = ts->avg_rgb[2]; avg_a = ts->avg_a;
+                        tw = ts->w; th = ts->h; tf = ts->fmt;
+                    }
+                    rc_log("[S0BIG f=%u #%u] vs=%08x ps=%08x rhw=%u pt=%u pc=%u nv=%u idx=%u dyn=%u svb=%u boff=%u ss=%u area=%.2f scr=[%.2f..%.2f,%.2f..%.2f] beh=%d w=[%.1f..%.1f] z=[%.2f..%.2f] ns=%d\n",
+                           g_rt_frame_idx, seq, vs_fnv, ps_fnv, (unsigned)lay.pos_is_rhw, prim_type, prim_count, vert_count,
+                           (unsigned)is_indexed, (unsigned)use_dyn_v, static_vb_id, static_vb_byte_off, ss0,
+                           area, has_pos ? nx0 : 0.0f, has_pos ? nx1 : 0.0f, has_pos ? ny0 : 0.0f, has_pos ? ny1 : 0.0f,
+                           behind, (wmin < 1e8f) ? wmin : 0.0f, (wmax > -1e8f) ? wmax : 0.0f,
+                           has_pos ? zmin : 0.0f, has_pos ? zmax : 0.0f, no_shadow);
+                    rc_log("  bl=%u/%u/op%u sep=%u(%u/%u/op%u) bf=0x%08x at=%u(%u/%u) z=%u zw=%u zf=%u cm=0x%x cull=%u md=%.0f/%.0f sk=%d pu=%d t0=%u(tm=%.0f) %ux%u fmt=0x%x avg=(%u,%u,%u,%u) mat=(%.2f,%.2f,%.2f,%.2f) c0=(%u,%u,%u,%u) a=[%u..%u] fog=(%.0f,%.3f,%.0f,0x%08x) p0=(%.1f,%.1f,%.1f) p1=(%.1f,%.1f,%.1f)\n",
+                           dd->src_blend, dd->dst_blend, dd->blend_op,
+                           dd->sep_alpha, dd->src_blend_a, dd->dst_blend_a, dd->blend_op_a, dd->blend_factor,
+                           dd->alpha_test_en, dd->alpha_func, dd->alpha_ref,
+                           dd->z_en, dd->z_write, dd->z_func, dd->color_mask, dd->cull_mode,
+                           dd->u_mode[0], dd->u_mode[1], is_skinned, is_particle_uv,
+                           t0id, dd->u_tex_mask[0], tw, th, tf, avg_r, avg_g, avg_b, avg_a,
+                           dd->u_mat[0], dd->u_mat[1], dd->u_mat[2], dd->u_mat[3],
+                           has_col ? c0[0] : 255u, has_col ? c0[1] : 255u, has_col ? c0[2] : 255u, has_col ? c0[3] : 255u,
+                           has_col ? c_min_a : 255u, has_col ? c_max_a : 255u,
+                           dd->u_fog[0], dd->u_fog[1], dd->u_fog[2], st->rs[34],
+                           p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]);
+                }
+            }
+        }
+        /* Bucket 8: FP_VARIANT_WATER blended 3D draws on scene RT (rt=5). */
+        if (dd->to_offscreen_rt && rt_id == 5u && !lay.pos_is_rhw && dd->blend_en &&
+            st->ps && (st->ps->stage1_mode == 9 || st->ps->stage1_mode == 10 || st->ps->stage1_mode == 11)) {
+            static uint32_t s_wbl_keys[16];
+            static uint32_t s_wbl_cnt = 0u;
+            uint32_t bk = vs_fnv ^ (ps_fnv * 31u) ^ (t0id * 17u) ^ (dd->src_blend << 1) ^ (dd->dst_blend << 5);
+            int seen = 0;
+            for (uint32_t k = 0u; k < s_wbl_cnt; k++) if (s_wbl_keys[k] == bk) { seen = 1; break; }
+            if (!seen && s_wbl_cnt < 16u) {
+                s_wbl_keys[s_wbl_cnt++] = bk;
+                rc_log("[WBL#%u] f=%u vs=%08x ps=%08x s1=%d s2=%d pt=%u pc=%u bl=%u/%u/op%u at=%u(%u) z=%u zw=%u cmask=0x%x t=(%u,%u,%u,%u)\n",
+                       s_wbl_cnt, g_rt_frame_idx, vs_fnv, ps_fnv, st->ps->stage1_mode, st->ps->stage2_mode,
+                       prim_type, prim_count, dd->src_blend, dd->dst_blend, dd->blend_op,
+                       dd->alpha_test_en, dd->alpha_ref, dd->z_en, dd->z_write, dd->color_mask,
+                       t0id, t1id, t2id, t3id);
+            }
+        }
+        if (st->vs && st->vs->wvp_base < 0) {
+            static uint32_t s_b5_keys[12];
+            static uint32_t s_b5_cnt = 0u;
+            uint32_t bk = vs_fnv ^ (ps_fnv * 31u) ^ (rt_id * 131u) ^ (dd->blend_en << 1);
+            int seen = 0;
+            for (uint32_t k = 0u; k < s_b5_cnt; k++) if (s_b5_keys[k] == bk) { seen = 1; break; }
+            if (!seen && s_b5_cnt < 12u) {
+                s_b5_keys[s_b5_cnt++] = bk;
+                rc_log("[TDIAG-CLIP] f=%u vs=%08x ps=%08x rt=%d/%u umode=(%.1f,%.1f,%.1f) bl=%u t=(%u,%u,%u,%u)\n",
+                       g_rt_frame_idx, vs_fnv, ps_fnv, dd->to_offscreen_rt, rt_id,
+                       dd->u_mode[0], dd->u_mode[1], dd->u_mode[2], dd->blend_en,
+                       t0id, t1id, t2id, t3id);
+            }
+        }
+    }
+#endif
 }
 
 /* -------------------------------------------------------------------------
@@ -8350,6 +9040,9 @@ static void shim_Dev_CreateVertexShader(Ctx* c) {
         vs->bytecode = (uint8_t*)malloc(len);
         if (vs->bytecode) memcpy(vs->bytecode, d3d_guest_ptr(fg), len);
     }
+#if USM_TEX_DIAG
+    if (vs->bytecode && len > 0u) vs->dbg_fnv = td_fnv1a(vs->bytecode, len);
+#endif
     analyze_vs_bytecode(vs);
     uint32_t vs_g = alloc_guest_com(g_vtbl_vs, vs);
     if (vs_g == 0u) {
@@ -8452,6 +9145,9 @@ static void shim_Dev_CreatePixelShader(Ctx* c) {
         ps->bytecode = (uint8_t*)malloc(len);
         if (ps->bytecode) memcpy(ps->bytecode, d3d_guest_ptr(fg), len);
     }
+#if USM_TEX_DIAG
+    if (ps->bytecode && len > 0u) ps->dbg_fnv = td_fnv1a(ps->bytecode, len);
+#endif
     analyze_ps_bytecode(ps);
     uint32_t ps_g = alloc_guest_com(g_vtbl_ps, ps);
     if (ps_g == 0u) {
@@ -9219,6 +9915,19 @@ static void shim_Tex_LockRect(Ctx* c) {
     ComTexture* tex = unwrap_com_tex(D3D_ARG(0));
     uint32_t level = D3D_ARG(1);
     uint32_t lr    = D3D_ARG(2);
+#if USM_TEX_DIAG
+    uint32_t prect = D3D_ARG(3);
+    if (prect != 0u && tex) {
+        static uint32_t s_tex_prect_cnt = 0u;
+        s_tex_prect_cnt++;
+        if (s_tex_prect_cnt <= 32u && usm_guest_ptr_valid(prect, 16u)) {
+            rc_log("[TDIAG-PRECT] TEX#%u id=%u %ux%u fmt=0x%x lv=%u rect=(%d,%d,%d,%d)\n",
+                   s_tex_prect_cnt, tex->id, tex->width, tex->height, tex->format, level,
+                   (int32_t)LD32(prect + 0u), (int32_t)LD32(prect + 4u),
+                   (int32_t)LD32(prect + 8u), (int32_t)LD32(prect + 12u));
+        }
+    }
+#endif
     tex_lock_level(tex, 0u, level, lr);
     c->eax = D3D_OK;
 }
@@ -9279,6 +9988,20 @@ static void shim_Surf_LockRect(Ctx* c) {
     ComSurface* sf = (ComSurface*)unwrap_com(D3D_ARG(0), COM_SURFACE9);
     uint32_t lr = D3D_ARG(1);
     if (!sf || lr == 0u) { c->eax = D3DERR_INVALIDCALL_HR; return; }
+#if USM_TEX_DIAG
+    uint32_t prect = D3D_ARG(2);
+    if (prect != 0u) {
+        static uint32_t s_sf_prect_cnt = 0u;
+        s_sf_prect_cnt++;
+        if (s_sf_prect_cnt <= 32u && usm_guest_ptr_valid(prect, 16u)) {
+            rc_log("[TDIAG-PRECT] SRF#%u id=%u own=%u %ux%u fmt=0x%x lv=%u rect=(%d,%d,%d,%d)\n",
+                   s_sf_prect_cnt, sf->id, sf->owner_tex ? sf->owner_tex->id : 0u,
+                   sf->width, sf->height, sf->format, sf->owner_level,
+                   (int32_t)LD32(prect + 0u), (int32_t)LD32(prect + 4u),
+                   (int32_t)LD32(prect + 8u), (int32_t)LD32(prect + 12u));
+        }
+    }
+#endif
     if (sf->owner_tex) {
         tex_lock_level(sf->owner_tex, sf->owner_face, sf->owner_level, lr);
         c->eax = D3D_OK;
