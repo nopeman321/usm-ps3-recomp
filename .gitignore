@@ -20,3 +20,6 @@ __pycache__/
 # PKG number reservation lock/temp files (tools/pkg_counter.txt is tracked)
 /tools/pkg_counter.txt.lock/
 /tools/pkg_counter.txt.tmp.*
+
+# Local SpannerCG cache
+.spannercg/
