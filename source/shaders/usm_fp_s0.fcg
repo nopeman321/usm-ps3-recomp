@@ -34,9 +34,13 @@ float4 main(
     float4 cur = saturate(i.col0);
 
     /* Stage 0: modulate / add / alpha mode (numeric masks, no predicates) */
-    float3 s0_mul = cur.rgb * t0.rgb * i.f_stg0.y;
+    float3 s0_in  = cur.rgb;
+    float3 s0_mul = s0_in * t0.rgb * i.f_stg0.y;
     float3 s0_mix = lerp(s0_mul, t0.rgb, i.f_stg0.x);
-    cur.rgb = saturate(s0_mix + t0.rgb * i.f_stg0.z);
+    /* f_stg0.z: 0 = stage result, 1 = ADD (cur + t0), 2 = SELECTARG2 (cur). */
+    float3 s0_add = saturate(s0_in + t0.rgb);
+    float3 s0_res = lerp(s0_mix, s0_add, usm_gt(i.f_stg0.z, 0.5) * (1.0 - usm_gt(i.f_stg0.z, 1.5)));
+    cur.rgb = lerp(s0_res, s0_in, usm_gt(i.f_stg0.z, 1.5));
     float a_tex  = usm_gt(i.f_stg0.w, 0.5) * (1.0 - usm_gt(i.f_stg0.w, 1.5));
     float a_prod = usm_gt(i.f_stg0.w, 1.5);
     cur.a = lerp(lerp(cur.a, t0.a, a_tex), cur.a * t0.a, a_prod);
@@ -46,8 +50,8 @@ float4 main(
     float4 out_col = float4(float3(0.0, 0.85, 1.0) * 0.8 + t0.rgb * 0.2, cur.a);
     return out_col;
 #else
-    /* Specular highlight (already gated in VP40) */
-    cur.rgb = saturate(cur.rgb + i.col1.rgb);
+    /* FFP specular add (f_ctrl.w). Programmable PS consume COLOR1 themselves. */
+    cur.rgb = saturate(cur.rgb + i.col1.rgb * i.f_ctrl.w);
 
     /* Manhattan Distance Fog (precomputed in VP40) */
     cur.rgb = lerp(cur.rgb, i.f_fog.gba, i.f_fog.r);

@@ -23,6 +23,11 @@ float usm_gt(float x, float edge)
     return saturate((x - edge) * 4096.0);
 }
 
+float usm_luma(float3 c)
+{
+    return dot(c, float3(0.299, 0.587, 0.114));
+}
+
 #define USM_DIAG_FP_ID 0
 
 float4 main(
@@ -45,27 +50,42 @@ float4 main(
     float4 cur = saturate(i.col0);
 
     /* Stage 0: modulate / add / alpha mode */
-    float3 s0_mul = cur.rgb * t0.rgb * i.f_stg0.y;
+    float3 s0_in  = cur.rgb;
+    float3 s0_mul = s0_in * t0.rgb * i.f_stg0.y;
     float3 s0_mix = lerp(s0_mul, t0.rgb, i.f_stg0.x);
-    cur.rgb = saturate(s0_mix + t0.rgb * i.f_stg0.z);
+    /* f_stg0.z: 0 = stage result, 1 = ADD (cur + t0), 2 = SELECTARG2 (cur). */
+    float3 s0_add = saturate(s0_in + t0.rgb);
+    float3 s0_res = lerp(s0_mix, s0_add, usm_gt(i.f_stg0.z, 0.5) * (1.0 - usm_gt(i.f_stg0.z, 1.5)));
+    cur.rgb = lerp(s0_res, s0_in, usm_gt(i.f_stg0.z, 1.5));
     float a_tex  = usm_gt(i.f_stg0.w, 0.5) * (1.0 - usm_gt(i.f_stg0.w, 1.5));
     float a_prod = usm_gt(i.f_stg0.w, 1.5);
     cur.a = lerp(lerp(cur.a, t0.a, a_tex), cur.a * t0.a, a_prod);
+    float3 ps1_st0 = cur.rgb;
 
-    /* Stage 1: modes 9, 10, 11 */
+    /* Stage 1: modes 9, 10, 11, 13 */
     float s1_sel = i.f_stg1.x * usm_gt(i.f_tmask.y, 0.5);
     float m9  = usm_gt(s1_sel, 8.5)  * (1.0 - usm_gt(s1_sel, 9.5));
     float m10 = usm_gt(s1_sel, 9.5)  * (1.0 - usm_gt(s1_sel, 10.5));
     float m11 = usm_gt(s1_sel, 10.5) * (1.0 - usm_gt(s1_sel, 11.5));
+    float m13 = usm_gt(s1_sel, 12.5) * (1.0 - usm_gt(s1_sel, 13.5));
 
     float3 c9  = cur.rgb * (1.0 - t1.a);
-    float3 c10 = saturate(cur.rgb + t1.rgb * t0.a * i.col1.a);
+    /* PS#20 scales t1 by COLOR1.a; PS#8 (stage2 mode 4) uses COLOR1.rgb. */
+    float3 c10_w = lerp(float3(i.col1.a, i.col1.a, i.col1.a), i.col1.rgb, usm_gt(i.f_stg1.z, 3.5));
+    float3 c10 = saturate(cur.rgb + t1.rgb * t0.a * c10_w);
     float3 c11 = lerp(t1.rgb * t3.rgb, cur.rgb * t2.rgb, t0.a);
     float  a11 = saturate(i.col0.a) * t2.a;
+    /* PS#53/#54: additive particle chain t0*v0.a + t1*v1.a + t2*v0.b (+ t3*v1.b). */
+    float  p53_t3 = usm_gt(i.f_tmask.w, 0.5);
+    float3 c13 = saturate(t0.rgb * i.col0.a + t1.rgb * i.col1.a + t2.rgb * i.col0.b
+                         + t3.rgb * i.col1.b * p53_t3);
+    float  a13 = saturate(t0.a * i.col0.a + t1.a * i.col1.a + t2.a * i.col0.b
+                         + t3.a * i.col1.b * p53_t3);
 
-    float msum = m9 + m10 + m11;
-    cur.rgb = cur.rgb * (1.0 - msum) + c9 * m9 + c10 * m10 + c11 * m11;
+    float msum = m9 + m10 + m11 + m13;
+    cur.rgb = cur.rgb * (1.0 - msum) + c9 * m9 + c10 * m10 + c11 * m11 + c13 * m13;
     cur.a = lerp(cur.a, a11, m11);
+    cur.a = lerp(cur.a, a13, m13);
 
     /* Stage 2: modes 1..4 */
     float s2_sel = i.f_stg1.z * usm_gt(i.f_tmask.z, 0.5);
@@ -84,11 +104,66 @@ float4 main(
     float s3_en = usm_gt(i.f_stg1.w, 0.5) * usm_gt(i.f_tmask.w, 0.5);
     cur.rgb *= lerp(float3(1.0, 1.0, 1.0), t3.rgb, s3_en);
 
-    /* Specular highlight (already gated in VP40) */
-    cur.rgb = saturate(cur.rgb + i.col1.rgb);
+    /* FFP specular add (f_ctrl.w). Programmable PS consume COLOR1 themselves. */
+    cur.rgb = saturate(cur.rgb + i.col1.rgb * i.f_ctrl.w);
 
     /* Manhattan Distance Fog (precomputed in VP40) */
     cur.rgb = lerp(cur.rgb, i.f_fog.gba, i.f_fog.r);
+
+    /* Non-destructive PS#1 (stage1 mode 11) diagnostic, selected via f_pc0.w:
+     *   1 = terms:    R=luma(stage0*t2), G=luma(t1*t3), B=t0.a
+     *   2 = raw:      R=luma(t0), G=luma(t1), B=luma(t2)
+     *   3 = raw:      R=luma(t3), G=t2.a, B=fog factor
+     * Mul by m11 keeps every other WATER draw untouched. */
+    {
+        float dsel = i.f_pc0.w;
+        float d1 = usm_gt(dsel, 0.5) * (1.0 - usm_gt(dsel, 1.5));
+        float d2 = usm_gt(dsel, 1.5) * (1.0 - usm_gt(dsel, 2.5));
+        float d3 = usm_gt(dsel, 2.5) * (1.0 - usm_gt(dsel, 3.5));
+        float d4 = usm_gt(dsel, 3.5) * (1.0 - usm_gt(dsel, 4.5));
+        float d5 = usm_gt(dsel, 4.5) * (1.0 - usm_gt(dsel, 5.5));
+        float d6 = usm_gt(dsel, 5.5) * (1.0 - usm_gt(dsel, 6.5));
+        float d7 = usm_gt(dsel, 6.5) * (1.0 - usm_gt(dsel, 7.5));
+        float d8 = usm_gt(dsel, 7.5) * (1.0 - usm_gt(dsel, 8.5));
+        float d9 = usm_gt(dsel, 8.5) * (1.0 - usm_gt(dsel, 9.5));
+        float d10 = usm_gt(dsel, 9.5) * (1.0 - usm_gt(dsel, 10.5));
+        float d11 = usm_gt(dsel, 10.5) * (1.0 - usm_gt(dsel, 11.5));
+        float d12 = usm_gt(dsel, 11.5) * (1.0 - usm_gt(dsel, 12.5));
+        float d13 = usm_gt(dsel, 12.5) * (1.0 - usm_gt(dsel, 13.5));
+        float d14 = usm_gt(dsel, 13.5) * (1.0 - usm_gt(dsel, 14.5));
+        float d15 = usm_gt(dsel, 14.5);
+        float3 diag1 = float3(usm_luma(ps1_st0 * t2.rgb), usm_luma(t1.rgb * t3.rgb), t0.a);
+        float3 diag2 = float3(usm_luma(t0.rgb), usm_luma(t1.rgb), usm_luma(t2.rgb));
+        float3 diag3 = float3(usm_luma(t3.rgb), t2.a, i.f_fog.r);
+        float3 diag4 = float3(usm_luma(i.col0.rgb), usm_luma(ps1_st0), usm_luma(ps1_st0 * t2.rgb));
+        float3 diag5 = saturate(diag4 * 4.0);
+        float3 diag6 = float3(usm_gt(diag4.r, 0.02), usm_gt(diag4.g, 0.02), usm_gt(diag4.b, 0.02));
+        float3 diag7 = float3(i.f_stg0.x, i.f_stg0.y, i.f_stg0.z);
+        float3 diag8 = float3(usm_luma(t0.rgb), usm_luma(ps1_st0), usm_luma(i.col0.rgb));
+        float3 diag9 = i.col0.rgb;
+        float3 diag10 = t0.rgb;
+        float3 diag11 = t2.rgb;
+        float3 diag12 = t1.rgb;
+        float3 diag13 = t3.rgb;
+        float3 diag14 = i.col0.rgb * t0.rgb;
+        float3 diag15 = saturate(i.col0.rgb * t0.rgb * t2.rgb);
+        cur.rgb = lerp(cur.rgb, diag1, d1 * m11);
+        cur.rgb = lerp(cur.rgb, diag2, d2 * m11);
+        cur.rgb = lerp(cur.rgb, diag3, d3 * m11);
+        cur.rgb = lerp(cur.rgb, diag4, d4 * m11);
+        cur.rgb = lerp(cur.rgb, diag5, d5 * m11);
+        cur.rgb = lerp(cur.rgb, diag6, d6 * m11);
+        cur.rgb = lerp(cur.rgb, diag7, d7 * m11);
+        cur.rgb = lerp(cur.rgb, diag8, d8 * m11);
+        cur.rgb = lerp(cur.rgb, diag9, d9 * m11);
+        cur.rgb = lerp(cur.rgb, diag10, d10 * m11);
+        cur.rgb = lerp(cur.rgb, diag11, d11 * m11);
+        cur.rgb = lerp(cur.rgb, diag12, d12 * m11);
+        cur.rgb = lerp(cur.rgb, diag13, d13 * m11);
+        cur.rgb = lerp(cur.rgb, diag14, d14 * m11);
+        cur.rgb = lerp(cur.rgb, diag15, d15 * m11);
+        cur.a   = lerp(cur.a, 1.0, usm_gt(dsel, 0.5) * m11);
+    }
 
     float4 out_col = saturate(cur);
     return out_col;

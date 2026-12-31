@@ -1,0 +1,59 @@
+/* Ultimate Spider-Man PS3 - Specialized RSX Fragment Shader: PS#1 (ed8c30fb)
+ *
+ * Original pixel shader (build/diag/shader_map.txt):
+ *   tex t0 ; tex t1 ; tex t2 ; tex t3 ;
+ *   mul r0 , v0 , t2 ;
+ *   mul r0.xyz , r0 , t0 ;
+ *   mul r1 , t1 , t3 ;
+ *   lrp r0.xyz , t0.wwww , r0 , r1
+ *
+ * Equation implemented directly (no generic Stage 0/1 masks):
+ *   rgb = lerp(t1.rgb * t3.rgb, v0.rgb * t2.rgb * t0.rgb, t0.a)
+ *   a   = v0.a * t2.a
+ *
+ * Strictly straight-line, zero branches, zero half-precision H registers.
+ */
+
+struct FsIn {
+    float4 col0    : COLOR0;
+    float4 col1    : COLOR1;
+    float4 tc01    : TEXCOORD0;
+    float4 tc23    : TEXCOORD1;
+    float4 f_ctrl  : TEXCOORD2;
+    float4 f_tmask : TEXCOORD3;
+    float4 f_stg0  : TEXCOORD4;
+    float4 f_stg1  : TEXCOORD5;
+    float4 f_pc0   : TEXCOORD6;
+    float4 f_fog   : TEXCOORD7;
+};
+
+float4 main(
+    FsIn i,
+    uniform sampler2D s0 : TEXUNIT0,
+    uniform sampler2D s1 : TEXUNIT1,
+    uniform sampler2D s2 : TEXUNIT2,
+    uniform sampler2D s3 : TEXUNIT3
+) : COLOR
+{
+    float4 t0 = tex2D(s0, i.tc01.xy);
+    float4 t1 = tex2D(s1, i.tc01.zw);
+    float4 t2 = tex2D(s2, i.tc23.xy);
+    float4 t3 = tex2D(s3, i.tc23.zw);
+
+    float4 v0 = saturate(i.col0);
+
+    /* mul r0, v0, t2 ; mul r0.xyz, r0, t0 */
+    float3 base = v0.rgb * t2.rgb * t0.rgb;
+    /* mul r1, t1, t3 */
+    float3 refl = t1.rgb * t3.rgb;
+    /* lrp r0.xyz, t0.wwww, r0, r1 */
+    float3 rgb  = lerp(refl, base, t0.a);
+
+    /* Alpha: r0.a from "mul r0, v0, t2" is v0.a * t2.a (lrp only writes .xyz). */
+    float  a    = v0.a * t2.a;
+
+    /* Manhattan Distance Fog (precomputed in VP40). */
+    rgb = lerp(rgb, i.f_fog.gba, i.f_fog.r);
+
+    return float4(saturate(rgb), saturate(a));
+}

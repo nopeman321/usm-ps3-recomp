@@ -87,8 +87,12 @@ def analyze_asm(lines):
             insns.append((idx, op, ops))
 
     ocol_pos = [k for k, (_, _, ops) in enumerate(insns) if dest_reg_and_mask(ops[0])[0] == "oCol"]
+    if not insns:
+        return {"has_hazard": True, "error": "no ARB instructions parsed (unexpected asm format)"}
     if not ocol_pos:
-        return {"has_hazard": False, "reason": "no oCol writes"}
+        # Fail closed: every compiled usm_fp_* program must have a result.color write.
+        # Treating an unrecognized format as "no hazard" would silently disable the guard.
+        return {"has_hazard": True, "error": "no oCol writes found (unexpected asm format)"}
 
     first_k = ocol_pos[0]
     ocol_written = set()
@@ -133,6 +137,8 @@ def analyze_asm(lines):
 
 def patch_asm(lines):
     info = analyze_asm(lines)
+    if info.get("error"):
+        raise RuntimeError(f"cannot analyze shader: {info['error']}")
     if not info["has_hazard"]:
         return lines, False
     if info["has_flow"]:
@@ -211,6 +217,9 @@ def main():
 
     if mode == "--check":
         info = analyze_asm(lines)
+        if info.get("error"):
+            print(f"[patch_fp_ocol] FAIL {path}: {info['error']}", file=sys.stderr)
+            return 1
         if info["has_hazard"]:
             print(f"[patch_fp_ocol] FAIL {path}:", file=sys.stderr)
             for h in info["hazards"]:
@@ -219,7 +228,11 @@ def main():
         print(f"[patch_fp_ocol] OK {path}")
         return 0
 
-    patched_lines, changed = patch_asm(lines)
+    try:
+        patched_lines, changed = patch_asm(lines)
+    except RuntimeError as exc:
+        print(f"[patch_fp_ocol] FAIL {path}: {exc}", file=sys.stderr)
+        return 1
     if changed:
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write("\n".join(patched_lines) + "\n")

@@ -171,16 +171,15 @@ MUL   R1, c[101], R2.x;              # u_mat * ndl
 ADD   R1, R1, c[113];                # col_m4 = u_mat * ndl + u_amb
 MAD_SAT R0, R1, R7.w, R0;            # + col_m4 (saturate)
 
-# Optional texture-factor tint (u_ps_ctrl.z >= 0.5) & specular (u_ps_ctrl.y >= 0.5)
+# Optional texture-factor tint (u_ps_ctrl.z >= 0.5)
 MOV   R9, c[105];
 SGE   R2.y, R9.z, c[121].w;
 MUL_SAT R1, R0, c[109];
 ADD   R1, R1, -R0;
 MAD   result.color, R2.y, R1, R0;
 
-# Optional specular (u_ps_ctrl.y >= 0.5)
-SGE   R2.z, R9.y, c[121].w;
-MUL   result.color.secondary, vertex.attrib[4], R2.z;
+# Pass the original VS oD1 (COLOR1) through to the pixel shader unchanged.
+MOV   result.color.secondary, vertex.attrib[4];
 
 # --- TEXCOORD0 (affine transform) ---
 MAD   R1.xy, vertex.attrib[6], c[115].xyxy, c[115].zwzw;

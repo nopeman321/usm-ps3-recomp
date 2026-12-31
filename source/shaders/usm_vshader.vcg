@@ -31,7 +31,7 @@ struct VsOut {
     float4 col1    : COLOR1;
     float4 tc01    : TEXCOORD0; /* xy=tc0, zw=tc1 */
     float4 tc23    : TEXCOORD1; /* xy=tc2, zw=tc3 */
-    float4 f_ctrl  : TEXCOORD2; /* x=pass(0..4), y=cel_en, z=white_webs, w=0 */
+    float4 f_ctrl  : TEXCOORD2; /* x=pass(0..4), y=cel_en, z=white_webs, w=ffp_specular_add */
     float4 f_tmask : TEXCOORD3; /* s0..s3 enable */
     float4 f_stg0  : TEXCOORD4; /* tex_only, mul_scale, add_weight, alpha_mode */
     float4 f_stg1  : TEXCOORD5; /* stage1_mode, unused, s2_add, s3_mul */
@@ -47,7 +47,7 @@ VsOut main(
     uniform float4 u_mode,      /* x: path(0..4), y: mat_color(0/1), z: wvp_base, w: bone_base */
     uniform float4 u_skin,      /* x: proj_base, y: uv_gen, z: inv_fov_scale, w: pos_has_w */
     uniform float4 u_light_dir, /* xyz: light dir, w: unused */
-    uniform float4 u_ps_ctrl,   /* x: pass(0..4), y: specular_en, z: use_tf_tint, w: cel_en */
+    uniform float4 u_ps_ctrl,   /* x: pass(0..4), y: FFP specular add (st->ps==NULL && rs[29]), z: use_tf_tint, w: cel_en */
     uniform float4 u_tex_mask,  /* s0..s3 enable */
     uniform float4 u_stage0,    /* tex_only, mul_scale, add_weight, alpha_mode */
     uniform float4 u_stage1,    /* stage1_mode, white_webs, s2_add, s3_mul */
@@ -107,8 +107,8 @@ VsOut main(
     /* Programmable VS with wvp_base == -1 (VS #6/#55..#58, e.g. mov oPos, v0)
      * already outputs D3D clip-space coordinates. Only remap Z below; do not
      * apply the world FOV scale or the D3D9 pixel-center offset to them. */
-    float m2_only = step(0.5, u_mode.x) * (1.0 - step(1.5, u_mode.x));
-    float is_clip = m2_only * step(0.0, -u_mode.z);
+    float m2_only = step(1.5, u_mode.x) * (1.0 - step(2.5, u_mode.x));
+    float is_clip = m2_only * step(0.5, -u_mode.z); /* Mode 2 with wvp_base < 0 */
     float use_3d  = is_3d * (1.0 - is_clip);
 
     /* Apply optional FOV scale only to projected 3D draws (never RHW/clip-space). */
@@ -149,7 +149,9 @@ VsOut main(
     base_col = lerp(base_col, saturate(base_col * u_tf), step(0.5, u_ps_ctrl.z));
 
     o.col0 = lerp(base_col, i.col0, m4);
-    o.col1 = i.col1 * step(0.5, u_ps_ctrl.y) * (1.0 - m4);
+    /* Programmable VS outputs oD1 (= COLOR1) for the pixel shader; FFP specular is
+     * gated by D3DRS_SPECULARENABLE at the fragment side (f_ctrl.w). */
+    o.col1 = i.col1 * (1.0 - m4);
 
     float uv0_m1 = step(0.5, u_fog.w) * (1.0 - step(1.5, u_fog.w)) * is_3d;
     float uv0_m2 = step(1.5, u_fog.w) * is_3d;
@@ -191,7 +193,7 @@ VsOut main(
 
     float fog_f   = saturate((p.w - u_fog.x) * u_fog.y) * u_fog.z * (1.0 - m4);
     float is_post = step(0.5, u_ps_ctrl.x);
-    o.f_ctrl  = float4(u_ps_ctrl.x, u_ps_ctrl.w, u_stage1.y, 0.0);
+    o.f_ctrl  = float4(u_ps_ctrl.x, u_ps_ctrl.w, u_stage1.y, u_ps_ctrl.y);
     o.f_tmask = u_tex_mask;
     o.f_stg0  = u_stage0;
     o.f_stg1  = u_stage1;

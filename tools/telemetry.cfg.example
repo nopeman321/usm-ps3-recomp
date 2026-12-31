@@ -13,10 +13,10 @@ verbose_fs=0
 home_guard=0
 rsx_diag_alpha_test_off=0
 rsx_diag_blend_off=0
-fp_variants=0
-native_dxt=0
+fp_variants=1
+native_dxt=1
 tile_zcull=0
-vp_skin=0
+vp_skin=1
 
 # ---- Reference (comments only below this line) ----
 # hud: on-screen debug HUD (1 = enabled at boot, 0 = hidden; toggle with SELECT+L3)
@@ -40,9 +40,23 @@ vp_skin=0
 #   equivalent to ONE/ZERO); use together with alpha_test_off          [E4 variant C]
 #   Never enable in a non-diagnostic build; leave both at 0 for normal runs.
 #
-# ---- A/B Optimization Flags (default 0 = safe baseline path) ----
-# fp_variants: 0 = force FP_VARIANT_FULL on all draws; 1 = enable S0/S1/POST (A1.1)
+# ---- A/B Optimization Flags (compiled defaults: fp_variants=1 native_dxt=1 tile_zcull=0 vp_skin=1) ----
+# fp_variants: 0 = force FP_VARIANT_FULL on all draws; 1 = enable S0/S1/S2/WATER/POST (A1.1)
 # native_dxt:  0 = software DXT decode; 1 = RSX native DXT1/3/5 + Morton LUT (A1.2)
-# tile_zcull:  0 = linear surfaces; 1 = Tiled + ZCull (A3)
+# tile_zcull:  0 = linear surfaces; 1 = Tiled + ZCull (A3; 0 is faster on real hardware)
 # vp_skin:     0 = PPU skinning; 1 = hardware usm_vp_skin.vpa (A3)
+# poly_offset_scale: D3DRS_DEPTHBIAS -> RSX polygon-offset units scale
+#   (default 16777216 = 2^24, one D24 depth step). Diagnostic A/B only.
+# fog_enabled: 1 = fog enabled (default), 0 = disable fog (diagnostic only).
+# rsx_ps1_diag: non-destructive PS#1 probe (diagnostic only):
+#   0=off, 1=terms(R=stage0*t2, G=t1*t3, B=t0.a),
+#   2=raw(R=t0, G=t1, B=t2), 3=raw(R=t3, G=t2.a, B=fog),
+#   4=terms(R=col0, G=stage0=col0*t0, B=stage0*t2), 5=same *4,
+#   6=binary >0.02 of mode 4, 7=stage0 controls (R=x, G=y, B=z),
+#   8=raw(R=t0, G=stage0, B=col0), 9=col0, 10=t0, 11=t2, 12=t1, 13=t3,
+#   14=col0*t0, 15=col0*t0*t2.
+# rsx_diag_blend_off extra diagnostic modes: 5=skip S2, 6=skip WATER,
+#   7=skip S2+WATER, 8=skip S1, 9=skip FULL, 10=skip S0,
+#   11=WATER st1=11 (PS#1), 12=WATER st1=10 (PS#8), 13=WATER st1=9 (PS#18/#24),
+#   14=WATER st1=13 (PS#53/#54), 15=WATER st1=0 (3D fogged draws only).
 # vsync:       -1 = runtime default, 0 = HSYNC/off, 1 = VSYNC/on (reuse existing key)

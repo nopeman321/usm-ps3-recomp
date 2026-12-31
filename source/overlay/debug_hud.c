@@ -94,7 +94,6 @@ static int      g_font_init_tried = 0;
 
 static void ensure_font_texture(void) {
     if (g_font_init_tried) return;
-    g_font_init_tried = 1;
 
     uint8_t* ptr = NULL;
     uint32_t bytes = FONT_TEX_W * FONT_TEX_H * 4u;
@@ -121,6 +120,7 @@ static void ensure_font_texture(void) {
      * PPU data cache so the GPU sees the glyphs on real hardware. */
     d3d9_rsx_flush_vram(ptr, bytes);
     g_font_vram_off = off;
+    g_font_init_tried = 1;
 }
 
 static void draw_text(float x_px, float y_px, float scale, uint32_t argb, const char* str) {

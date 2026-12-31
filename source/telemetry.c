@@ -91,7 +91,7 @@ static char                  g_phase_detail[64] = "boot";
 /* home_guard defaults OFF: PS/Home -> Quit (SYSUTIL_EXIT_GAME) must always be
  * able to return to the XMB. The opt-in guard only exists for diagnostic runs
  * that explicitly request it in telemetry.cfg (home_guard=1). */
-static UsmTelemConfig        g_cfg = { 1, 0, "255.255.255.255", 9999u, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0 };
+static UsmTelemConfig        g_cfg = { 1, 0, "255.255.255.255", 9999u, 0, 0, 0, 0, 0, -1, -1, 1, 1, 0, 1, 16777216.0f, 1, 0 };
 
 static TelemThreadSlot g_tthreads[MAX_TELEM_THREADS];
 static __thread TelemThreadSlot* g_tls_telem_slot = NULL;
@@ -283,9 +283,13 @@ static void load_cfg_file(const char* path) {
                     g_cfg.rsx_diag_alpha_test_off = (atoi(val) != 0) ? 1 : 0;
                 } else if (strcasecmp(key, "rsx_diag_blend_off") == 0) {
                     /* Diagnostico E4/S0 (solo shim con overrides RSX): default 0.
-                     * 1=blend_off, 2=skip S0 bl=1 DXT3, 3=skip all S0 bl=1, 4=skip additive 5/2 */
+                     * 1=blend_off, 2=skip S0 bl=1 DXT3, 3=skip all S0 bl=1, 4=skip additive 5/2,
+                     * 5=skip S2, 6=skip WATER, 7=skip S2+WATER, 8=skip S1, 9=skip FULL, 10=skip S0,
+                     * 11=skip WATER st1=11 (PS#1), 12=skip WATER st1=10 (PS#8),
+                     * 13=skip WATER st1=9 (PS#18/#24), 14=skip WATER st1=13 (PS#53/#54),
+                     * 15=skip WATER st1=0 (other) */
                     int v = atoi(val);
-                    g_cfg.rsx_diag_blend_off = (v >= 0 && v <= 4) ? v : 0;
+                    g_cfg.rsx_diag_blend_off = (v >= 0 && v <= 15) ? v : 0;
                 } else if (strcasecmp(key, "vsync") == 0) {
                     int v = atoi(val);
                     g_cfg.vsync_override = (v < 0) ? -1 : (v ? 1 : 0);
@@ -300,6 +304,14 @@ static void load_cfg_file(const char* path) {
                     g_cfg.tile_zcull = (atoi(val) != 0) ? 1 : 0;
                 } else if (strcasecmp(key, "vp_skin") == 0) {
                     g_cfg.vp_skin = (atoi(val) != 0) ? 1 : 0;
+                } else if (strcasecmp(key, "poly_offset_scale") == 0) {
+                    float v = (float)atof(val);
+                    g_cfg.poly_offset_scale = (v > 0.0f && v < 1e9f) ? v : 16777216.0f;
+                } else if (strcasecmp(key, "fog_enabled") == 0) {
+                    g_cfg.fog_enabled = (atoi(val) != 0) ? 1 : 0;
+                } else if (strcasecmp(key, "rsx_ps1_diag") == 0) {
+                    int v = atoi(val);
+                    g_cfg.rsx_ps1_diag = (v >= 0 && v <= 15) ? v : 0;
                 }
             }
             if (!nl) break;
@@ -494,6 +506,13 @@ int  telemetry_get_fp_variants(void) { return __atomic_load_n(&g_cfg.fp_variants
 int  telemetry_get_native_dxt(void) { return __atomic_load_n(&g_cfg.native_dxt, __ATOMIC_ACQUIRE); }
 int  telemetry_get_tile_zcull(void) { return __atomic_load_n(&g_cfg.tile_zcull, __ATOMIC_ACQUIRE); }
 int  telemetry_get_vp_skin(void) { return __atomic_load_n(&g_cfg.vp_skin, __ATOMIC_ACQUIRE); }
+float telemetry_get_poly_offset_scale(void) {
+    float v = 0.0f;
+    __atomic_load(&g_cfg.poly_offset_scale, &v, __ATOMIC_ACQUIRE);
+    return v;
+}
+int  telemetry_get_fog_enabled(void) { return __atomic_load_n(&g_cfg.fog_enabled, __ATOMIC_ACQUIRE); }
+int  telemetry_get_rsx_ps1_diag(void) { return __atomic_load_n(&g_cfg.rsx_ps1_diag, __ATOMIC_ACQUIRE); }
 
 void telemetry_log_vprintf(const char* fmt, va_list ap) {
     if (!fmt || __atomic_load_n(&g_telem_closing, __ATOMIC_ACQUIRE) == 2) return;

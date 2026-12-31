@@ -197,6 +197,9 @@ typedef struct UsmTelemConfig {
     int      native_dxt;              /* A/B flag (A1.2): 0 = SW decode, 1 = RSX native DXT */
     int      tile_zcull;              /* A/B flag (A3):   0 = linear, 1 = Tiled + ZCull */
     int      vp_skin;                 /* A/B flag (A3):   0 = PPU skin, 1 = usm_vp_skin.vpa */
+    float    poly_offset_scale;       /* D3D9 DEPTHBIAS -> RSX units scale (default 2^24 = one D24 step) */
+    int      fog_enabled;             /* DIAGNOSTICO: 1 = fog on (default), 0 = fog disabled */
+    int      rsx_ps1_diag;            /* DIAGNOSTICO PS#1: 0=off, 1..8=canales, 9=col0, 10=t0, 11=t2, 12=t1, 13=t3, 14=col0*t0, 15=col0*t0*t2 */
 } UsmTelemConfig;
 
 /* Lifecycle & config */
@@ -216,6 +219,9 @@ int  telemetry_get_fp_variants(void);
 int  telemetry_get_native_dxt(void);
 int  telemetry_get_tile_zcull(void);
 int  telemetry_get_vp_skin(void);
+float telemetry_get_poly_offset_scale(void);
+int  telemetry_get_fog_enabled(void);
+int  telemetry_get_rsx_ps1_diag(void);
 
 /* Logging (thread-safe, unbuffered LV2 write + ring buffer + optional UDP) */
 uint64_t telemetry_elapsed_ms(void);
